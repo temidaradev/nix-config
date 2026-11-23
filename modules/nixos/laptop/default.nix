@@ -317,10 +317,11 @@ in
         };
       in
       lib.genAttrs
-        [ "sudo" "su" "systemd-run0" "polkit-1" "login" "swaylock" ]
+        [ "sudo" "su" "systemd-run0" "polkit-1" "swaylock" ]
         (service: skipFprintd service "[success=1 default=ignore]")
       // {
         kde-fingerprint = skipFprintd "kde-fingerprint" "[success=die default=ignore]";
+        login.fprintAuth = false;
         sddm.fprintAuth = false;
       };
     services.fwupd.enable = true;
