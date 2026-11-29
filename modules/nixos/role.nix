@@ -1,7 +1,7 @@
 { lib, ... }:
 
 {
-  # Which kind of machine this is. Desktop-only modules (xmrig, samba, VMware,
+  # Which kind of machine this is. Desktop-only modules (samba, VMware,
   # OpenTabletDriver) and laptop-only ones (power, fingerprint, lid) key off it.
   options.temidaradev.role = lib.mkOption {
     type = lib.types.enum [ "desktop" "laptop" ];

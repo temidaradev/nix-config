@@ -324,7 +324,6 @@ in
         login.fprintAuth = false;
         sddm.fprintAuth = false;
       };
-    services.fwupd.enable = true;
     hardware.sensor.iio.enable = true;
     boot.kernelModules = [ "kvm-intel" ];
 
@@ -332,7 +331,6 @@ in
     # with linux-firmware. Camera privacy shutter is mechanical.
 
     environment.systemPackages = with pkgs; [
-      brightnessctl
       powertop
       acpi
       intel-npu-driver

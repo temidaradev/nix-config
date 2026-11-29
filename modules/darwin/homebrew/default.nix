@@ -89,7 +89,6 @@ in
       "qt"
       "winetricks"
 
-      "ffmpeg"
       "streamrip"
     ];
 

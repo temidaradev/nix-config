@@ -36,7 +36,12 @@ let
     "git log*"
     "git diff*"
     "git show*"
-    "git branch*"
+    "git branch"
+    "git branch --list*"
+    "git branch -a*"
+    "git branch -r*"
+    "git branch -v*"
+    "git branch --show-current"
     "git remote -v"
 
     "gh auth status*"

@@ -9,18 +9,21 @@
 # own patcher.ts (adding AcceleratedVideoDecodeLinuxGL to the enable-features
 # Chromium switch on Linux) and only had an effect when Nix built Vencord from
 # source. It is kept for reference should that ever be revisited.
-{ hmUsername, lib, pkgs, system, ... }:
+{ config, hmUsername, lib, pkgs, system, ... }:
 let
   isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
+  isDesktop = (config.temidaradev.role or null) == "desktop";
 
   # nixpkgs takes these as one string, unlike nixcord's list.
   commandLineArgs = lib.concatStringsSep " " (
     [ "--enable-blink-features=MiddleClickAutoscroll" ]
-    ++ lib.optionals (!isDarwin) [
+    ++ lib.optionals (!isDarwin && isDesktop) [
       # enable vaapi -- the Arc B580 is the only render node on this box, so
       # renderD128 is unambiguous. Kept explicit so a second GPU appearing
       # later cannot silently move VA-API onto the wrong node.
       "--render-node-override=/dev/dri/renderD128"
+    ]
+    ++ lib.optionals (!isDarwin) [
       # use wayland and enable IME
       "--ozone-platform-hint=auto"
       "--enable-wayland-ime"

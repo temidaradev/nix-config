@@ -38,10 +38,8 @@ with pkgs; [
   ffmpeg
   imagemagick
   mpv
-  glm
 
   # Apps / misc
   scrcpy
   cava
-  xmrig
 ]

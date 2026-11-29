@@ -1,8 +1,10 @@
-{ ... }:
+{ config, lib, ... }:
 
 {
-  hardware.opentabletdriver.enable = true;
+  config = lib.mkIf (config.temidaradev.role == "desktop") {
+    hardware.opentabletdriver.enable = true;
 
-  hardware.uinput.enable = true;
-  boot.kernelModules = [ "uinput" ];
+    hardware.uinput.enable = true;
+    boot.kernelModules = [ "uinput" ];
+  };
 }

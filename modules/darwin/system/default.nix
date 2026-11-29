@@ -29,7 +29,8 @@ in
   security.sudo.extraConfig = ''
     Defaults lecture = never
     Defaults pwfeedback
-    Defaults env_keep += "EDITOR PATH"
+    Defaults env_keep += "EDITOR"
+    Defaults secure_path = "/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   '';
 
   system.defaults = {
@@ -77,23 +78,23 @@ in
       AppleMetricUnits = 1;
       AppleTemperatureUnit = "Celsius";
     };
-    CustomUserPreferences."com.apple.symbolichotkeys".AppleSymbolicHotKeys =
-      let
-        spaceHotkey = keyCode: modifiers: {
-          enabled = 1;
-          value = {
-            type = "standard";
-            parameters = [ 65535 keyCode modifiers ];
+    CustomUserPreferences = {
+      "com.apple.symbolichotkeys".AppleSymbolicHotKeys =
+        let
+          spaceHotkey = keyCode: modifiers: {
+            enabled = 1;
+            value = {
+              type = "standard";
+              parameters = [ 65535 keyCode modifiers ];
+            };
           };
+        in
+        {
+          "79" = spaceHotkey 123 262144; # ctrl+left        move left a space
+          "80" = spaceHotkey 123 393216; # ctrl+shift+left  move left a space, with window
+          "81" = spaceHotkey 124 262144; # ctrl+right       move right a space
+          "82" = spaceHotkey 124 393216; # ctrl+shift+right move right a space, with window
         };
-      in
-      {
-        "79" = spaceHotkey 123 262144; # ctrl+left        move left a space
-        "80" = spaceHotkey 123 393216; # ctrl+shift+left  move left a space, with window
-        "81" = spaceHotkey 124 262144; # ctrl+right       move right a space
-        "82" = spaceHotkey 124 393216; # ctrl+shift+right move right a space, with window
-      };
-    CustomSystemPreferences = {
       "com.apple.desktopservices" = {
         DSDontWriteNetworkStores = true;
         DSDontWriteUSBStores = true;
@@ -129,11 +130,6 @@ in
         FxDefaultSearchScope = "SCcf";
         WarnOnEmptyTrash = false;
       };
-      # Dim keyboard backlight after 60s idle
-      "com.apple.CoreBrightness" = {
-        "Keyboard Dim Time" = 60;
-        KeyboardBacklight.KeyboardBacklightIdleDimTime = 60;
-      };
       # Maccy clipboard manager (installed via homebrew cask)
       "org.p0deje.Maccy" = {
         # control+command+v (carbonKeyCode 9 = v, carbonModifiers 4352 = control+command)
@@ -148,6 +144,13 @@ in
         showFooter = 0;
         showSearch = 1;
         showTitle = 0;
+      };
+    };
+    CustomSystemPreferences = {
+      # Dim keyboard backlight after 60s idle
+      "com.apple.CoreBrightness" = {
+        "Keyboard Dim Time" = 60;
+        KeyboardBacklight.KeyboardBacklightIdleDimTime = 60;
       };
     };
     dock = {

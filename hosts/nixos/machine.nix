@@ -1,4 +1,4 @@
-{ config, pkgs, system, flakeInputs, ... }:
+{ pkgs, ... }:
 
 let
   packages = import ./packages.nix { inherit pkgs; };
@@ -17,10 +17,5 @@ in
   boot.kernelParams = [ "amd_pstate=active" ];
   powerManagement.cpuFreqGovernor = "performance";
 
-  environment.systemPackages = packages.system ++ shared ++ [
-    flakeInputs.helium.packages.${system}.default
-    flakeInputs.kopuz.packages.${system}.default
-    flakeInputs.autolith.packages.${system}.default
-    flakeInputs.zen-browser.packages.${system}.default
-  ];
+  environment.systemPackages = packages.system ++ shared;
 }

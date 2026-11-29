@@ -4,7 +4,6 @@ with pkgs; {
   system = [
     # Shell + CLI
     bash
-    nushell
     git-lfs
     gnupg
     pinentry_mac
@@ -24,9 +23,7 @@ with pkgs; {
     nmap
     mtr
     inetutils
-    libpcap
     qemu
-    watchman
 
     # macOS hardware/embedded
     esptool
@@ -56,14 +53,6 @@ with pkgs; {
     graphicsmagick
     vips
     ghostscript
-
-    # SDL2
-    SDL2
-    SDL2_gfx
-    SDL2_image
-    SDL2_mixer
-    SDL2_net
-    SDL2_ttf
 
     # Networking
     nikto

@@ -13,7 +13,7 @@ nh darwin switch .   # macOS
 nh os switch .       # NixOS (either host, picked by hostname)
 ```
 
-Edit `hosts/<host>/packages.nix`, then rebuild. Mac GUI apps and brews go in `darwin/homebrew/default.nix`.
+Edit `hosts/<host>/packages.nix` (or `modules/nixos/packages.nix` for shared NixOS packages), then rebuild. Mac GUI apps and brews go in `modules/darwin/homebrew/default.nix`.
 
 Homebrew uses `cleanup = "uninstall"`: anything not in that file gets removed on rebuild. Don't `brew install` by hand, add it to the file.
 
@@ -29,15 +29,16 @@ modules/shared/       fonts, nix settings, packages common to all hosts
 ```
 
 `temidaradev.role` (`desktop` or `laptop`, set in `hosts/<host>/machine.nix`)
-switches desktop-only modules (xmrig, Samba, VMware, OpenTabletDriver) and
+switches desktop-only modules (Samba, VMware, OpenTabletDriver) and
 laptop-only ones on or off.
 
 ## Desktop: niri + a custom shell
 
 NixOS hosts boot into [niri](https://github.com/YaLTeR/niri) with a shell
-written in [Quickshell](https://quickshell.org) (QML). Plasma stays installed
-and selectable in SDDM. No Noctalia, Caelestia, waybar or mako: the shell is
-the bar, launcher, notification daemon, OSD, lock screen, session menu and desktop.
+written in [Quickshell](https://quickshell.org) (QML). Plasma and Hyprland
+(with Caelestia) stay installed and selectable in SDDM. Under niri, the custom
+Quickshell shell is the bar, launcher, notification daemon, OSD, lock screen,
+session menu and desktop.
 
 ```
 modules/home/dotfiles/niri/                  niri config; host-<hostname>.kdl holds the monitor block
@@ -76,5 +77,5 @@ After installing, replace its filesystems block with the output of
 
 Power is managed by [watt](https://github.com/NotAShelf/watt): on wall power
 everything runs at maximum performance, on battery it drops to power saving,
-and charge is held between 40 and 80 %. Thresholds live in
+and charge is held between 79 and 80 %. Thresholds live in
 `modules/nixos/laptop/default.nix`.

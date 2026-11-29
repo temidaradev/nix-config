@@ -11,7 +11,6 @@
     ./psql
     ./flatpak
     ./fwupd
-    ./xmrig
     ./samba
     ./syncthing
   ];
