@@ -222,6 +222,7 @@ let
       for name in ${lib.concatStringsSep " " discordModuleNames}; do
         if [[ -L "$dest/$name" || ! -d "$dest/$name" ]]; then fresh=0; fi
       done
+      [[ -f "$dest/installed.json" ]] || fresh=0
       [[ $fresh == 1 ]] && exit 0
 
       for name in ${lib.concatStringsSep " " discordModuleNames}; do
@@ -232,6 +233,7 @@ let
         rm -rf "''${dest:?}/$name"
         mv "$tmp" "$dest/$name"
       done
+      install -m 0644 "$src/installed.json" "$dest/installed.json"
       echo "$src" > "$stamp"
       echo "staged Discord modules from $src"
     '';
@@ -244,10 +246,7 @@ in
     "${vencordDir}/settings.json" = mutable settingsFile;
     "${vencordDir}/quickCss.css" = mutable ./quickCss.css;
     "${discordDir}/settings.json" = mutable discordSettingsFile;
-  } // lib.mapAttrs' (name: src: lib.nameValuePair "${vencordRoot}/themes/${name}" (mutable src)) localThemes
-  // lib.optionalAttrs isDarwin {
-    "${modulesDir}/installed.json" = mutable "${bundleModules}/installed.json";
-  };
+  } // lib.mapAttrs' (name: src: lib.nameValuePair "${vencordRoot}/themes/${name}" (mutable src)) localThemes;
 }
 # Gated on the `system` specialArg rather than pkgs: these options only exist
 # on nix-darwin, and deciding attribute names from pkgs would recurse.
