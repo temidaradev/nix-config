@@ -36,22 +36,22 @@ in
     openFirewall = true;
   };
 
-  environment.systemPackages = packages.system ++ shared ++ [
-    # `sudo eac-reboot`: boot the CachyOS-signed systemd-boot once and have it
-    # pick the cachyos-eac.conf entry, the only chain EAC accepts. The next
-    # reboot after that returns to the normal boot.
-    (pkgs.writeShellApplication {
-      name = "eac-reboot";
-      runtimeInputs = with pkgs; [ efibootmgr systemd gnused coreutils ];
-      text = ''
-        [ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
-        num=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\* CachyOS EAC.*/\1/p' | head -n1)
-        [ -n "$num" ] || { echo 'no "CachyOS EAC" firmware entry; run cachyos-eac-install' >&2; exit 1; }
-        efibootmgr --quiet --bootnext "$num"
-        bootctl set-oneshot cachyos-eac.conf
-        echo "Rebooting into CachyOS EAC (firmware entry $num)..."
-        systemctl reboot
-      '';
-    })
-  ];
+  # Keep the CachyOS-signed EAC boot entry in sync on every rebuild (once it has
+  # been installed with `sudo cachyos-eac-install`). The upstream installer
+  # leaves `init=` out of the entry, so NixOS' initrd can't find the system
+  # ("Failed to start Find NixOS closure"); add it here.
+  boot.loader.systemd-boot.extraInstallCommands = ''
+    eac_spec=/nix/var/nix/profiles/system/specialisation/eac
+    eac_entry=/efi/loader/entries/cachyos-eac.conf
+    if [ -d "$eac_spec" ] && [ -d /efi/EFI/cachyos-eac ]; then
+      ${pkgs.cachyosKernels.cachyos-eac-install}/bin/cachyos-eac-install \
+        --specialisation "$eac_spec" --esp /efi --no-firmware-entry >/dev/null 2>&1 \
+        && ${pkgs.gnused}/bin/sed -i \
+          "s|^options |options init=$(${pkgs.coreutils}/bin/readlink -f "$eac_spec")/init |" "$eac_entry" \
+        && echo "cachyos-eac: boot entry updated" \
+        || echo "cachyos-eac: WARNING, updating the EAC boot entry failed" >&2
+    fi
+  '';
+
+  environment.systemPackages = packages.system ++ shared;
 }
