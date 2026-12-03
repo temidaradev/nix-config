@@ -14,11 +14,21 @@
     device = "/dev/disk/by-uuid/671df35e-f8a7-47bb-a811-7e7103533e52";
     fsType = "ext4";
   };
-  fileSystems."/boot" = {
+  # The 200M ESP is shared with Windows and too small for NixOS kernels, so
+  # systemd-boot stays on the ESP (/efi) and kernels/initrds live on a 1G
+  # XBOOTLDR partition (/boot).
+  fileSystems."/efi" = {
     device = "/dev/disk/by-uuid/1EF7-EA14";
     fsType = "vfat";
     options = [ "fmask=0077" "dmask=0077" ];
   };
+  fileSystems."/boot" = {
+    device = "/dev/disk/by-uuid/27A7-A632";
+    fsType = "vfat";
+    options = [ "fmask=0077" "dmask=0077" ];
+  };
+  boot.loader.efi.efiSysMountPoint = "/efi";
+  boot.loader.systemd-boot.xbootldrMountPoint = "/boot";
   swapDevices = [ ];
 
   networking.useDHCP = lib.mkDefault true;

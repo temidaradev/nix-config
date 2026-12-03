@@ -24,7 +24,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     kopuz = {
-      url = "github:temidaradev/kopuz";
+      url = "git+https://github.com/temidaradev/kopuz?submodules=1";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     autolith.url = "github:lambda-symbolics/autolith";
@@ -32,13 +32,22 @@
       url = "github:caelestia-dots/shell";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # CachyOS-signed kernel + systemd-boot for Easy Anti-Cheat Linux v2 (Fortnite).
+    # Pinned to the reviewed commit; only its prebuilt EAC packages are used, so
+    # following our nixpkgs is fine.
+    nix-cachyos-kernel = {
+      url = "github:nonetrix/nix-cachyos-kernel-eac/74372b6f90a4d54ce649835a5d7991a969e316f1";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = inputs@{ self, nixpkgs, nix-darwin, hjem, nvf, zen-browser, helium, kopuz, autolith, caelestia-shell, ... }:
+  outputs = inputs@{ self, nixpkgs, nix-darwin, hjem, nvf, zen-browser, helium, kopuz, autolith, caelestia-shell, nix-cachyos-kernel, ... }:
     let
       lib = nixpkgs.lib;
 
       overlays = [
+        # Exposes pkgs.cachyosKernels.* for the cachyos-eac module.
+        nix-cachyos-kernel.overlays.default
         (final: prev: {
           avrdude = prev.avrdude.override { docSupport = false; };
           terminal-wakatime = final.callPackage ./modules/shared/pkgs/terminal-wakatime.nix { };
@@ -123,6 +132,7 @@
       nixosConfigurations.thinkpad = lib.nixosSystem {
         modules = [
           ./hosts/thinkpad/machine.nix
+          nix-cachyos-kernel.nixosModules.cachyos-eac
           (nixpkgs + "/nixos/modules/misc/nixpkgs/read-only.nix")
           { nixpkgs.pkgs = mkPkgs linuxSystem; }
           hjem.nixosModules.hjem
