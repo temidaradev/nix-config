@@ -28,6 +28,7 @@ let
     keys=/var/lib/sbctl/keys/db
     if [ -e "$keys/db.key" ]; then
       for f in ${esp}/EFI/systemd/systemd-bootx64.efi \
+               ${esp}/EFI/systemd/systemd-boot-fallbackx64.efi \
                ${esp}/EFI/BOOT/BOOTX64.EFI \
                ${xbootldr}/EFI/nixos/*.efi; do
         [ -e "$f" ] || continue

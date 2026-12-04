@@ -132,7 +132,6 @@
       nixosConfigurations.thinkpad = lib.nixosSystem {
         modules = [
           ./hosts/thinkpad/machine.nix
-          nix-cachyos-kernel.nixosModules.cachyos-eac
           (nixpkgs + "/nixos/modules/misc/nixpkgs/read-only.nix")
           { nixpkgs.pkgs = mkPkgs linuxSystem; }
           hjem.nixosModules.hjem

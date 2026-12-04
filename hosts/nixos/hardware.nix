@@ -35,13 +35,15 @@
     };
 
   fileSystems."/mnt/430GB-SSD" =
-    { device = "/dev/disk/by-uuid/aa932d4b-a5ec-4664-a1e0-063bf645ac5f";
-      fsType = "ext4";
+    { device = "/dev/disk/by-uuid/3EBC1F953F387044";
+      fsType = "ntfs3";
       options = [
         "rw"
+        "uid=1000"
+        "gid=100"
+        "umask=000"
+        "exec"
         "noatime"
-        "nodiratime"
-        "commit=60"
         "nofail"
         "x-systemd.device-timeout=5s"
       ];

@@ -2,6 +2,7 @@
 
 {
   imports = [
+    ./eac.nix
     ./steam
   ];
 
