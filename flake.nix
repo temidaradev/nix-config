@@ -28,6 +28,10 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     autolith.url = "github:lambda-symbolics/autolith";
+    clanman = {
+      url = "github:temidaradev/clanman";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     caelestia-shell = {
       url = "github:caelestia-dots/shell";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -41,7 +45,7 @@
     };
   };
 
-  outputs = inputs@{ self, nixpkgs, nix-darwin, hjem, nvf, zen-browser, helium, kopuz, autolith, caelestia-shell, nix-cachyos-kernel, ... }:
+  outputs = inputs@{ self, nixpkgs, nix-darwin, hjem, nvf, zen-browser, helium, kopuz, autolith, clanman, caelestia-shell, nix-cachyos-kernel, ... }:
     let
       lib = nixpkgs.lib;
 

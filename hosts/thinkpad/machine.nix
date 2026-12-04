@@ -7,6 +7,7 @@ in
 {
   imports = [
     ./hardware.nix
+    ./clanman.nix
     ../../modules/nixos
   ];
 
@@ -23,4 +24,11 @@ in
   };
 
   environment.systemPackages = packages.system ++ shared;
+
+  systemd.tmpfiles.rules = [
+    "w /sys/class/drm/card*/engine/rcs0/heartbeat_interval_ms - - - - 10000"
+    "w /sys/class/drm/card*/engine/ccs0/heartbeat_interval_ms - - - - 10000"
+    "w /sys/class/drm/card*/engine/rcs0/preempt_timeout_ms - - - - 60000"
+    "w /sys/class/drm/card*/engine/ccs0/preempt_timeout_ms - - - - 60000"
+  ];
 }

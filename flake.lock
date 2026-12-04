@@ -7,11 +7,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1795910479,
-        "narHash": "sha256-LRxoyFHLWfcv5j3+nvcvTs1xKItQBDEvt2aLrfzEmkM=",
+        "lastModified": 1796308137,
+        "narHash": "sha256-RkJhEadvxpIxk9wdWt22FzPNdF2JRlLYzyyBoM5RqYA=",
         "owner": "lambda-symbolics",
         "repo": "autolith",
-        "rev": "26c3ea94267f8ee72e74e3125ef8e10f335dfc76",
+        "rev": "6cdf9ab89d693c0e50baeb590b1964811f097844",
         "type": "github"
       },
       "original": {
@@ -54,16 +54,36 @@
         "quickshell": "quickshell"
       },
       "locked": {
-        "lastModified": 1795930117,
-        "narHash": "sha256-+QBholJ0C1+suhofL4ZyEvUnh4s7n7kJGRFlhoI3oRw=",
+        "lastModified": 1796303213,
+        "narHash": "sha256-LdV/q5+KgvHSDeTpOwGhUYjpNqy5GVA0tOAmnHsVYyA=",
         "owner": "caelestia-dots",
         "repo": "shell",
-        "rev": "d88fc0a1e40e4387c951caabc9b3c21c17fe116a",
+        "rev": "40bb89f2fd489929ecfbdbcb31abcda6295ead14",
         "type": "github"
       },
       "original": {
         "owner": "caelestia-dots",
         "repo": "shell",
+        "type": "github"
+      }
+    },
+    "clanman": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796389765,
+        "narHash": "sha256-gCHcJgT8l8N0AEYZhR9LFhXpdJn86zzxmfOMXSY2h2k=",
+        "owner": "temidaradev",
+        "repo": "clanman",
+        "rev": "4be5c09e9778cec0e916ea44fa58562efec92666",
+        "type": "github"
+      },
+      "original": {
+        "owner": "temidaradev",
+        "repo": "clanman",
         "type": "github"
       }
     },
@@ -268,7 +288,6 @@
     "kopuz": {
       "inputs": {
         "crane": "crane_2",
-        "kopuz-gpui": "kopuz-gpui",
         "kopuz-legacy": "kopuz-legacy",
         "nixpkgs": [
           "nixpkgs"
@@ -276,11 +295,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1796142470,
-        "narHash": "sha256-CKdDJT6MF7G/SxYf3J0Ab05qXWTeG9tdZy5SkKsb1WA=",
+        "lastModified": 1796308085,
+        "narHash": "sha256-Xme/0ZS018Hl3onNihoi7FyycgvI/o3f+7cjGO/OHAs=",
         "ref": "refs/heads/master",
-        "rev": "9a4d311ed7b1ba899dd08cf70da46ebdc6f8b3b6",
-        "revCount": 1809,
+        "rev": "5c3e8a081538b2ad786edea518ea23aba2d8f0fe",
+        "revCount": 1818,
         "submodules": true,
         "type": "git",
         "url": "https://github.com/temidaradev/kopuz"
@@ -289,22 +308,6 @@
         "submodules": true,
         "type": "git",
         "url": "https://github.com/temidaradev/kopuz"
-      }
-    },
-    "kopuz-gpui": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1796120561,
-        "narHash": "sha256-twhNg6hO3DioCBCyZAlN7YcU+szYEba3dBCcoG4RPsU=",
-        "owner": "Kopuz-org",
-        "repo": "kopuz-gpui",
-        "rev": "4afd2c7572757d9fbfe9ddaeb258b84babe09943",
-        "type": "github"
-      },
-      "original": {
-        "owner": "Kopuz-org",
-        "repo": "kopuz-gpui",
-        "type": "github"
       }
     },
     "kopuz-legacy": {
@@ -437,11 +440,11 @@
     },
     "nixpkgs_2": {
       "locked": {
-        "lastModified": 1795911899,
-        "narHash": "sha256-SBSMjrMszjivAkz/ppocNu6AF7GIxCeLJvV/V5C1fTg=",
-        "rev": "e713fda5ec9fad59317d86214b1ee646a11896ea",
+        "lastModified": 1796087880,
+        "narHash": "sha256-F5k2iGWFHyuGmoT591I+1h26ZbdInh3jETd62cCn8W4=",
+        "rev": "c555305170f8bdcc9d420912c04cdf3d6d61d08c",
         "type": "tarball",
-        "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1132319.e713fda5ec9f/nixexprs.tar.zst"
+        "url": "https://releases.nixos.org/nixos/unstable/nixos-27.05pre1133805.c555305170f8/nixexprs.tar.zst"
       },
       "original": {
         "id": "nixpkgs",
@@ -458,11 +461,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795910339,
-        "narHash": "sha256-q46KN+QmrbACln5iX/I7V7Ho6oQLKJmSK2CLc0SZmxs=",
+        "lastModified": 1796224063,
+        "narHash": "sha256-2+JsZxR3GzRDrThGKZOyG+LMeAfH0stib7RLyY8xbZ0=",
         "owner": "notashelf",
         "repo": "nvf",
-        "rev": "36c2bc3995208871b1e631a82ab078770c6d6ee1",
+        "rev": "9dc5dde27c3b41162f0762d6ad216e611c323379",
         "type": "github"
       },
       "original": {
@@ -496,6 +499,7 @@
       "inputs": {
         "autolith": "autolith",
         "caelestia-shell": "caelestia-shell",
+        "clanman": "clanman",
         "helium": "helium",
         "hjem": "hjem",
         "kopuz": "kopuz",
@@ -550,11 +554,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796106588,
-        "narHash": "sha256-bj2yR4dSCiiGGlzFOlJTc7O9/B8hqq6yQOeE3soRXfg=",
+        "lastModified": 1796272708,
+        "narHash": "sha256-FBoohwWijCJxc6tnkBSs6j0jBmDaKogwC/FJ8mLe5ME=",
         "owner": "0xc000022070",
         "repo": "zen-browser-flake",
-        "rev": "837e3a1bc8229981aa912bfaf1b90c797687150d",
+        "rev": "bcbb543bca0470d9da9125d5626d7a67be4a928a",
         "type": "github"
       },
       "original": {
