@@ -13,6 +13,7 @@ Singleton {
     property bool mediaOpen: false
     property bool dashOpen: false
     property real dashAnchorX: 0
+    property int dashTab: 0
     property bool wallpaperOpen: false
     property bool sidebarOpen: false
     property string sidebarTab: "home"

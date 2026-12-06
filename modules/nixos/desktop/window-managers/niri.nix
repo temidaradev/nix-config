@@ -192,10 +192,6 @@ in
 {
   programs.niri.enable = true;
 
-  # plasma6 and niri both set this at the same priority; niri wins on the
-  # SDDM login screen, Plasma stays selectable in the session menu.
-  services.displayManager.defaultSession = lib.mkForce "niri";
-
   environment.systemPackages = with pkgs; [
     quickshell
     xwayland-satellite   # niri spawns it automatically when found in PATH

@@ -47,6 +47,7 @@ in
       "niri/config.kdl".source = ./niri/config.kdl;
       "niri/host.kdl".source = if builtins.pathExists (./niri + "/host-${hostName}.kdl") then (./niri + "/host-${hostName}.kdl") else ./niri/host-temidaradev.kdl;
       "powerdevilrc".source = ./powerdevilrc;
+      "hypr/hyprland.lua".source = ./hypr/hyprland.lua;
 
       "niri/wallpaper.png".source = ./niri/wallpaper.png;
       "swappy/config".source = ./niri/swappy;

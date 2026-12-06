@@ -45,7 +45,7 @@
     "moe.kopuz.kopuz" "com.mitchellh.ghostty" "steam" "thunderbird" "org.jellyfin.JellyfinDesktop"
   ];
 
-  weather = { city = "Istanbul"; };
+  weather = { city = "Bursa"; };
 
   dashboard = { visualizer = !laptop; };   # cava bars in the media card (runs only while it is open)
   sidebar = { width = 600; };

@@ -100,7 +100,7 @@ BarPopup {
         }
         SessionButton { glyph: "⏻"; onClicked: { Launcher.hideControl(); Launcher.toggleSession() } }
         SessionButton { glyph: "󰜉"; onClicked: win.runAndClose(["systemctl", "reboot"]) }
-        SessionButton { glyph: "󰍃"; onClicked: win.runAndClose(["niri", "msg", "action", "quit", "--skip-confirmation"]) }
+        SessionButton { glyph: "󰍃"; onClicked: { Niri.quit(); Launcher.hideControl() } }
         SessionButton { glyph: "󰌾"; onClicked: { Launcher.hideControl(); Lock.lock() } }
         Text {
             anchors.verticalCenter: parent.verticalCenter

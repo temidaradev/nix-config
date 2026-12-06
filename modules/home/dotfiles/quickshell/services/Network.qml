@@ -16,13 +16,15 @@ Singleton {
     readonly property var primary: devices.find(d => d.state === "connected" && d.type !== "loopback" && !d.name.startsWith("wg") && !d.name.startsWith("docker") && !d.name.startsWith("br-") && !d.name.startsWith("vmnet")) || null
     readonly property var vpn: devices.find(d => d.state === "connected" && (d.type === "wireguard" || d.type === "tun" || d.name.startsWith("wg"))) || null
     readonly property var current: wifi.find(w => w.inUse) || null
+    property bool wifiEnabled: false
 
     Process {
         id: dev
-        command: ["sh", "-c", "nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status; echo ==; nmcli -t -f GENERAL.DEVICE,IP4.ADDRESS device show 2>/dev/null"]
+        command: ["sh", "-c", "nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status; echo ==; nmcli -t -f GENERAL.DEVICE,IP4.ADDRESS device show 2>/dev/null; echo ==; nmcli radio wifi"]
         stdout: StdioCollector {
             onStreamFinished: {
-                const [a, b] = text.split("==\n")
+                const [a, b, r] = text.split("==\n")
+                root.wifiEnabled = (r || "").trim() === "enabled"
                 const ip = {}
                 let cur = ""
                 for (const l of (b || "").split("\n")) {
@@ -60,5 +62,5 @@ Singleton {
     onHasWifiChanged: if (active && hasWifi) scanWifi()
     function connect(ssid) { Quickshell.execDetached(["sh", "-c", "nmcli device wifi connect '" + ssid.replace(/'/g, "'\\''") + "' || nm-connection-editor"]) }
     function disconnect(name) { Quickshell.execDetached(["nmcli", "connection", "down", name]) }
-    function toggleWifi(on) { Quickshell.execDetached(["nmcli", "radio", "wifi", on ? "on" : "off"]) }
+    function toggleWifi(on) { wifiEnabled = on; Quickshell.execDetached(["nmcli", "radio", "wifi", on ? "on" : "off"]) }
 }

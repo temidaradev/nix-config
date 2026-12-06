@@ -93,7 +93,7 @@ PanelWindow {
             return [
                 { glyph: "󰌾", title: "Lock", run: () => Lock.lock() },
                 { glyph: "󰤄", title: "Suspend", run: () => Quickshell.execDetached(["sh", "-c", "qs ipc call lock lock; systemctl suspend"]) },
-                { glyph: "󰍃", title: "Log out", run: () => Quickshell.execDetached(["niri", "msg", "action", "quit", "--skip-confirmation"]) },
+                { glyph: "󰍃", title: "Log out", run: () => Niri.quit() },
                 { glyph: "󰜉", title: "Reboot", run: () => Quickshell.execDetached(["systemctl", "reboot"]) },
                 { glyph: "⏻", title: "Shut down", run: () => Quickshell.execDetached(["systemctl", "poweroff"]) }
             ].filter(a => has(a.title)).map(a => ({ glyph: a.glyph, title: a.title, sub: "", run: a.run }))

@@ -22,7 +22,7 @@ PanelWindow {
     readonly property var actions: [
         { glyph: "󰌾", label: "Lock",     run: () => { Launcher.sessionOpen = false; Lock.lock() } },
         { glyph: "󰤄", label: "Suspend",  run: () => { Launcher.sessionOpen = false; Quickshell.execDetached(["sh", "-c", "qs ipc call lock lock; systemctl suspend"]) } },
-        { glyph: "󰍃", label: "Log out",  run: () => Quickshell.execDetached(["niri", "msg", "action", "quit", "--skip-confirmation"]) },
+        { glyph: "󰍃", label: "Log out",  run: () => Niri.quit() },
         { glyph: "󰜉", label: "Reboot",   run: () => Quickshell.execDetached(["systemctl", "reboot"]) },
         { glyph: "⏻", label: "Shut down", run: () => Quickshell.execDetached(["systemctl", "poweroff"]) }
     ]

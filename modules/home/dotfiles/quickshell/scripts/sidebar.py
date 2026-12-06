@@ -118,7 +118,81 @@ def audio():
     return result
 
 
+HYPR = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
+TRANSFORMS = ["normal", "90", "180", "270", "flipped", "flipped90", "flipped180", "flipped270"]
+
+
+def hypr_outputs():
+    result = []
+    for m in js("hyprctl", "-j", "monitors", "all", default=[]):
+        modes = []
+        for spec in m.get("availableModes", []):
+            found = re.match(r"(\d+)x(\d+)@([\d.]+)Hz", spec)
+            if not found:
+                continue
+            mode = {"width": int(found[1]), "height": int(found[2]), "refresh_rate": round(float(found[3]) * 1000), "is_preferred": not modes}
+            if not any(x["width"] == mode["width"] and x["height"] == mode["height"] and x["refresh_rate"] == mode["refresh_rate"] for x in modes):
+                modes.append(mode)
+        current = next((i for i, x in enumerate(modes) if x["width"] == m["width"] and x["height"] == m["height"] and abs(x["refresh_rate"] - m["refreshRate"] * 1000) < 50), None)
+        logical = None if m.get("disabled") else {"x": m["x"], "y": m["y"], "scale": m["scale"], "transform": TRANSFORMS[m.get("transform", 0) % 8].capitalize()}
+        result.append({"name": m["name"], "make": m.get("make", ""), "model": m.get("model") or m.get("description", ""), "modes": modes, "current_mode": current, "logical": logical, "vrr_supported": bool(m.get("hardwareDetails", {}).get("vrrCapable", True)), "vrr_enabled": bool(m.get("vrr"))})
+    return result
+
+
+def hypr_spec(output):
+    logical = output.get("logical")
+    if logical is None:
+        return {"output": output["name"], "disabled": True}
+    idx = output.get("current_mode")
+    mode = output["modes"][idx] if idx is not None else None
+    return {
+        "output": output["name"],
+        "mode": f'{mode["width"]}x{mode["height"]}@{mode["refresh_rate"] / 1000:g}' if mode else "preferred",
+        "position": f'{logical["x"]}x{logical["y"]}',
+        "scale": logical["scale"],
+        "transform": TRANSFORMS.index(str(logical.get("transform", "normal")).lower().replace("-", "")),
+        "vrr": 1 if output.get("vrr_enabled") else 0,
+    }
+
+
+def hypr_apply(spec):
+    def lua(v):
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        return json.dumps(v)
+    run("hyprctl", "eval", "hl.monitor({ " + ", ".join(f"{k} = {lua(v)}" for k, v in spec.items()) + " })")
+
+
+def hypr_display(output, kind, value, a):
+    if kind == "off":
+        return hypr_apply({"output": output["name"], "disabled": True})
+    if kind == "on":
+        return hypr_apply({"output": output["name"], "mode": "preferred", "position": "auto", "scale": 1})
+    if output.get("logical") is None:
+        raise ValueError("Enable the display first")
+    spec = hypr_spec(output)
+    if kind == "mode":
+        if not re.fullmatch(r"\d+x\d+@[\d.]+", value):
+            raise ValueError("Invalid mode")
+        spec["mode"] = value
+    elif kind == "scale":
+        scale = float(value)
+        if not 0.5 <= scale <= 4:
+            raise ValueError("Scale is outside the supported range")
+        spec["scale"] = scale
+    elif kind == "transform":
+        if value not in TRANSFORMS:
+            raise ValueError("Unsupported rotation")
+        spec["transform"] = TRANSFORMS.index(value)
+    elif kind == "vrr":
+        spec["vrr"] = 1 if value == "on" else 0
+    elif kind == "position":
+        spec["position"] = f"{safe_int(a['x'], -32768, 32768)}x{safe_int(a['y'], -32768, 32768)}"
+    hypr_apply(spec)
+
 def outputs():
+    if HYPR:
+        return hypr_outputs()
     raw = js("niri", "msg", "--json", "outputs", default={})
     return [dict(v, name=k) for k, v in raw.items()]
 
@@ -350,6 +424,10 @@ def safe_int(value, lo, hi):
 
 
 def restore_display(saved):
+    if HYPR:
+        for output in saved:
+            hypr_apply(hypr_spec(output))
+        return
     for output in saved:
         name, logical = output["name"], output.get("logical")
         if logical is None:
@@ -457,6 +535,13 @@ def action(a):
         if kind == "off" and sum(o.get("logical") is not None for o in available.values()) <= 1:
             raise ValueError("Keep at least one display enabled")
         begin_display()
+        if HYPR:
+            try:
+                hypr_display(available[name], kind, value, a)
+            except ValueError:
+                (STATE / "display-pending.json").unlink(missing_ok=True)
+                raise
+            return "Done"
         args = ["niri", "msg", "output", name, kind]
         if kind == "position":
             args += ["set", "--", str(safe_int(a["x"], -32768, 32768)), str(safe_int(a["y"], -32768, 32768))]

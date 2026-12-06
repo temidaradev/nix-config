@@ -1,4 +1,5 @@
 import QtQuick
+import qs
 import QtQuick.Controls
 import qs.services
 

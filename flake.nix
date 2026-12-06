@@ -32,10 +32,6 @@
       url = "github:temidaradev/clanman";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    caelestia-shell = {
-      url = "github:caelestia-dots/shell";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     # CachyOS-signed kernel + systemd-boot for Easy Anti-Cheat Linux v2 (Fortnite).
     # Pinned to the reviewed commit; only its prebuilt EAC packages are used, so
     # following our nixpkgs is fine.
@@ -45,7 +41,7 @@
     };
   };
 
-  outputs = inputs@{ self, nixpkgs, nix-darwin, hjem, nvf, zen-browser, helium, kopuz, autolith, clanman, caelestia-shell, nix-cachyos-kernel, ... }:
+  outputs = inputs@{ self, nixpkgs, nix-darwin, hjem, nvf, zen-browser, helium, kopuz, autolith, clanman, nix-cachyos-kernel, ... }:
     let
       lib = nixpkgs.lib;
 

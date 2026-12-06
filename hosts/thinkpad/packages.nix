@@ -55,10 +55,16 @@ let
     exec codex --profile qwen4 "$@"
   '';
 
+  qwen4-autolith = writeShellScriptBin "qwen4-autolith" ''
+    qwen4-server || exit 1
+    export AUTOLITH_QWEN4_KEY=local
+    exec autolith --model qwen4-local/qwen4 "$@"
+  '';
+
   qwen4-stop = writeShellScriptBin "qwen4-stop" ''
     PIDF="$HOME/.cache/qwen4-server.pid"
     if [ -f "$PIDF" ] && kill "$(cat "$PIDF")" 2>/dev/null; then rm -f "$PIDF"; echo "Qwen4 server stopped."; else rm -f "$PIDF"; echo "Not running."; fi
   '';
 in {
-  system = [ llama qwen4-server qwen4-claude qwen4-codex qwen4-stop ];
+  system = [ llama qwen4-server qwen4-claude qwen4-codex qwen4-autolith qwen4-stop ];
 }

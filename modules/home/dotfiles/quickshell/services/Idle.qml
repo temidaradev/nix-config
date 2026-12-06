@@ -30,7 +30,7 @@ Singleton {
     Process { id: restore; command: ["brightnessctl", "-q", "-c", "backlight", "-r"]; onExited: Brightness.refresh() }
     function powerOff() {
         screensOff = true
-        Quickshell.execDetached(["niri", "msg", "action", "power-off-monitors"])
+        Niri.powerOffMonitors()
     }
 
     component Monitor: IdleMonitor {

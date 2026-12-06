@@ -29,6 +29,7 @@
   };
   boot.loader.efi.efiSysMountPoint = "/efi";
   boot.loader.systemd-boot.xbootldrMountPoint = "/boot";
+  boot.loader.systemd-boot.consoleMode = "max";
   swapDevices = [ ];
 
   networking.useDHCP = lib.mkDefault true;

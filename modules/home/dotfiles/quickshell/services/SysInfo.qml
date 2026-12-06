@@ -163,7 +163,7 @@ Singleton {
             echo "board=$(cat $dmi/board_vendor 2>/dev/null) $(cat $dmi/board_name 2>/dev/null)"
             echo "bios=$(cat $dmi/bios_version 2>/dev/null) ($(cat $dmi/bios_date 2>/dev/null))"
             echo "shell=quickshell $(qs --version 2>/dev/null | head -1 | grep -oE '[0-9]+(\\.[0-9]+)+' | head -1)"
-            echo "wm=$(niri --version 2>/dev/null | sed 's/ (.*//')"
+            if [ -n "$HYPRLAND_INSTANCE_SIGNATURE" ]; then echo "wm=Hyprland $(Hyprland --version 2>/dev/null | head -1 | awk '{print $2}')"; else echo "wm=$(niri --version 2>/dev/null | sed 's/ (.*//')"; fi
             echo "memory=$(awk '/^MemTotal/{printf "%.1f GiB", $2/1048576}' /proc/meminfo)"
             echo "rootDisk=$(df -h --output=fstype,used,size,pcent / 2>/dev/null | awk 'NR==2{print $2" of "$3" used ("$4")  ·  "$1}')"
             echo "locale=$LANG"
@@ -223,11 +223,17 @@ Singleton {
     Process {
         id: outputs
         running: true
-        command: ["niri", "msg", "-j", "outputs"]
+        command: Niri.hyprland ? ["hyprctl", "-j", "monitors"] : ["niri", "msg", "-j", "outputs"]
         stdout: StdioCollector {
             onStreamFinished: {
                 try {
-                    const outs = Object.values(JSON.parse(text)).filter(o => o.current_mode !== null && o.current_mode !== undefined)
+                    const parsed = JSON.parse(text)
+                    const src = Niri.hyprland ? parsed.filter(o => !o.disabled).map(o => ({
+                        name: o.name, make: o.make, model: o.model, current_mode: 0,
+                        modes: [{ width: o.width, height: o.height, refresh_rate: o.refreshRate * 1000 }],
+                        physical_size: [o.physicalWidth, o.physicalHeight], logical: { scale: o.scale }, vrr_enabled: o.vrr
+                    })) : Object.values(parsed)
+                    const outs = src.filter(o => o.current_mode !== null && o.current_mode !== undefined)
                     root.displays = outs.map(o => {
                         const m = o.modes[o.current_mode]
                         const [w, h] = o.physical_size || [0, 0]

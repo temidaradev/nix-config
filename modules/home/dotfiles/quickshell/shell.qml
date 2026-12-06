@@ -17,7 +17,7 @@ ShellRoot {
             required property ShellScreen modelData
             Bar { screen: modelData }
             Desktop { screen: modelData }
-            Backdrop { screen: modelData }
+            LazyLoader { active: !Niri.hyprland; Backdrop { screen: modelData } }
         }
     }
 

@@ -12,7 +12,7 @@ BarPopup {
 
     readonly property var p: Network.primary
     readonly property real peak: Math.max(4096, ...SysStats.rxHist, ...SysStats.txHist)
-    readonly property bool wifiOn: Network.wifi.length > 0 || Network.current !== null
+    readonly property bool wifiOn: Network.wifiEnabled
     function glyphFor(type) { return type === "wifi" ? "󰤨" : type === "ethernet" ? "󰈀" : type === "wireguard" || type === "tun" ? "󰖂" : "󰛳" }
 
     PopupTitle {

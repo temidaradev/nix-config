@@ -1,7 +1,15 @@
 { config, lib, pkgs, flakeInputs, ... }:
 
 {
-  imports = [ flakeInputs.nix-cachyos-kernel.nixosModules.cachyos-eac ];
+  imports = [
+    flakeInputs.nix-cachyos-kernel.nixosModules.cachyos-eac
+    {
+      options.temidaradev.eac.xeKernelParams = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+      };
+    }
+  ];
 
   # Extra "eac" specialisation with the CachyOS-signed EAC kernel; installed as
   # its own CachyOS-signed boot entry by `sudo cachyos-eac-install`.
@@ -61,6 +69,17 @@
         grep -q '^options .*init=' "$entry" ||
           sed -i "s|^options |options init=$spec/init |" "$entry"
         grep -q "init=$spec/init" "$entry" || { echo "failed to add init= to $entry" >&2; exit 1; }
+        xe_entry=${config.boot.loader.efi.efiSysMountPoint}/loader/entries/cachyos-eac-xe.conf
+        xe_params=${lib.escapeShellArg (toString config.temidaradev.eac.xeKernelParams)}
+        target=cachyos-eac.conf
+        if [ -n "$xe_params" ]; then
+          sed -e 's/^title .*/title   CachyOS (EAC, xe)/' \
+              -e "s|^options .*|& $xe_params|" "$entry" > "$xe_entry"
+          if [ "''${1:-}" = xe ]; then target=cachyos-eac-xe.conf; fi
+        else
+          rm -f "$xe_entry"
+          if [ "''${1:-}" = xe ]; then echo "no xe params configured for this host" >&2; exit 1; fi
+        fi
         num=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\* CachyOS EAC.*/\1/p' | head -n1)
         [ -n "$num" ] || { echo 'no "CachyOS EAC" firmware entry; run cachyos-eac-install' >&2; exit 1; }
         # ASUS firmware ignores BootNext for an entry missing from BootOrder
@@ -73,8 +92,8 @@
           *) efibootmgr --quiet --bootorder "$order,$num" ;;
         esac
         efibootmgr --quiet --bootnext "$num"
-        bootctl set-oneshot cachyos-eac.conf
-        echo "Rebooting into CachyOS EAC (firmware entry $num)..."
+        bootctl set-oneshot "$target"
+        echo "Rebooting into CachyOS EAC ($target, firmware entry $num)..."
         systemctl reboot
       '';
     })

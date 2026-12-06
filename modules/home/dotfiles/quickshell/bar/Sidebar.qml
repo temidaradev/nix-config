@@ -529,7 +529,7 @@ PanelWindow {
                     Section { text: Theme.lab("Wi-Fi"); visible: Network.hasWifi }
                     Card {
                         visible: Network.hasWifi
-                        ToggleRow { label: "Wi-Fi"; on: Network.wifi.length > 0 || Network.current !== null; onToggled: v => Network.toggleWifi(v) }
+                        ToggleRow { label: "Wi-Fi"; on: Network.wifiEnabled; onToggled: v => Network.toggleWifi(v) }
                         Repeater {
                             model: Network.wifi.slice(0, 12)
                             ListRow {

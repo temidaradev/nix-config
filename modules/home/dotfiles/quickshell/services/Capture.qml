@@ -46,8 +46,8 @@ Singleton {
     }
 
     function shotArea() { Quickshell.execDetached(["niri-screenshot"]) }
-    function shotWindow() { Quickshell.execDetached(["niri", "msg", "action", "screenshot-window"]) }
-    function shotScreen() { Quickshell.execDetached(["niri", "msg", "action", "screenshot-screen"]) }
+    function shotWindow() { Niri.screenshotWindow() }
+    function shotScreen() { Niri.screenshotScreen() }
 
     // Region picking is its own process. Folded into the recorder as
     // `sh -c "g=$(slurp); exec wf-recorder"` the stop button was dead until slurp

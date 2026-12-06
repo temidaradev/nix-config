@@ -18,6 +18,13 @@ in
   # Required by Fortnite's EAC (see modules/nixos/gaming).
   boot.kernelParams = [ "intel_iommu=on" ];
 
+  temidaradev.eac.xeKernelParams = [ "xe.force_probe=7d51" "i915.force_probe=!7d51" ];
+
+  specialisation.xe.configuration = { config, ... }: {
+    system.nixos.tags = [ "xe" ];
+    boot.kernelParams = config.temidaradev.eac.xeKernelParams;
+  };
+
   services.tailscale = {
     enable = true;
     openFirewall = true;
