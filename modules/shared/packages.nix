@@ -42,4 +42,5 @@ with pkgs; [
   # Apps / misc
   scrcpy
   cava
+  sunbird
 ]

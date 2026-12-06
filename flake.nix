@@ -59,6 +59,7 @@
           sony-xm5 = final.callPackage ./modules/shared/pkgs/sony-xm5 { };
           mouse-battery = final.callPackage ./modules/shared/pkgs/mouse-battery { };
           airpods = final.callPackage ./modules/shared/pkgs/airpods { };
+          sunbird = final.callPackage ./modules/shared/pkgs/sunbird { };
         } // lib.optionalAttrs prev.stdenv.hostPlatform.isDarwin {
           # Remove once nixpkgs uses the platform's library extension in Bear's install hook.
           bear = prev.bear.overrideAttrs (old: {
