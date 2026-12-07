@@ -14,5 +14,7 @@
     hyprpaper
   ];
 
-  systemd.user.services.quickshell-niri.wantedBy = [ "wayland-session@hyprland.desktop.target" ];
+  systemd.user.services.quickshell-niri.wantedBy = [ "graphical-session.target" ];
+
+  systemd.settings.Manager.DefaultTimeoutStopSec = "10s";
 }
