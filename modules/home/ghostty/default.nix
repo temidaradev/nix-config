@@ -7,7 +7,7 @@ let
     font-size = 14
 
     background-image = ${./background.png}
-    background-image-opacity = 0.3
+    background-image-opacity = 0.2
     background-image-position = center
     background-image-fit = cover
     background-image-repeat = false

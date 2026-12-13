@@ -483,10 +483,10 @@ PanelWindow {
                     Card {
                         spacing: 8
                         Row { width: parent.width
-                            readonly property bool gpuLive: SysStats.gpuTemp > 0 || SysStats.gpu > 0
+                            readonly property bool gpuLive: SysStats.gpuAvailable || SysStats.gpuTemp > 0
                             Gauge { width: parent.width / 3; size: 80; value: SysStats.cpu; label: "CPU" + (SysStats.temp > 0 ? "  " + Math.round(SysStats.temp) + "°" : ""); center: Math.round(SysStats.cpu) + "%" }
                             Gauge { width: parent.width / 3; size: 80; value: SysStats.memTotal > 0 ? SysStats.memUsed / SysStats.memTotal * 100 : 0; label: "Memory"; color: Theme.green }
-                            Gauge { visible: parent.gpuLive; width: parent.width / 3; size: 80; value: SysStats.gpu > 0 ? SysStats.gpu : SysStats.gpuTemp; label: "GPU" + (SysStats.gpuTemp > 0 ? "  " + Math.round(SysStats.gpuTemp) + "°" : ""); center: SysStats.gpu > 0 ? Math.round(SysStats.gpu) + "%" : Math.round(SysStats.gpuTemp) + "°"; color: Theme.yellow }
+                            Gauge { visible: parent.gpuLive; width: parent.width / 3; size: 80; value: SysStats.gpuAvailable ? SysStats.gpu : SysStats.gpuTemp; label: "GPU" + (SysStats.gpuTemp > 0 ? "  " + Math.round(SysStats.gpuTemp) + "°" : ""); center: SysStats.gpuAvailable ? Math.round(SysStats.gpu) + "%" : Math.round(SysStats.gpuTemp) + "°"; color: Theme.yellow }
                             Gauge { visible: !parent.gpuLive; width: parent.width / 3; size: 80; value: SysStats.swapTotal > 0 ? SysStats.swapUsed / SysStats.swapTotal * 100 : 0; label: "Swap"; color: Theme.yellow } }
                         Row { width: parent.width; spacing: 8
                             Dim { text: "CPU"; width: 36; anchors.verticalCenter: parent.verticalCenter }
@@ -494,6 +494,9 @@ PanelWindow {
                         Row { width: parent.width; spacing: 8
                             Dim { text: "MEM"; width: 36; anchors.verticalCenter: parent.verticalCenter }
                             Sparkline { width: parent.width - 44; height: 36; values: SysStats.memHist; color: Theme.green } }
+                        Row { visible: SysStats.gpuAvailable; width: parent.width; spacing: 8
+                            Dim { text: "GPU"; width: 36; anchors.verticalCenter: parent.verticalCenter }
+                            Sparkline { width: parent.width - 44; height: 36; values: SysStats.gpuHist; color: Theme.yellow } }
                         KV { k: "Memory"; v: SysStats.fmtBytes(SysStats.memUsed) + " / " + SysStats.fmtBytes(SysStats.memTotal) }
                         KV { k: "Swap"; v: SysStats.fmtBytes(SysStats.swapUsed, 0) + " / " + SysStats.fmtBytes(SysStats.swapTotal, 0) }
                         KV { k: "Network"; v: "󰁅 " + SysStats.fmtRate(SysStats.rx) + "   󰁝 " + SysStats.fmtRate(SysStats.tx) }

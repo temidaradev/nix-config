@@ -27,7 +27,7 @@ BarPopup {
         PopupKV { visible: SysStats.swapTotal > 0; k: "Swap"; v: SysStats.fmtBytes(SysStats.swapUsed) + " / " + SysStats.fmtBytes(SysStats.swapTotal, 0) + "  (" + Math.round(pop.swapPct) + "%)" }
     }
     PopupSection { text: Theme.lab("Top processes") }
-    TopProcs { by: "mem" }
+    TopProcs { by: "mem"; active: pop.visible }
     Row {
         spacing: 6; topPadding: 4
         PopupButton { label: "󰍛  System monitor"; onClicked: { Launcher.menu = ""; Apps.spawn(["ghostty", "--title=btop", "-e", "btop"]) } }

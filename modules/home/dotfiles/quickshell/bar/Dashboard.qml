@@ -425,10 +425,21 @@ BarPopup {
                         }
                         Stat {
                             glyph: "󰢮"; label: "GPU"; tint: Theme.yellow
-                            value: SysStats.gpu > 0 ? Math.round(SysStats.gpu) + "%" : SysStats.gpuTemp > 0 ? Math.round(SysStats.gpuTemp) + " °C" : "—"
+                            value: SysStats.gpuAvailable ? Math.round(SysStats.gpu) + "%" : SysStats.gpuTemp > 0 ? Math.round(SysStats.gpuTemp) + " °C" : "—"
                             sub: SysInfo.gpuShort
-                            sub2: (SysStats.gpuTemp > 0 && SysStats.gpu > 0 ? Math.round(SysStats.gpuTemp) + " °C  ·  " : "") + (SysStats.gpuTotal > 0 ? SysStats.fmtBytes(SysStats.gpuUsed, 1) + " / " + SysStats.fmtBytes(SysStats.gpuTotal, 0) : "")
-                            Meter { anchors.bottom: parent.bottom; width: parent.width; pct: SysStats.gpu > 0 ? SysStats.gpu : SysStats.gpuTemp; tint: Theme.yellow }
+                            sub2: {
+                                const parts = []
+                                if (SysStats.gpuTemp > 0 && SysStats.gpuAvailable) parts.push(Math.round(SysStats.gpuTemp) + " °C")
+                                if (SysStats.gpuFreq > 0 && !(SysStats.gpuTemp > 0 && SysStats.gpuTotal > 0)) parts.push(Math.round(SysStats.gpuFreq) + " MHz")
+                                if (SysStats.gpuTotal > 0) parts.push(SysStats.fmtBytes(SysStats.gpuUsed, 1) + " / " + SysStats.fmtBytes(SysStats.gpuTotal, 0))
+                                else if (SysStats.gpuUsed > 0) parts.push(SysStats.fmtBytes(SysStats.gpuUsed, 1))
+                                return parts.join("  ·  ")
+                            }
+                            Item {
+                                anchors.fill: parent
+                                Sparkline { visible: SysStats.gpuAvailable; width: parent.width; height: parent.height; values: SysStats.gpuHist; color: Theme.yellow }
+                                Meter { visible: !SysStats.gpuAvailable; anchors.bottom: parent.bottom; width: parent.width; pct: SysStats.gpuTemp; tint: Theme.yellow }
+                            }
                         }
                         Stat {
                             glyph: "󰛳"; label: "Network"; tint: Theme.cyan

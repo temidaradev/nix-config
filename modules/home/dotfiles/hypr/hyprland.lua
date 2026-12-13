@@ -9,6 +9,8 @@ local function readFile(path)
     return s
 end
 
+local hostname = (readFile("/proc/sys/kernel/hostname") or ""):match("%S+")
+
 local function lidClosed()
     local s = readFile("/proc/acpi/button/lid/LID/state")
     return s ~= nil and s:find("closed") ~= nil
@@ -161,7 +163,7 @@ hl.animation({ leaf = "windowsIn",  enabled = true, speed = 1.6, bezier = "expo"
 hl.animation({ leaf = "windowsOut", enabled = true, speed = 1.4, bezier = "quad", style = "popin 90%" })
 hl.animation({ leaf = "windowsMove", enabled = true, speed = 2.5, bezier = "expo" })
 hl.animation({ leaf = "fade",       enabled = true, speed = 2,   bezier = "quad" })
-hl.animation({ leaf = "workspaces", enabled = true, speed = 2.5, bezier = "expo", style = "slidevert" })
+hl.animation({ leaf = "workspaces", enabled = hostname ~= "thinkpad", speed = 2.5, bezier = "expo", style = "slidevert" })
 
 hl.gesture({ fingers = 3, direction = "horizontal", action = "workspace" })
 

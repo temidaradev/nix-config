@@ -5,14 +5,14 @@
 with pkgs;
 let
   llama = (llama-cpp.override { vulkanSupport = true; }).overrideAttrs (old: rec {
-    version = "1.1.1";
+    version = "13146";
     src = fetchFromGitHub {
       owner = "ggml-org";
       repo = "llama.cpp";
-      tag = "v${version}";
-      hash = "sha256-TbaztJwADE4M3BsdAQ/tz44UuzHWDRU6uWZWInzjgLw=";
+      tag = "b${version}";
+      hash = "sha256-Q5bRhW9WPTwFSnocvBFf2/2VyC3MKil0rSYH6nmo2YE=";
     };
-    npmDepsHash = "sha256-ogXf1Ay3TnCLbkMcXVHdZhxL3PzJdlMT+RyXpcy/Qrw=";
+    npmDepsHash = "sha256-DTRhawes52okfj8z8F5fhrU7KeAOUoxyAcb1xaaRyiw=";
   });
 
   qwen4Port = "8002";
@@ -26,7 +26,9 @@ let
     echo "Starting Qwen4 35B-A3B on GPU (log: $LOG)..."
     nohup ${llama}/bin/llama-server \
       -m "$MODEL" --alias qwen4 --jinja -ngl 99 -c ${qwen4Ctx} --parallel 1 -fa on \
-      --load-mode none -ub 512 -b 2048 \
+      --load-mode none -ub 2048 -b 2048 \
+      --spec-type draft-mtp --spec-draft-n-max 2 \
+      --chat-template-kwargs '{"reasoning_effort":"low"}' \
       --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
       --host 127.0.0.1 --port "$PORT" "$@" >"$LOG" 2>&1 &
     echo $! > "$HOME/.cache/qwen4-server.pid"

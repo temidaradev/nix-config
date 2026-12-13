@@ -116,7 +116,7 @@ PanelWindow {
                         text: marquee.full
                         SequentialAnimation on x {
                             id: scroll
-                            running: marquee.overflow && !nowPlaying.hovered && !Theme.reducedMotion
+                            running: marquee.overflow && !nowPlaying.hovered && !Theme.reducedMotion && !Battery.saving
                             loops: Animation.Infinite
                             PauseAnimation { duration: 2000 }
                             NumberAnimation { from: 0; to: marquee.width - label.implicitWidth - 12; duration: Math.max(1000, (label.implicitWidth - marquee.width) * 25); easing.type: Easing.Linear }

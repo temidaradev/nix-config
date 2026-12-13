@@ -32,8 +32,13 @@ let
           pl1=15000000; pl2=20000000
         fi
         offset=25; interval=20
-        aspm=powersave; watchdog=0; writeback=1500
+        aspm=powersupersave; watchdog=0; writeback=1500
       fi
+
+      pinned=$(cat /var/lib/power-tune/aspm 2>/dev/null || true)
+      case "$pinned" in
+        default|performance|powersave|powersupersave) aspm=$pinned ;;
+      esac
 
       apply "$pl1" "$rapl/constraint_0_power_limit_uw"
       apply "$pl2" "$rapl/constraint_1_power_limit_uw"
@@ -140,6 +145,27 @@ let
     got_end=$(cat "$endf")
     printf 'charge thresholds: start=%s end=%s\n' "$got_start" "$got_end"
     [ "$got_start" = "$want_start" ] && [ "$got_end" = "$want_end" ]
+  '';
+
+  power-tune = pkgs.writeShellScriptBin "power-tune" ''
+    set -eu
+    state=/var/lib/power-tune
+
+    case "''${1-}:''${2-}" in
+      aspm:auto)
+        rm -f "$state/aspm"
+        ;;
+      aspm:default|aspm:performance|aspm:powersave|aspm:powersupersave)
+        mkdir -p "$state"
+        printf '%s\n' "$2" > "$state/aspm"
+        ;;
+      *)
+        echo "usage: power-tune aspm auto|default|performance|powersave|powersupersave" >&2
+        exit 2
+        ;;
+    esac
+
+    systemctl restart rapl-mmio-reapply
   '';
 
   charge-full = pkgs.writeShellScriptBin "charge-full" ''
@@ -336,6 +362,7 @@ in
       intel-npu-driver
       power-profiles-daemon   # only for the powerprofilesctl CLI (daemon is watt)
       battery-charge-ctl
+      power-tune
       charge-full
       charge-limit
     ];
@@ -350,6 +377,10 @@ in
           }
           {
             command = "/run/current-system/sw/bin/battery-charge-ctl limit";
+            options = [ "NOPASSWD" ];
+          }
+          {
+            command = "/run/current-system/sw/bin/power-tune aspm *";
             options = [ "NOPASSWD" ];
           }
         ];

@@ -43,6 +43,22 @@ BarPopup {
         color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.smallSize - 1
     }
 
+    PopupSection { text: Theme.lab("PCIe link power"); visible: Power.watt && Power.aspm !== "" }
+    Flow {
+        visible: Power.watt && Power.aspm !== ""
+        width: parent.width; spacing: 6
+        Repeater {
+            model: Power.aspmModes
+            PopupButton { required property string modelData; label: Power.aspmLabel(modelData); on: Power.aspmMode === modelData; onClicked: Power.setAspm(modelData) }
+        }
+    }
+    Text {
+        visible: Power.watt && Power.aspm !== ""
+        width: parent.width; wrapMode: Text.Wrap
+        text: "Active: " + Power.aspmLabel(Power.aspm) + (Power.aspmPinned ? "  ·  pinned" : "  ·  auto: balanced on AC, powersupersave on battery")
+        color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize - 2
+    }
+
     PopupSection { text: Theme.lab("Brightness"); visible: Brightness.present }
     PopupSlider {
         id: bri

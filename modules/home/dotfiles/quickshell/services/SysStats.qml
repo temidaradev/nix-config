@@ -17,13 +17,18 @@ Singleton {
     property real memCached: 0
     property real swapTotal: 0
     property real swapUsed: 0
-    property real gpu: 0          // busy percent, 0 where the driver doesn't expose it
+    property real gpu: 0          // busy percent
+    property bool gpuAvailable: false
     property real gpuUsed: 0
     property real gpuTotal: 0
+    property real _gpuFreqAct: 0
+    property real _gpuFreqCur: 0
+    readonly property real gpuFreq: _gpuFreqAct > 0 ? _gpuFreqAct : _gpuFreqCur
     property real rx: 0           // bytes/s
     property real tx: 0
     property var cpuHist: []      // last 60 samples, percent
     property var memHist: []
+    property var gpuHist: []
     property var rxHist: []
     property var txHist: []
     property string load: ""
@@ -63,12 +68,31 @@ Singleton {
                         [ -n "$f" ] && echo "gpuTemp=$f" ;;
                 esac
             done
-            for c in /sys/class/drm/card[0-9]*/device; do
-                [ -r "$c/gpu_busy_percent" ] && echo "gpuBusy=$c/gpu_busy_percent"
-                [ -r "$c/mem_info_vram_used" ] && echo "gpuUsed=$c/mem_info_vram_used"
-                [ -r "$c/mem_info_vram_total" ] && echo "gpuTotal=$c/mem_info_vram_total"
-                [ -r "$c/tile0/physical_vram_size_bytes" ] && echo "gpuTotal=$c/tile0/physical_vram_size_bytes"
+            card=""
+            for c in /sys/class/drm/card[0-9] /sys/class/drm/card[0-9][0-9]; do
+                [ -d "$c/device" ] || continue
+                if [ -d "$c/device/hwmon" ]; then card="$c"; break; fi
+                [ -z "$card" ] && [ "$(cat "$c/device/boot_vga" 2>/dev/null)" = "1" ] && card="$c"
             done
+            if [ -z "$card" ]; then
+                for c in /sys/class/drm/card[0-9] /sys/class/drm/card[0-9][0-9]; do
+                    [ -d "$c/device" ] && { card="$c"; break; }
+                done
+            fi
+            if [ -n "$card" ]; then
+                d="$card/device"
+                echo "gpuPdev=$(basename "$(readlink -f "$d")")"
+                [ -r "$d/gpu_busy_percent" ] && echo "gpuBusy=$d/gpu_busy_percent"
+                [ -r "$d/mem_info_vram_used" ] && echo "gpuUsed=$d/mem_info_vram_used"
+                [ -r "$d/mem_info_vram_total" ] && echo "gpuTotal=$d/mem_info_vram_total"
+                [ -r "$d/tile0/physical_vram_size_bytes" ] && echo "gpuTotal=$d/tile0/physical_vram_size_bytes"
+                for f in "$card/gt/gt0/rps_act_freq_mhz" "$d/tile0/gt0/freq0/act_freq" "$card/gt_act_freq_mhz"; do
+                    [ -r "$f" ] && { echo "gpuFreqAct=$f"; break; }
+                done
+                for f in "$card/gt/gt0/rps_cur_freq_mhz" "$d/tile0/gt0/freq0/cur_freq" "$card/gt_cur_freq_mhz"; do
+                    [ -r "$f" ] && { echo "gpuFreqCur=$f"; break; }
+                done
+            fi
         `]
         stdout: StdioCollector {
             onStreamFinished: {
@@ -78,6 +102,7 @@ Singleton {
                     if (i > 0 && !s[l.slice(0, i)]) s[l.slice(0, i)] = l.slice(i + 1)
                 }
                 root.sensors = s
+                root.sampleGpuFdinfo()
             }
         }
     }
@@ -154,9 +179,134 @@ Singleton {
     SensorReader { id: cpuTemp; key: "temp"; scale: 1000 }
     SensorReader { id: gpuTempR; key: "gpuTemp"; scale: 1000 }
     SensorReader { id: nvmeTempR; key: "nvmeTemp"; scale: 1000; path: root.sensors.nvme ?? "" }
-    SensorReader { id: gpuBusy; key: "gpu"; path: root.sensors.gpuBusy ?? "" }
+    Reader {
+        id: gpuBusy
+        path: root.sensors.gpuBusy ?? ""
+        onLoaded: {
+            const v = parseInt(text())
+            if (!isNaN(v)) {
+                root.gpu = Math.max(0, Math.min(100, v))
+                root.gpuAvailable = true
+                root.gpuHist = root.push(root.gpuHist, root.gpu)
+            }
+        }
+    }
     SensorReader { id: gpuUsedR; key: "gpuUsed" }
     SensorReader { key: "gpuTotal" }
+    SensorReader { id: gpuFreqActR; key: "_gpuFreqAct"; path: root.sensors.gpuFreqAct ?? "" }
+    SensorReader { id: gpuFreqCurR; key: "_gpuFreqCur"; path: root.sensors.gpuFreqCur ?? "" }
+
+    // Unprivileged DRM fdinfo fallback for drivers without sysfs gpu_busy_percent (Intel i915 & xe).
+    property var _gpuPrevE: ({})
+    property var _gpuPrevC: ({})
+    property real _gpuAt: 0
+    property int _gpuTick: 0
+    Process {
+        id: gpuFdinfo
+        command: ["sh", "-c", `
+            find /proc/[0-9]*/fd -maxdepth 1 -lname '/dev/dri/*' 2>/dev/null | awk -v pdev="$1" '
+                function to_bytes(v, u) {
+                    if (u == "KiB") return v * 1024
+                    if (u == "MiB") return v * 1048576
+                    if (u == "GiB") return v * 1073741824
+                    return v
+                }
+                {
+                    f = $0
+                    sub(/\\/fd\\//, "/fdinfo/", f)
+                    seen = 0; cid = ""; cp = ""; mv = 0; ms = 0
+                    delete eng; delete cyc; delete tot; delete cap
+                    while ((getline line < f) > 0) {
+                        n = split(line, a, /[ \\t]+/)
+                        if (n < 2) continue
+                        k = a[1]
+                        if (k == "drm-driver:") seen = 1
+                        else if (k == "drm-client-id:") cid = a[2]
+                        else if (k == "drm-pdev:") cp = a[2]
+                        else if (index(k, "drm-engine-capacity-") == 1) {
+                            e = substr(k, 21); sub(/:$/, "", e); cap[e] = a[2] + 0
+                        } else if (index(k, "drm-engine-") == 1) {
+                            e = substr(k, 12); sub(/:$/, "", e); eng[e] = a[2] + 0
+                        } else if (index(k, "drm-cycles-") == 1) {
+                            e = substr(k, 12); sub(/:$/, "", e); cyc[e] = a[2] + 0
+                        } else if (index(k, "drm-total-cycles-") == 1) {
+                            e = substr(k, 18); sub(/:$/, "", e); tot[e] = a[2] + 0
+                        } else if (k ~ /^drm-resident-(vram|local)/) {
+                            mv += to_bytes(a[2] + 0, a[3])
+                        } else if (k ~ /^drm-resident-(system|gtt)/) {
+                            ms += to_bytes(a[2] + 0, a[3])
+                        }
+                    }
+                    close(f)
+                    if (!seen || cid == "" || (pdev != "" && cp != "" && cp != pdev)) next
+                    ck = cp ":" cid
+                    if (ck in done) next
+                    done[ck] = 1
+                    vram += mv; sysm += ms
+                    for (e in eng) printf "E\\t%s\\t%s\\t%.0f\\t%d\\n", ck, e, eng[e], (e in cap ? cap[e] : 1)
+                    for (e in cyc) if (e in tot) printf "C\\t%s\\t%s\\t%.0f\\t%.0f\\t%d\\n", ck, e, cyc[e], tot[e], (e in cap ? cap[e] : 1)
+                }
+                END { printf "M\\t%.0f\\t%.0f\\n", vram, sysm }
+            '
+        `, "_", root.sensors.gpuPdev ?? ""]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const now = Date.now()
+                const curE = {}, curC = {}
+                let vram = 0, sysm = 0, hasEngines = false
+                for (const l of text.trim().split("\n")) {
+                    const p = l.split("\t")
+                    if (p[0] === "E" && p.length >= 5) {
+                        hasEngines = true
+                        curE[p[1] + "|" + p[2]] = { eng: p[2], val: Number(p[3]) || 0, cap: Math.max(1, Number(p[4]) || 1) }
+                    } else if (p[0] === "C" && p.length >= 6) {
+                        hasEngines = true
+                        curC[p[1] + "|" + p[2]] = { eng: p[2], cyc: Number(p[3]) || 0, tot: Number(p[4]) || 0, cap: Math.max(1, Number(p[5]) || 1) }
+                    } else if (p[0] === "M" && p.length >= 3) {
+                        vram = Number(p[1]) || 0
+                        sysm = Number(p[2]) || 0
+                    }
+                }
+                if (!root.sensors.gpuUsed && (vram > 0 || sysm > 0))
+                    root.gpuUsed = root.gpuTotal > 0 ? vram : (vram > 0 ? vram : sysm)
+                if (hasEngines && root._gpuAt > 0 && now > root._gpuAt) {
+                    const dtNs = (now - root._gpuAt) * 1e6
+                    const engNs = {}, engCap = {}
+                    for (const k in curE) {
+                        const prev = root._gpuPrevE[k]
+                        if (!prev) continue
+                        const e = curE[k].eng
+                        engNs[e] = (engNs[e] || 0) + Math.max(0, curE[k].val - prev.val)
+                        engCap[e] = curE[k].cap
+                    }
+                    const cycSum = {}, cycTot = {}, cycCap = {}
+                    for (const k in curC) {
+                        const prev = root._gpuPrevC[k]
+                        if (!prev) continue
+                        const e = curC[k].eng
+                        cycSum[e] = (cycSum[e] || 0) + Math.max(0, curC[k].cyc - prev.cyc)
+                        cycTot[e] = Math.max(cycTot[e] || 0, Math.max(0, curC[k].tot - prev.tot))
+                        cycCap[e] = curC[k].cap
+                    }
+                    let pct = 0
+                    for (const e in engNs) pct = Math.max(pct, engNs[e] / (dtNs * engCap[e]) * 100)
+                    for (const e in cycSum) if (cycTot[e] > 0) pct = Math.max(pct, cycSum[e] / (cycTot[e] * cycCap[e]) * 100)
+                    root.gpu = Math.max(0, Math.min(100, pct))
+                    root.gpuAvailable = true
+                    root.gpuHist = root.push(root.gpuHist, root.gpu)
+                }
+                if (hasEngines) {
+                    root._gpuPrevE = curE
+                    root._gpuPrevC = curC
+                    root._gpuAt = now
+                }
+            }
+        }
+    }
+    function sampleGpuFdinfo() {
+        if (!root.sensors.gpuBusy && root.sensors.gpuPdev && !gpuFdinfo.running)
+            gpuFdinfo.running = true
+    }
 
     Timer {
         interval: root.interval; repeat: true; triggeredOnStart: true
@@ -164,10 +314,12 @@ Singleton {
         onTriggered: {
             stat.reload(); mem.reload(); net.reload()
             if (root.watched) loadavg.reload()
-            for (const r of [cpuTemp, gpuTempR, nvmeTempR, gpuBusy, gpuUsedR]) if (r.path !== "") r.reload()
+            for (const r of [cpuTemp, gpuTempR, nvmeTempR, gpuBusy, gpuUsedR, gpuFreqActR, gpuFreqCurR]) if (r.path !== "") r.reload()
+            root._gpuTick = (root._gpuTick + 1) % 3
+            if (root.watched || (!Battery.saving && root._gpuTick === 0)) root.sampleGpuFdinfo()
         }
     }
-    onSamplingChanged: if (sampling) { _rx = -1; _total = 0 }
+    onSamplingChanged: if (sampling) { _rx = -1; _total = 0; _gpuAt = 0; _gpuPrevE = ({}); _gpuPrevC = ({}) }
 
     Reader {
         id: loadavg
@@ -201,5 +353,5 @@ Singleton {
         running: root.sampling; repeat: true; triggeredOnStart: true
         onTriggered: root.refreshSlow()
     }
-    onWatchedChanged: if (watched) refreshSlow()
+    onWatchedChanged: if (watched) { refreshSlow(); sampleGpuFdinfo() }
 }

@@ -13,7 +13,31 @@ Singleton {
 
     Process { id: get; command: ["powerprofilesctl", "get"]; stdout: StdioCollector { onStreamFinished: root.profile = text.trim() } }
     Process { id: wattCheck; command: ["systemctl", "is-active", "watt"]; stdout: StdioCollector { onStreamFinished: root.watt = text.trim() === "active" } }
-    function refresh() { get.running = true; wattCheck.running = true }
+    property string aspm: ""
+    property string aspmPinned: ""
+    readonly property var aspmModes: ["auto", "performance", "default", "powersave", "powersupersave"]
+    function aspmLabel(m) { return m === "default" ? "balanced" : m }
+    readonly property string aspmMode: aspmPinned || "auto"
+
+    Process {
+        id: aspmGet
+        command: ["sh", "-c", "cat /sys/module/pcie_aspm/parameters/policy; cat /var/lib/power-tune/aspm 2>/dev/null"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const lines = text.split("\n")
+                root.aspm = (lines[0].match(/\[(\w+)\]/) || ["", ""])[1]
+                root.aspmPinned = root.aspmModes.includes((lines[1] || "").trim()) ? lines[1].trim() : ""
+            }
+        }
+    }
+    Process { id: aspmSet; onExited: aspmGet.running = true }
+    function setAspm(mode) {
+        aspmPinned = mode === "auto" ? "" : mode
+        aspmSet.command = ["sudo", "-n", "/run/current-system/sw/bin/power-tune", "aspm", mode]
+        aspmSet.running = true
+    }
+
+    function refresh() { get.running = true; wattCheck.running = true; aspmGet.running = true }
     function set(p) { Quickshell.execDetached(["powerprofilesctl", "set", p]); profile = p }
 
     function term(title, cmd) {

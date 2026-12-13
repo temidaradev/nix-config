@@ -8,6 +8,7 @@ Column {
     id: tp
     property string by: "cpu"
     property int count: 5
+    property bool active: true
     property var rows: []
     width: parent.width; spacing: 2
 
@@ -25,7 +26,7 @@ Column {
             })
         }
     }
-    Timer { interval: 3000; running: true; repeat: true; triggeredOnStart: true; onTriggered: if (!proc.running) proc.running = true }
+    Timer { interval: 3000; running: tp.active; repeat: true; triggeredOnStart: true; onTriggered: if (!proc.running) proc.running = true }
 
     Text { visible: tp.rows.length === 0; text: "…"; color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize - 1 }
     Repeater {

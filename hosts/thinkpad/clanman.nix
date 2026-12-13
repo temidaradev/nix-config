@@ -5,6 +5,8 @@ let
 
   clanmand = upstream.clanmand.overrideAttrs (old: {
     buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.sqlite ];
+    # Git integration tests need git before the runtime wrapper is installed.
+    nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.git ];
   });
 
   clanman = upstream // {

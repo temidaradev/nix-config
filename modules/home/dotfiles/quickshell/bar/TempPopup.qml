@@ -37,7 +37,7 @@ BarPopup {
 
     Text { text: "Sensors"; color: Theme.fg; font.bold: true; font.family: Theme.font; font.pointSize: Theme.fontSize }
     TempRow { glyph: "󰻠"; label: "CPU  (" + SysInfo.cpuShort + ")"; value: SysStats.temp; warn: 85; max: 95; extra: Math.round(SysStats.cpu) + "% load" }
-    TempRow { glyph: "󰢮"; label: "GPU  (" + SysInfo.gpuShort + ")"; value: SysStats.gpuTemp; warn: 85; max: 100; extra: SysStats.gpu > 0 ? Math.round(SysStats.gpu) + "% load" : "" }
+    TempRow { glyph: "󰢮"; label: "GPU  (" + SysInfo.gpuShort + ")"; value: SysStats.gpuTemp; warn: 85; max: 100; extra: SysStats.gpuAvailable ? Math.round(SysStats.gpu) + "% load" : "" }
     TempRow { glyph: "󰋊"; label: "NVMe"; value: SysStats.nvmeTemp; warn: 70; max: 85 }
     Text {
         width: parent.width; topPadding: 4
