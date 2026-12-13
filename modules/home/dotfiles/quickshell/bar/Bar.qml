@@ -264,7 +264,9 @@ PanelWindow {
                 color: Launcher.tempOpen ? Theme.ink(0x40) : (hovered ? Theme.ink(0x2a) : "transparent")
                 BarText { text: "󰔏"; color: SysStats.temp > 80 ? Theme.red : Theme.accent; font.pointSize: 12 }
                 BarText { text: Math.round(SysStats.temp) + "°"; font.pointSize: Theme.smallSize }
-                BarText { visible: SysStats.gpuTemp > 0; text: "󰢮"; color: SysStats.gpuTemp > 85 ? Theme.red : Theme.accent; font.pointSize: 12 }
+                readonly property bool showGpuLoad: SysStats.gpuAvailable && !Battery.saving
+                BarText { visible: SysStats.gpuTemp > 0 || tempBtn.showGpuLoad; text: "󰢮"; color: SysStats.gpuTemp > 85 ? Theme.red : Theme.accent; font.pointSize: 12 }
+                BarText { visible: tempBtn.showGpuLoad; text: Math.round(SysStats.gpu) + "%"; font.pointSize: Theme.smallSize; width: 30; horizontalAlignment: Text.AlignRight }
                 BarText { visible: SysStats.gpuTemp > 0; text: Math.round(SysStats.gpuTemp) + "°"; font.pointSize: Theme.smallSize }
                 onClicked: Launcher.toggleTemps(tempBtn.mapToItem(null, 0, 0).x + tempBtn.width / 2)
             }

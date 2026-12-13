@@ -101,6 +101,17 @@
   ]) ++ [
     flakeInputs.helium.packages.${system}.default
     flakeInputs.kopuz.packages.${system}.default
+    # Keep Plasma Discover alongside App Center and show both on Hyprland.
+    (flakeInputs.appcenter.packages.${system}.default.overrideAttrs (old: {
+      postInstall = (old.postInstall or "") + ''
+        rm "$out/bin/"{discover,plasma-discover,flufflinux-discover}
+        rm "$out/share/applications/"org.kde.discover*.desktop
+        rm "$out/share/icons/hicolor/scalable/apps/"{plasmadiscover,flufflinuxplasmadiscover}.svg
+        sed -i -e '/^OnlyShowIn=/d' -e 's/^NoDisplay=true$/NoDisplay=false/' \
+          -e 's/^Exec=flufflinux-appcenter /Exec=flufflinux-appcenter --desktopfile flufflinux-appcenter /' \
+          "$out/share/applications/flufflinux-appcenter.desktop"
+      '';
+    }))
     flakeInputs.autolith.packages.${system}.default
     flakeInputs.zen-browser.packages.${system}.default
   ];

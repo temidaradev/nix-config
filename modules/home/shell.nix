@@ -48,7 +48,7 @@ let
     }
 
     export GPG_TTY=$(tty)
-    export PATH="$HOME/.local/bin:$HOME/go/bin:$HOME/.cargo/bin:$PATH"
+    export PATH="$HOME/.local/bin:$HOME/go/bin:$HOME/.cargo/bin:$HOME/.gemini/bin:$PATH"
 
     # Pager: quit if one screen, case-insensitive incremental search,
     # no line wrapping, keep colors, highlight unread portion

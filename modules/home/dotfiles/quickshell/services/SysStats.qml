@@ -269,12 +269,15 @@ Singleton {
                 }
                 if (!root.sensors.gpuUsed && (vram > 0 || sysm > 0))
                     root.gpuUsed = root.gpuTotal > 0 ? vram : (vram > 0 ? vram : sysm)
+                // xe reports cycle counters. Only show load once a client's
+                // total cycles have advanced across two samples.
+                let pct = -1
                 if (hasEngines && root._gpuAt > 0 && now > root._gpuAt) {
                     const dtNs = (now - root._gpuAt) * 1e6
                     const engNs = {}, engCap = {}
                     for (const k in curE) {
                         const prev = root._gpuPrevE[k]
-                        if (!prev) continue
+                        if (!prev || curE[k].val < prev.val) continue
                         const e = curE[k].eng
                         engNs[e] = (engNs[e] || 0) + Math.max(0, curE[k].val - prev.val)
                         engCap[e] = curE[k].cap
@@ -282,24 +285,23 @@ Singleton {
                     const cycSum = {}, cycTot = {}, cycCap = {}
                     for (const k in curC) {
                         const prev = root._gpuPrevC[k]
-                        if (!prev) continue
+                        if (!prev || curC[k].tot <= prev.tot || curC[k].cyc < prev.cyc) continue
                         const e = curC[k].eng
                         cycSum[e] = (cycSum[e] || 0) + Math.max(0, curC[k].cyc - prev.cyc)
                         cycTot[e] = Math.max(cycTot[e] || 0, Math.max(0, curC[k].tot - prev.tot))
                         cycCap[e] = curC[k].cap
                     }
-                    let pct = 0
                     for (const e in engNs) pct = Math.max(pct, engNs[e] / (dtNs * engCap[e]) * 100)
-                    for (const e in cycSum) if (cycTot[e] > 0) pct = Math.max(pct, cycSum[e] / (cycTot[e] * cycCap[e]) * 100)
-                    root.gpu = Math.max(0, Math.min(100, pct))
-                    root.gpuAvailable = true
+                    for (const e in cycSum) pct = Math.max(pct, cycSum[e] / (cycTot[e] * cycCap[e]) * 100)
+                }
+                root.gpuAvailable = pct >= 0
+                if (root.gpuAvailable) {
+                    root.gpu = Math.min(100, pct)
                     root.gpuHist = root.push(root.gpuHist, root.gpu)
                 }
-                if (hasEngines) {
-                    root._gpuPrevE = curE
-                    root._gpuPrevC = curC
-                    root._gpuAt = now
-                }
+                root._gpuPrevE = curE
+                root._gpuPrevC = curC
+                root._gpuAt = hasEngines ? now : 0
             }
         }
     }

@@ -27,6 +27,10 @@
       url = "git+https://github.com/temidaradev/kopuz?submodules=1";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    appcenter = {
+      url = "github:temidaradev/flufflinux-appcenter/add-nix-flake";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     autolith.url = "github:lambda-symbolics/autolith";
     clanman = {
       url = "github:temidaradev/clanman";
