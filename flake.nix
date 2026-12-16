@@ -60,6 +60,7 @@
           mouse-battery = final.callPackage ./modules/shared/pkgs/mouse-battery { };
           airpods = final.callPackage ./modules/shared/pkgs/airpods { };
           sunbird = final.callPackage ./modules/shared/pkgs/sunbird { };
+          sunbird-bump = final.callPackage ./modules/shared/pkgs/sunbird/bump.nix { };
         } // lib.optionalAttrs prev.stdenv.hostPlatform.isDarwin {
           # Remove once nixpkgs uses the platform's library extension in Bear's install hook.
           bear = prev.bear.overrideAttrs (old: {

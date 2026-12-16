@@ -3,7 +3,7 @@ set -eu
 
 site="${SUNBIRD_SITE:-https://assets.sunbird.tools}"
 home="$HOME/Library/Application Support/Sunbird"
-discord="@out@/share/sunbird/Discord Phoenix.app"
+discord="@out@/share/sunbird/Discord.app"
 icon="@out@/Applications/Sunbird.app/Contents/Resources/Sunbird.icns"
 if [ -d "/Applications/Nix Apps/Sunbird.app" ]; then
    app="/Applications/Nix Apps/Sunbird.app"
@@ -42,17 +42,20 @@ fail() {
    exit 1
 }
 
-conf="${LIBDISCORD_DATA_DIR:-$HOME/Library/Application Support/libdiscord}/sunbird/launcher.conf"
-manifest=""
-version=""
-if [ "${1:-}" = --update ] || ! loader_fits ||
-   ! /usr/bin/grep -qx 'auto_update=false' "$conf" 2>/dev/null; then
-   manifest=$(fetch --max-time 5 "$site/version.json" || true)
-   version=$(printf '%s\n' "$manifest" | /usr/bin/sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
+manifest=$(fetch --max-time 10 "$site/version.json" || true)
+version=$(printf '%s\n' "$manifest" | /usr/bin/sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
+want=$(printf '%s\n' "$manifest" | /usr/bin/sed -n "s/.*\"libphoenix-macos-$arch.dylib\": *\([0-9]*\).*/\1/p")
+
+needs_update=""
+if [ -n "$version" ]; then
+   if ! loader_fits ||
+      [ "$version" != "$(/bin/cat "$home/version" 2>/dev/null || true)" ] ||
+      { [ -n "$want" ] && [ "$(crc32 "$home/libphoenix.dylib")" != "$want" ]; }; then
+      needs_update=1
+   fi
 fi
 
-if [ -n "$version" ] && { ! loader_fits || [ "$version" != "$(/bin/cat "$home/version" 2>/dev/null || true)" ]; }; then
-   want=$(printf '%s\n' "$manifest" | /usr/bin/sed -n "s/.*\"libphoenix-macos-$arch.dylib\": *\([0-9]*\).*/\1/p")
+if [ -n "$needs_update" ]; then
    tmp=$(/usr/bin/mktemp "$home/libphoenix.dylib.XXXXXX")
    if fetch --max-time 60 -o "$tmp" "$site/plugins/libphoenix-macos-$arch.dylib" &&
       [ -n "$want" ] && [ "$(crc32 "$tmp")" = "$want" ]; then

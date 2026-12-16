@@ -77,8 +77,19 @@ let
     bindkey "''${terminfo[kcuu1]}" up-line-or-beginning-search
     bindkey "''${terminfo[kcud1]}" down-line-or-beginning-search
 
-    # `nh switch` anywhere -> rebuild this flake
+    # `nh switch` anywhere -> rebuild this flake. With --update/-u, bump the
+    # pinned Discord Phoenix build first so the rebuild picks it up.
     nh() {
+      local arg sub= update=
+      for arg in "$@"; do
+        case "$arg" in
+          switch) sub=switch ;;
+          -u | --update) update=1 ;;
+        esac
+      done
+      if [[ "$sub" == "switch" && -n "$update" ]]; then
+        ${pkgs.sunbird-bump}/bin/sunbird-bump || true
+      fi
       if [[ "$1" == "switch" ]]; then
         command nh ${if pkgs.stdenv.hostPlatform.isDarwin then "darwin" else "os"} switch "''${NH_FLAKE:-$HOME/.dotfiles}" "''${@:2}"
       else

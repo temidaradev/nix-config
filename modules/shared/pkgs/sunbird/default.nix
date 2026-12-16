@@ -13,25 +13,30 @@
   gnused,
   gzip,
   libnotify,
+  # Discord Phoenix package tools
+  brotli,
+  gnutar,
   # Darwin build tools
-  unzip,
   librsvg,
   libicns,
 }:
 
 let
-  version = "gd033504";
+  version = "2.0.101321";
   isDarwin = stdenvNoCC.hostPlatform.isDarwin;
 
+  # Discord's official Phoenix distribution (the build Sunbird pins in
+  # https://assets.sunbird.tools/discord.json). It is a brotli-compressed tar
+  # with the app under files/.
   sources = {
     x86_64-linux = {
-      url = "https://dl.redeem.saarland/desktop/${version}/discord-phoenix-linux-x64.AppImage";
-      hash = "sha256-NAqMDCyykU265/LyRIrlhRvFadrGG+6Znak1jhG/dyQ=";
+      url = "https://stable.dl2.discordapp.net/distro/phoenix/stable/linux/x64/${version}/full.distro";
+      hash = "sha256-UMvHljG9H0JvAbd1MzwMLVeapOVlwifYu7X+OMYShXc=";
       loader = "libphoenix-linux-x86_64.so";
     };
     aarch64-darwin = {
-      url = "https://dl.redeem.saarland/desktop/${version}/macos-arm64.zip";
-      hash = "sha256-BjbTnSh0aUHnqPkukxiINw2B5IpCbwLLFV/ivLp5/+4=";
+      url = "https://stable.dl2.discordapp.net/distro/phoenix/stable/osx/arm64/${version}/full.distro";
+      hash = "sha256-upgzaLtlOUaD5bf8rV4VgA3bwe8qSAwWUZkTFRjjPpM=";
     };
   };
 
@@ -44,11 +49,55 @@ let
   };
 
   # ---------------------------------------------------------------------------
-  # Linux (NixOS): wrapped Discord Phoenix AppImage + Sunbird preloader launcher
+  # Linux (NixOS): Discord Phoenix distro + Sunbird preloader launcher
   # ---------------------------------------------------------------------------
-  discordPhoenixLinux = appimageTools.wrapType2 {
-    pname = "discord-phoenix";
+  discordPhoenixUnpacked = stdenvNoCC.mkDerivation {
+    pname = "discord-phoenix-unpacked";
     inherit version src;
+
+    nativeBuildInputs = [ brotli gnutar ];
+
+    dontUnpack = true;
+    dontFixup = true;
+    dontStrip = true;
+    dontPatchShebangs = true;
+
+    installPhase = ''
+      runHook preInstall
+
+      mkdir -p "$out"
+      brotli -dc "$src" | tar -xf - -C "$out" --strip-components=1 files
+
+      # appimageTools.wrapAppImage runs AppRun from this directory.
+      cat >"$out/AppRun" <<'EOF'
+      #!/bin/sh
+      here="$(dirname "$(readlink -f "$0")")"
+      exec "$here/bin/discord-phoenix" "$@"
+      EOF
+      chmod +x "$out/AppRun"
+
+      # Sunbird reads the running Phoenix version from APPDIR's desktop entry
+      # (the AppImage runtime used to provide this file).
+      cat >"$out/com.discord.libdiscord.desktop" <<EOF
+      [Desktop Entry]
+      Type=Application
+      Name=Discord Phoenix
+      Exec=discord-phoenix %u
+      Icon=com.discord.libdiscord
+      StartupWMClass=com.discord.libdiscord
+      Terminal=false
+      Categories=Network;InstantMessaging;
+      X-AppImage-Version=${version}
+      EOF
+
+      runHook postInstall
+    '';
+  };
+
+  discordPhoenixLinux = appimageTools.wrapAppImage {
+    pname = "discord-phoenix";
+    inherit version;
+    contents = discordPhoenixUnpacked;
     extraPkgs =
       pkgs: with pkgs; [
         alsa-lib
@@ -111,17 +160,20 @@ let
     # CRC-32 as version.json lists it: gzip's trailer holds it, little-endian.
     crc32() { gzip -c <"$1" | tail -c8 | od -An -N4 -tu4 | tr -d ' \n'; }
 
-    conf="''${LIBDISCORD_DATA_DIR:-''${XDG_DATA_HOME:-$HOME/.local/share}/discord-phoenix}/sunbird/launcher.conf"
-    manifest=""
-    version=""
-    if [ "''${1:-}" = --update ] || [ ! -f "$home/libphoenix.so" ] ||
-       ! grep -qx 'auto_update=false' "$conf" 2>/dev/null; then
-      manifest=$(fetch --max-time 5 "$site/version.json" || true)
-      version=$(printf '%s\n' "$manifest" | sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
+    manifest=$(fetch --max-time 10 "$site/version.json" || true)
+    version=$(printf '%s\n' "$manifest" | sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
+    want=$(printf '%s\n' "$manifest" | sed -n "s/.*\"$loader\": *\([0-9]*\).*/\1/p")
+
+    needs_update=""
+    if [ -n "$version" ]; then
+      if [ ! -f "$home/libphoenix.so" ] ||
+         [ "$version" != "$(cat "$home/version" 2>/dev/null || true)" ] ||
+         { [ -n "$want" ] && [ "$(crc32 "$home/libphoenix.so")" != "$want" ]; }; then
+        needs_update=1
+      fi
     fi
 
-    if [ -n "$version" ] && [ "$version" != "$(cat "$home/version" 2>/dev/null || true)" ]; then
-      want=$(printf '%s\n' "$manifest" | sed -n "s/.*\"$loader\": *\([0-9]*\).*/\1/p")
+    if [ -n "$needs_update" ]; then
       tmp=$(mktemp "$home/libphoenix.so.XXXXXX")
       if fetch --max-time 60 -o "$tmp" "$site/plugins/$loader" &&
          [ -n "$want" ] && [ "$(crc32 "$tmp")" = "$want" ]; then
@@ -240,7 +292,8 @@ let
     inherit version src;
 
     nativeBuildInputs = [
-      unzip
+      brotli
+      gnutar
       librsvg
       libicns
     ];
@@ -258,7 +311,7 @@ let
         "$out/Applications/Sunbird.app/Contents/Resources" \
         "$out/bin"
 
-      unzip -q "$src" -d "$out/share/sunbird"
+      brotli -dc "$src" | tar -xf - -C "$out/share/sunbird" --strip-components=1 files
 
       # Build Sunbird.icns purely from the SVG mark.
       workdir="$(mktemp -d)"

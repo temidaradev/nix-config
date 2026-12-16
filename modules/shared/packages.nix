@@ -43,4 +43,5 @@ with pkgs; [
   scrcpy
   cava
   sunbird
+  sunbird-bump
 ]

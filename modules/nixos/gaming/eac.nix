@@ -19,7 +19,14 @@
   # tools built from kernel sources (cpupower, used by powerManagement) from
   # the normal kernel set. Priority 40 beats the module's mkForce (50).
   specialisation.eac.configuration.boot.kernelPackages = lib.mkOverride 40
-    (pkgs.cachyosKernels.linuxPackages-cachyos-eac.extend (_final: _prev: {
+    (pkgs.cachyosKernels.linuxPackages-cachyos-eac.extend (_final: prev: {
+      # The rolling mirror serves an HTML page for retired kernels. Try the
+      # archive first and keep the flake's checksum and live URLs for new pins.
+      kernel = prev.kernel.overrideAttrs (old: {
+        src = old.src.overrideAttrs (src: {
+          urls = [ "https://archive.cachyos.org/archive/cachyos/${old.src.name}" ] ++ src.urls;
+        });
+      });
       inherit (pkgs.linuxPackages_latest) cpupower;
     }));
   # Our own systemd-boot can also start the cachyos-eac.conf entry, and
