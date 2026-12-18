@@ -31,6 +31,10 @@
       url = "github:temidaradev/flufflinux-appcenter/add-nix-flake";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    akort = {
+      url = "github:akort-org/akort";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     autolith.url = "github:lambda-symbolics/autolith";
     clanman = {
       url = "github:temidaradev/clanman";

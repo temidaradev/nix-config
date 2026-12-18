@@ -324,6 +324,33 @@ in
       HandlePowerKeyLongPress = "poweroff";
     };
 
+    # Pre-suspend S0ix hardening: stop rapl-mmio-reapply first so its 0.5s AC
+    # loop cannot revert pcie_aspm to `default` (which blocks PCIe L1.2 on
+    # 00:06.2/NVMe -> PMC1:SOUTHPORT_E LTR 76.8us -> 0s SLP_S0). Also quiesce
+    # Bluetooth cleanly without yanking usb3-port10 via rfkill, and disable USB
+    # dongle wakeups while the lid is closed.
+    powerManagement.powerDownCommands = ''
+      ${pkgs.systemd}/bin/systemctl stop rapl-mmio-reapply.service || true
+      ${pkgs.coreutils}/bin/timeout 3 ${pkgs.bluez}/bin/bluetoothctl power off || true
+
+      [ -w /sys/module/pcie_aspm/parameters/policy ] && printf '%s\n' powersupersave > /sys/module/pcie_aspm/parameters/policy || true
+      [ -w /proc/sys/kernel/nmi_watchdog ] && printf '%s\n' 0 > /proc/sys/kernel/nmi_watchdog || true
+
+      for dev in /sys/bus/usb/devices/*; do
+        [ -w "$dev/power/control" ] && printf '%s\n' auto > "$dev/power/control" || true
+      done
+
+      if ${lid-closed}; then
+        for dev in /sys/bus/usb/devices/*; do
+          [ -w "$dev/power/wakeup" ] && printf '%s\n' disabled > "$dev/power/wakeup" || true
+        done
+      fi
+    '';
+
+    powerManagement.resumeCommands = ''
+      ${pkgs.systemd}/bin/systemctl start --no-block rapl-mmio-reapply.service || true
+    '';
+
     networking.modemmanager.enable = false;        # no WWAN in this machine
 
     # --- hardware ---

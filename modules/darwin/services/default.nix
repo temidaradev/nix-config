@@ -2,6 +2,7 @@
 
 {
   imports = [
+    ./akort
     ./sunbird
     ./syncthing
   ];

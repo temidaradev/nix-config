@@ -3,10 +3,22 @@
 let
   upstream = flakeInputs.clanman.packages.${system};
 
+  akortProtoSource = (pkgs.lib.findFirst (p: p.name == "akort-proto") null
+    (builtins.fromTOML (builtins.readFile "${flakeInputs.clanman}/Cargo.lock")).package).source;
+
+  akortSrc = builtins.fetchGit {
+    url = "https://github.com/akort-org/akort";
+    rev = pkgs.lib.last (pkgs.lib.splitString "#" akortProtoSource);
+    allRefs = true;
+  };
+
   clanmand = upstream.clanmand.overrideAttrs (old: {
     buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.sqlite ];
     # Git integration tests need git before the runtime wrapper is installed.
     nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.git ];
+    preBuild = (old.preBuild or "") + ''
+      cp -r ${akortSrc}/proto "$NIX_BUILD_TOP/proto"
+    '';
   });
 
   clanman = upstream // {

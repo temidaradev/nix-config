@@ -12,6 +12,7 @@
     ./flatpak
     ./fwupd
     ./samba
+    ./akort
     ./sunbird
     ./syncthing
   ];
