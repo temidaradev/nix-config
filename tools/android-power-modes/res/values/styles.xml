@@ -1,8 +1,0 @@
-<resources>
-    <style name="AppTheme" parent="android:style/Theme.DeviceDefault.DayNight">
-        <item name="android:windowActionBar">false</item>
-        <item name="android:windowNoTitle">true</item>
-        <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">@android:color/system_accent1_200</item>
-    </style>
-</resources>
