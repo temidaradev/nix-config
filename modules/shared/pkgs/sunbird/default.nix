@@ -22,7 +22,7 @@
 }:
 
 let
-  version = "2.0.101321";
+  version = "2.0.101652";
   isDarwin = stdenvNoCC.hostPlatform.isDarwin;
 
   # Discord's official Phoenix distribution (the build Sunbird pins in
@@ -31,12 +31,12 @@ let
   sources = {
     x86_64-linux = {
       url = "https://stable.dl2.discordapp.net/distro/phoenix/stable/linux/x64/${version}/full.distro";
-      hash = "sha256-UMvHljG9H0JvAbd1MzwMLVeapOVlwifYu7X+OMYShXc=";
+      hash = "sha256-UXd5pUiBUTFOCiiwI3ZQm+iWwF7L/iNf0GJpO/kaZN0=";
       loader = "libphoenix-linux-x86_64.so";
     };
     aarch64-darwin = {
       url = "https://stable.dl2.discordapp.net/distro/phoenix/stable/osx/arm64/${version}/full.distro";
-      hash = "sha256-upgzaLtlOUaD5bf8rV4VgA3bwe8qSAwWUZkTFRjjPpM=";
+      hash = "sha256-2SobeHbL0W9ti2fBQ3g9OVEYYtVJD7TFSQOaDTY7jJc=";
     };
   };
 
