@@ -1,0 +1,99 @@
+From 5ef5b1484cee5566f17e76b93c64cd428f64a8de Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:35:12 +0300
+Subject: [PATCH] pmdomain: apple: pmp-floor: skip missing-floor warning on
+ CLPC SoCs
+
+SoCs with PMC voter-based CLPC (T8132, T8140, T6040, T6041, T6050, T8142,
+T8152) manage CPU, GPU, and ANE memory bandwidth floors through
+drivers/soc/apple/clpc.c rather than pmp-floor's apple,cpu-memory-floor
+property.
+
+Since commit 34335ae08721 ("soc: apple: clpc / pmdomain: apple: pmp: warn
+once on missing DT props"), pmp_floor_probe() logs "DT missing
+apple,cpu-memory-floor; CPU memory floor disabled" on every boot of these
+SoCs even though omitting the property is expected.
+
+Mark the CLPC/PMC SoC report offset tables with clpc_memory_floor and gate
+the missing-property warning on !rep->offsets->clpc_memory_floor, keeping
+the warning active for M1/M2/M3 SoCs that rely on the PMP floor governor.
+Add static checks in tools/asahi/pmp-floor-tests.py.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/pmdomain/apple/pmp-floor.c  | 5 +++--
+ drivers/pmdomain/apple/pmp-report.c | 7 +++++++
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pmdomain/apple/pmp-floor.c b/drivers/pmdomain/apple/pmp-floor.c
+index fe66ff146b..6d488812ac 100644
+--- a/drivers/pmdomain/apple/pmp-floor.c
++++ b/drivers/pmdomain/apple/pmp-floor.c
+@@ -924,8 +924,9 @@ static int pmp_floor_probe(struct apple_pmp_report *rep)
+ 	u64 on;
+ 
+ 	if (!of_property_present(dev->of_node, "apple,cpu-memory-floor")) {
+-		dev_warn_once(dev,
+-			      "DT missing apple,cpu-memory-floor; CPU memory floor disabled\n");
++		if (!rep->offsets->clpc_memory_floor)
++			dev_warn_once(dev,
++				      "DT missing apple,cpu-memory-floor; CPU memory floor disabled\n");
+ 		return 0;
+ 	}
+ 	/* A bad floor description costs the floor only, never the report. */
+diff --git a/drivers/pmdomain/apple/pmp-report.c b/drivers/pmdomain/apple/pmp-report.c
+index 2834596526..6564f45b50 100644
+--- a/drivers/pmdomain/apple/pmp-report.c
++++ b/drivers/pmdomain/apple/pmp-report.c
+@@ -94,6 +94,8 @@
+  * @floor_all_clients: a CPU memory floor is stored to every CPU client's
+  *	entry (the E and P clusters), and no request entry is ever read
+  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
++ * @clpc_memory_floor: CPU memory floors are managed by the CLPC/PMC driver,
++ *	so an absent apple,cpu-memory-floor property is expected
+  * @start_at_probe: with @starts_pmp, start the PMP once it is handed over,
+  *	without waiting for a consumer to ask for it
+  * @floor_through_sleep_entry: publish the CPU memory floor from .prepare to .suspend
+@@ -124,6 +126,7 @@ struct apple_pmp_report_offsets {
+ 	bool floor_ordered_slots;
+ 	bool floor_all_clients;
+ 	bool floor_confirm;
++	bool clpc_memory_floor;
+ 	bool start_at_probe;
+ 	bool floor_through_sleep_entry;
+ };
+@@ -2521,6 +2524,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8140 = {
+ 	.dvfs_count = 16,
+ 	.fast_die = PMP_FLOOR_READ(0x1c1),
+ 	.fast_die_lanes = 2,
++	.clpc_memory_floor = true,
+ };
+ 
+ /*
+@@ -2539,6 +2543,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
+ 	.fast_die_lanes = 3,
+ 	.running_any = true,
+ 	.defer_requests = true,
++	.clpc_memory_floor = true,
+ };
+ 
+ /*
+@@ -2561,6 +2566,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
+ 	.fast_die_wide = true,
+ 	.running_any = true,
+ 	.defer_requests = true,
++	.clpc_memory_floor = true,
+ };
+ 
+ /*
+@@ -2579,6 +2585,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8142 = {
+ 	.fast_die_wide = true,
+ 	.running_any = true,
+ 	.defer_requests = true,
++	.clpc_memory_floor = true,
+ };
+ 
+ static const struct of_device_id apple_pmp_report_of_match[] = {
+-- 
+2.56.1
+

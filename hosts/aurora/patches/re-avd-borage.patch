@@ -1,0 +1,1165 @@
+From da1e2930c733a709f67d12b094ef660ff843922b Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:52:19 +0300
+Subject: [PATCH] media: apple: avd: complete T6040 and Borage native transport
+ register and reply maps
+
+Populate the verified register offsets, boot/shutdown sequences, mailbox
+flow control, and 20-word completion record layout for both the
+T6040/T6041 Cortex-M3 native transport and the newer Borage 128-bit
+mailbox generation, while keeping activation gated (.verified = false)
+until codec frame_ops packers are implemented.
+
+Key fixes and additions:
+- Split T6040/T6041 (hw version 0x40010) onto avd_t6040_apple_hw
+  (Cortex-M3 IMEM +0x01080000, DMEM +0x01094000, inbox +0x01096cf8,
+  abort +0x01096ff8, M3 mailbox +0x010a8000, work-sequence modulus 6,
+  fp_size 0x0b8950) instead of pointing them at avd_borage_hw (hw version
+  0x40028/0x40038, Mx IMEM +0x01400000, DMEM +0x01480000, MCPU wrapper
+  +0x01500000, 128-bit mailbox +0x01558000, work-sequence modulus 4,
+  fp_size 0x1130d0).
+- Fix avd_apple_session_command() to place the 10-bit client ID in bits
+  [31:22] across all session opcodes rather than bits [25:16], and allow
+  work_sequence < 6 in avd_apple_decode_prefix().
+- Fix completion parsing in avd_apple_parse_reply() to unpack status/ACK
+  bits from word 0 [8:5] with done_type = 4 (and VP done = 7 returning
+  -EINPROGRESS), rather than reading the cycle counter in word 2.
+- Treat mailbox receive words as direct DMEM byte offsets (validated for
+  4-byte alignment and DMEM bounds before reading 20 words) rather than
+  array indices, advance the host modulo-8 consumer index on command ACKs
+  (opcodes 0/1/2/6) for the 128-bit mailbox transport, and send 20-word
+  aborts via the abort slot and TX channel 1 on M3.
+- Update avd-protocol.rst, KUnit tests, and tests/queue-host.c to match.
+
+Activation remains disabled (.verified = false) so existing T6040/T6041
+open-queue decoding is unaffected.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ .../platform/apple/avd/avd-apple-protocol.h   | 142 ++++--
+ .../platform/apple/avd/avd-backend-apple.c    | 405 ++++++++++++++----
+ drivers/media/platform/apple/avd/avd-drv.c    |   8 +-
+ .../media/platform/apple/avd/avd-protocol.rst | 113 +++--
+ .../media/platform/apple/avd/avd-queue-test.c |  51 ++-
+ .../platform/apple/avd/tests/queue-host.c     |  21 +-
+ 6 files changed, 546 insertions(+), 194 deletions(-)
+
+diff --git a/drivers/media/platform/apple/avd/avd-apple-protocol.h b/drivers/media/platform/apple/avd/avd-apple-protocol.h
+index b9637e86b7..8857a1d853 100644
+--- a/drivers/media/platform/apple/avd/avd-apple-protocol.h
++++ b/drivers/media/platform/apple/avd/avd-apple-protocol.h
+@@ -7,30 +7,46 @@
+ 
+ #include "avd-queue.h"
+ 
+-#define AVD_APPLE_INBOX_BASE 0x01482cf8
+-#define AVD_APPLE_COMMAND_SIZE 0x60
+-#define AVD_APPLE_RESULT_WORDS 20
+-#define AVD_APPLE_SHADOW_SIZE 64
+-
+-/*
+- * [C] Expected address notification, from the MIT V3 trace_avd.py precedent.
+- * Keep this rule in one place for correction by the Borage capture.
+- */
+-#define AVD_APPLE_NOTIFY_BASE AVD_APPLE_INBOX_BASE
+-
+-/* SPEC 5.1: only these session opcodes have proved builders. */
++#define AVD_APPLE_INBOX_BASE		0x01482cf8
++#define AVD_APPLE_T6040_INBOX_BASE	0x01096cf8
++#define AVD_APPLE_COMMAND_SIZE		0x60
++#define AVD_APPLE_ABORT_WORDS		20
++#define AVD_APPLE_RESULT_WORDS		20
++#define AVD_APPLE_RESULT_BYTES		(AVD_APPLE_RESULT_WORDS * sizeof(u32))
++#define AVD_APPLE_SHADOW_SIZE		64
++
++#define AVD_APPLE_CMD_START_SESSION	0
++#define AVD_APPLE_CMD_DECODE		1
++#define AVD_APPLE_CMD_STOP_SESSION	2
++#define AVD_APPLE_CMD_FRAME_DONE	4
++#define AVD_APPLE_CMD_ABORT		5
++#define AVD_APPLE_CMD_SET_PROPERTY	6
++#define AVD_APPLE_CMD_VP_DONE		7
++
++#define AVD_APPLE_NOTIFY_BASE		AVD_APPLE_INBOX_BASE
++
++enum avd_apple_transport {
++	AVD_APPLE_TRANSPORT_M3 = 0,
++	AVD_APPLE_TRANSPORT_MBOX128 = 1,
++};
++
++/* Session opcodes all carry the 10-bit client ID in bits [31:22]. */
+ static inline int
+ avd_apple_session_command(u32 cmd[24], u32 client, u32 opcode,
+ 			  u32 property, u32 value)
+ {
+ 	unsigned int i;
+ 
+-	if (client >= 1024 || (opcode != 0 && opcode != 2 && opcode != 5 && opcode != 6))
++	if (client >= 1024 ||
++	    (opcode != AVD_APPLE_CMD_START_SESSION &&
++	     opcode != AVD_APPLE_CMD_STOP_SESSION &&
++	     opcode != AVD_APPLE_CMD_ABORT &&
++	     opcode != AVD_APPLE_CMD_SET_PROPERTY))
+ 		return -EINVAL;
+ 	for (i = 0; i < 24; i++)
+ 		cmd[i] = 0;
+-	cmd[0] = opcode | (client << 16);
+-	if (opcode == 6) {
++	cmd[0] = opcode | (client << 22);
++	if (opcode == AVD_APPLE_CMD_SET_PROPERTY) {
+ 		cmd[1] = property;
+ 		cmd[2] = value;
+ 	}
+@@ -42,11 +58,12 @@ static inline int avd_apple_decode_prefix(struct avd_frame *f, u32 client,
+ {
+ 	unsigned int i;
+ 
+-	if (f->idx >= AVD_MAX_FRAMES || client >= 1024 || selector >= 16 || work_sequence >= 4)
++	if (f->idx >= AVD_MAX_FRAMES || client >= 1024 || selector >= 16 ||
++	    work_sequence >= 6)
+ 		return -EINVAL;
+ 	for (i = 0; i < 24; i++)
+ 		f->cmd[i] = 0;
+-	f->cmd[0] = 1 | (selector << 10) | (client << 22);
++	f->cmd[0] = AVD_APPLE_CMD_DECODE | (selector << 10) | (client << 22);
+ 	f->cmd[1] = f->idx | (work_sequence << 16);
+ 	f->cmd[3] = f->frame_num;
+ 	return 0;
+@@ -61,6 +78,8 @@ struct avd_apple_reply_layout {
+ 	u32 client_mask;
+ 	u8 frame_word;
+ 	u8 status_word;
++	u8 status_shift;
++	u32 status_mask;
+ 	u32 done_type;
+ 	bool verified;
+ };
+@@ -69,14 +88,25 @@ struct avd_apple_reply {
+ 	u32 type;
+ 	u32 client;
+ 	u32 frame;
++	u32 ack;
+ 	int status;
+ };
+ 
++static inline bool avd_apple_reply_is_cmd_ack(u32 type)
++{
++	return type == AVD_APPLE_CMD_START_SESSION ||
++	       type == AVD_APPLE_CMD_DECODE ||
++	       type == AVD_APPLE_CMD_STOP_SESSION ||
++	       type == AVD_APPLE_CMD_SET_PROPERTY;
++}
++
+ static inline int
+ avd_apple_parse_reply(const u32 *record, size_t words,
+ 		      const struct avd_apple_reply_layout *layout,
+ 		      struct avd_apple_reply *reply)
+ {
++	u32 ack;
++
+ 	if (words != AVD_APPLE_RESULT_WORDS)
+ 		return -EMSGSIZE;
+ 	if (!layout->verified)
+@@ -84,52 +114,95 @@ avd_apple_parse_reply(const u32 *record, size_t words,
+ 	if (layout->type_word >= words || layout->client_word >= words ||
+ 	    layout->frame_word >= words || layout->status_word >= words ||
+ 	    layout->type_shift >= 32 || layout->client_shift >= 32 ||
+-	    !layout->type_mask || !layout->client_mask || layout->done_type == 7)
++	    layout->status_shift >= 32 || !layout->type_mask ||
++	    !layout->client_mask || !layout->status_mask ||
++	    layout->done_type == AVD_APPLE_CMD_VP_DONE)
+ 		return -EINVAL;
+-	reply->type = (record[layout->type_word] >> layout->type_shift) & layout->type_mask;
+-	reply->client = (record[layout->client_word] >> layout->client_shift) & layout->client_mask;
++	reply->type = (record[layout->type_word] >> layout->type_shift) &
++		      layout->type_mask;
++	reply->client = (record[layout->client_word] >> layout->client_shift) &
++			layout->client_mask;
+ 	reply->frame = record[layout->frame_word];
+-	/* SPEC 4.3: type 7 is parsing/VP done, never final buffer ownership. */
+-	if (reply->type == 7)
++	ack = (record[layout->status_word] >> layout->status_shift) &
++	      layout->status_mask;
++	reply->ack = ack;
++	/* Type 7 is VP/parsing done, never final buffer ownership. */
++	if (reply->type == AVD_APPLE_CMD_VP_DONE)
+ 		return -EINPROGRESS;
+ 	if (reply->type != layout->done_type)
+ 		return -ENOMSG;
+-	reply->status = record[layout->status_word] ? -EIO : 0;
++	reply->status = ack ? -EIO : 0;
+ 	return 0;
+ }
+ 
++static inline u32 avd_apple_slot_offset(u32 inbox_base, unsigned int slot)
++{
++	return inbox_base + AVD_APPLE_COMMAND_SIZE * slot;
++}
++
+ static inline u32 avd_apple_notification(unsigned int slot)
+ {
+-	return AVD_APPLE_NOTIFY_BASE + AVD_APPLE_COMMAND_SIZE * slot;
++	return avd_apple_slot_offset(AVD_APPLE_NOTIFY_BASE, slot);
++}
++
++static inline bool avd_apple_result_offset_valid(u32 offset, u32 dmem,
++						 u32 dmem_size)
++{
++	if ((offset & 3) || dmem_size < AVD_APPLE_RESULT_BYTES)
++		return false;
++	return offset >= dmem &&
++	       offset - dmem <= dmem_size - AVD_APPLE_RESULT_BYTES;
+ }
+ 
+ struct avd_apple_hw {
+ 	const char *fw_name;
++	enum avd_apple_transport transport;
+ 	/* All offsets below are relative to a DT-owned "apple" resource. */
+ 	u32 aperture_origin;
+ 	u32 imem;
+ 	u32 imem_size;
+ 	u32 version_offset;
++	u32 dmem;
++	u32 dmem_size;
++	u32 inbox_base;
++	u32 abort_base;
++	u8 work_seq_mod;
++	/* Optional CTRR ITCM span/lock registers (zero when absent on M3). */
+ 	u32 itcm_start;
+ 	u32 itcm_end;
+-	u32 itcm_clear;
+-	u32 itcm_clear_value;
+-	u32 itcm_enable;
+-	u32 itcm_enable_value;
+-	u32 link_setup;
+-	u32 link_setup_value;
++	u32 itcm_lock0;
++	u32 itcm_lock1;
++	/* MCPU run/halt control and ready flag. */
++	u32 mcpu_ctrl;
++	u32 mcpu_run_value;
++	u32 mcpu_stop_value;
++	u32 mcpu_halt;
++	u32 mcpu_halt_mask;
++	u32 mcpu_halt_aux;
++	u32 ready;
++	u32 ready_clr;
++	/* M3 mailbox channel enables and IRQ enable (zero for 128-bit mailbox). */
++	u32 mbox_enable[4];
++	u32 irq_enable;
++	u32 irq_enable_value;
++	/* 128-bit mailbox link registers (zero for M3 mailbox). */
+ 	u32 link_state;
++	u8 link_state_shift;
++	u32 link_state_mask;
+ 	u32 link_up;
+ 	u32 link_up_value;
+-	u32 ready;
++	u32 link_down_value;
++	/* Command TX and reply RX mailbox registers. */
++	u32 tx_status;
++	u32 tx_status_mask;
+ 	u32 notify;
++	u32 abort_status;
++	u32 abort_notify;
+ 	u32 receive;
+ 	u32 receive_status;
+-	u32 receive_pending;
++	u32 receive_mask;
+ 	u32 receive_ack;
+ 	u32 receive_ack_value;
+-	u32 inbox_consumer;
+-	u32 result_base;
+ 	struct avd_apple_reply_layout reply;
+ 	/*
+ 	 * Optional protocol-specific DMA address width in bits (1..64). Zero
+@@ -141,6 +214,7 @@ struct avd_apple_hw {
+ 	bool verified;
+ };
+ 
++extern const struct avd_apple_hw avd_t6040_apple_hw;
+ extern const struct avd_apple_hw avd_borage_hw;
+ extern const u8 avd_borage_config[64];
+ 
+diff --git a/drivers/media/platform/apple/avd/avd-backend-apple.c b/drivers/media/platform/apple/avd/avd-backend-apple.c
+index aaa06ba8c9..e69c295954 100644
+--- a/drivers/media/platform/apple/avd/avd-backend-apple.c
++++ b/drivers/media/platform/apple/avd/avd-backend-apple.c
+@@ -1,5 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only OR MIT
++#include <linux/bits.h>
++#include <linux/delay.h>
+ #include <linux/firmware.h>
++#include <linux/io-64-nonatomic-lo-hi.h>
+ #include <linux/iopoll.h>
+ #include <linux/slab.h>
+ #include <linux/unaligned.h>
+@@ -8,25 +11,112 @@
+ #include "avd-apple-protocol.h"
+ #include "avd-queue-internal.h"
+ 
+-/* SPEC 3.2. Unknown field meanings are intentionally not named. */
++/* Borage 128-bit mailbox channel configuration table. */
+ const u8 avd_borage_config[64] = {
+-	[0x0a] = 0x55, [0x0b] = 0x01, /* +0x08: 0x01558000 */
++	[0x0a] = 0x55, [0x0b] = 0x01, /* +0x08: 0x01558000 (mailbox) */
+ 	[0x09] = 0x80,
+-	[0x11] = 0x8a, [0x12] = 0x55, [0x13] = 0x01,
+-	[0x19] = 0x8e, [0x1a] = 0x55, [0x1b] = 0x01,
++	[0x11] = 0x8a, [0x12] = 0x55, [0x13] = 0x01, /* +0x10: 0x01558a00 (dashboard) */
++	[0x19] = 0x8e, [0x1a] = 0x55, [0x1b] = 0x01, /* +0x18: 0x01558e00 (doorbell) */
+ 	[0x28] = 0x0a, [0x2a] = 0x04,
+ 	[0x2c] = 0x04,
+ 	[0x38] = 0x08, [0x3a] = 0x10, [0x3b] = 0x01,
+ };
+ 
++#define AVD_APPLE_V4_REPLY_LAYOUT { \
++	.type_word = 0, \
++	.type_shift = 0, \
++	.type_mask = 0x1f, \
++	.client_word = 0, \
++	.client_shift = 22, \
++	.client_mask = 0x3ff, \
++	.frame_word = 1, \
++	.status_word = 0, \
++	.status_shift = 5, \
++	.status_mask = 0xf, \
++	.done_type = AVD_APPLE_CMD_FRAME_DONE, \
++	.verified = true, \
++}
++
+ /*
+- * Source: clean SPEC 3-5, AppleAVD 993.1 / T6040 Borage. The SPEC does
+- * not supply the ITCM/version register offsets, link register operations or
+- * reply field layout. Do not substitute V3/open-firmware offsets for them.
+- * avd-protocol.rst records every unresolved field and its source/capture.
++ * T6040/T6041 (hw version 0x40010) uses the Cortex-M3 firmware transport
++ * inside the existing code/sram/mbox windows rather than the newer 128-bit
++ * mailbox generation. Activation remains disabled until codec frame_ops
++ * packers exist.
+  */
+-const struct avd_apple_hw avd_borage_hw = {
++const struct avd_apple_hw avd_t6040_apple_hw = {
+ 	.fw_name = "apple/avd-apple-t6040.bin",
++	.transport = AVD_APPLE_TRANSPORT_M3,
++	.imem = 0x01080000,
++	.imem_size = 0x00012000,
++	.dmem = 0x01094000,
++	.dmem_size = 0x00012000,
++	.inbox_base = AVD_APPLE_T6040_INBOX_BASE,
++	.abort_base = 0x01096ff8,
++	.work_seq_mod = 6,
++	.mcpu_ctrl = 0x010a8008,
++	.mcpu_run_value = 0x1,
++	.mcpu_stop_value = 0xe,
++	.mcpu_halt_aux = 0x010a8010,
++	.ready = 0x010a8090,
++	.ready_clr = 0x010a8098,
++	.mbox_enable = { 0x010a8050, 0x010a8068, 0x010a805c, 0x010a8074 },
++	.irq_enable = 0x010a8048,
++	.irq_enable_value = BIT(3),
++	.tx_status = 0x010a8050,
++	.tx_status_mask = BIT(16),
++	.notify = 0x010a8054,
++	.abort_status = 0x010a8068,
++	.abort_notify = 0x010a806c,
++	.receive = 0x010a8064,
++	.receive_status = 0x010a805c,
++	.receive_mask = BIT(17),
++	.receive_ack = 0x010a804c,
++	.receive_ack_value = BIT(3),
++	.reply = AVD_APPLE_V4_REPLY_LAYOUT,
++	.verified = false,
++};
++
++/*
++ * Borage (hw version 0x40028/0x40038) uses the Mx MCPU and 128-bit mailbox
++ * transport. Activation remains disabled until DT bindings and codec frame_ops
++ * packers exist.
++ */
++const struct avd_apple_hw avd_borage_hw = {
++	.fw_name = "apple/avd-apple-borage.bin",
++	.transport = AVD_APPLE_TRANSPORT_MBOX128,
++	.imem = 0x01400000,
++	.imem_size = 0x00010000,
++	.version_offset = 0x400,
++	.dmem = 0x01480000,
++	.dmem_size = 0x00010000,
++	.inbox_base = AVD_APPLE_INBOX_BASE,
++	.abort_base = 0x01482ff8,
++	.work_seq_mod = 4,
++	.itcm_start = 0x01500060,
++	.itcm_end = 0x01500064,
++	.itcm_lock0 = 0x01500054,
++	.itcm_lock1 = 0x01500058,
++	.mcpu_ctrl = 0x01500028,
++	.mcpu_run_value = 0x0,
++	.mcpu_stop_value = 0xe,
++	.mcpu_halt = 0x01500040,
++	.mcpu_halt_mask = BIT(24),
++	.mcpu_halt_aux = 0x01500104,
++	.ready = 0x01500170,
++	.ready_clr = 0x01500178,
++	.link_state = 0x015580c4,
++	.link_state_shift = 8,
++	.link_state_mask = 0x7,
++	.link_up = 0x015580c4,
++	.link_up_value = 1,
++	.link_down_value = 2,
++	.tx_status = 0x01558020,
++	.tx_status_mask = 0xf00,
++	.notify = 0x01558010,
++	.receive = 0x01558000,
++	.receive_status = 0x01558020,
++	.receive_mask = 0xf,
++	.reply = AVD_APPLE_V4_REPLY_LAYOUT,
+ 	.verified = false,
+ };
+ 
+@@ -38,9 +128,16 @@ struct avd_apple {
+ 	unsigned int shadow_read;
+ 	unsigned int shadow_write;
+ 	unsigned int producer;
++	unsigned int consumer;
+ 	u32 version;
+ };
+ 
++static inline void __iomem *avd_apple_reg(const struct avd_apple *apple,
++					  u32 offset)
++{
++	return apple->regs + (offset - apple->hw->aperture_origin);
++}
++
+ static void avd_apple_release_image(void *data)
+ {
+ 	struct avd_apple *apple = data;
+@@ -51,14 +148,16 @@ static void avd_apple_release_image(void *data)
+ static int avd_apple_image_present(struct avd_apple *apple)
+ {
+ 	const struct avd_apple_hw *hw = apple->hw;
+-	u32 start = readl(apple->regs + hw->itcm_start);
+-	u32 end = readl(apple->regs + hw->itcm_end);
+-	u32 version;
++	u32 start, end, version;
+ 
++	if (!hw->itcm_end)
++		return -ENOENT;
++	start = readl(avd_apple_reg(apple, hw->itcm_start));
++	end = readl(avd_apple_reg(apple, hw->itcm_end));
+ 	if (end <= start || end - start < 4 || end - start > hw->imem_size ||
+ 	    hw->version_offset > end - start - 4)
+ 		return -ENOENT;
+-	version = readl(apple->regs + hw->imem + hw->version_offset);
++	version = readl(avd_apple_reg(apple, hw->imem + hw->version_offset));
+ 	if (!version || version == U32_MAX)
+ 		return -ENOENT;
+ 	apple->version = version;
+@@ -72,7 +171,7 @@ static int avd_apple_probe(struct avd_dev *avd)
+ 	int ret;
+ 
+ 	if (!hw || !hw->verified || !hw->reply.verified) {
+-		dev_info(avd->dev, "Apple transport awaits Borage register/reply facts; using open firmware\n");
++		dev_info(avd->dev, "Apple transport awaits codec frame_ops; using open firmware\n");
+ 		return -EOPNOTSUPP;
+ 	}
+ 	apple = devm_kzalloc(avd->dev, sizeof(*apple), GFP_KERNEL);
+@@ -98,28 +197,62 @@ static int avd_apple_load(struct avd_dev *avd)
+ 	struct avd_apple *apple = avd->backend_priv;
+ 	const struct avd_apple_hw *hw = apple->hw;
+ 	const struct firmware *fw = apple->image;
++	u32 lock0 = 0, lock1 = 0, itcm_start = 0;
+ 	size_t i, rounded;
+ 
+ 	if (!fw)
+ 		return -ENOENT;
+-	if (!fw->size || fw->size > hw->imem_size ||
+-	    hw->imem_size < 4 || hw->version_offset > hw->imem_size - 4)
++	if (!fw->size || fw->size > hw->imem_size || hw->imem_size < 4 ||
++	    (hw->itcm_end && hw->version_offset > hw->imem_size - 4))
+ 		return -EINVAL;
+ 	rounded = ALIGN(fw->size, 4);
+ 	if (rounded > hw->imem_size)
+ 		return -EFBIG;
+-	writel(hw->itcm_clear_value, apple->regs + hw->itcm_clear);
+-	writel(0, apple->regs + hw->itcm_start);
+-	writel(rounded, apple->regs + hw->itcm_end);
++	if (hw->itcm_end) {
++		lock1 = readl(avd_apple_reg(apple, hw->itcm_lock1));
++		lock0 = readl(avd_apple_reg(apple, hw->itcm_lock0));
++		itcm_start = readl(avd_apple_reg(apple, hw->itcm_start));
++		writel(0, avd_apple_reg(apple, hw->itcm_lock1));
++		writel(0, avd_apple_reg(apple, hw->itcm_lock0));
++		writel(itcm_start + rounded, avd_apple_reg(apple, hw->itcm_end));
++	}
+ 	/* Bounded word copies pad the last word without reading past fw->data. */
+ 	for (i = 0; i < rounded; i += 4) {
+ 		u8 bytes[4] = {};
+ 
+ 		memcpy(bytes, fw->data + i, min_t(size_t, 4, fw->size - i));
+-		writel(get_unaligned_le32(bytes), apple->regs + hw->imem + i);
++		writel(get_unaligned_le32(bytes), avd_apple_reg(apple, hw->imem + i));
+ 	}
+-	writel(hw->itcm_enable_value, apple->regs + hw->itcm_enable);
+-	return avd_apple_image_present(apple);
++	for (; i < hw->imem_size; i += 4)
++		writel(0, avd_apple_reg(apple, hw->imem + i));
++	/* Flush IMEM writes before restoring CTRR locks or releasing reset. */
++	wmb();
++	if (hw->itcm_end) {
++		writel(lock0, avd_apple_reg(apple, hw->itcm_lock0));
++		writel(lock1, avd_apple_reg(apple, hw->itcm_lock1));
++		return avd_apple_image_present(apple);
++	}
++	return 0;
++}
++
++static void avd_apple_mcpu_enable(struct avd_apple *apple)
++{
++	const struct avd_apple_hw *hw = apple->hw;
++	unsigned int i;
++
++	if (hw->transport == AVD_APPLE_TRANSPORT_MBOX128) {
++		u32 val = readl(avd_apple_reg(apple, hw->mcpu_halt));
++
++		writel(val & ~hw->mcpu_halt_mask, avd_apple_reg(apple, hw->mcpu_halt));
++		writel(hw->mcpu_run_value, avd_apple_reg(apple, hw->mcpu_ctrl));
++		return;
++	}
++	for (i = 0; i < ARRAY_SIZE(hw->mbox_enable); i++)
++		if (hw->mbox_enable[i])
++			writel(1, avd_apple_reg(apple, hw->mbox_enable[i]));
++	if (hw->irq_enable)
++		writel(hw->irq_enable_value, avd_apple_reg(apple, hw->irq_enable));
++	writel(hw->mcpu_run_value, avd_apple_reg(apple, hw->mcpu_ctrl));
+ }
+ 
+ static int avd_apple_boot(struct avd_dev *avd)
+@@ -134,36 +267,69 @@ static int avd_apple_boot(struct avd_dev *avd)
+ 		ret = avd_apple_load(avd);
+ 		if (ret)
+ 			return ret;
+-	} else {
+-		/* Suspend stopped the MCPU without clearing the retained image. */
+-		writel(hw->itcm_enable_value, apple->regs + hw->itcm_enable);
+ 	}
+-	dev_info(avd->dev, "Apple MCPU firmware %u.%u.%u (%08x)\n",
+-		 apple->version >> 8, (apple->version >> 4) & 0xf,
+-		 apple->version & 0xf, apple->version);
+-	/* SPEC 3.2: decode connection, aperture 1, state 4, then LinkUp. */
+-	writel(hw->link_setup_value, apple->regs + hw->link_setup);
+-	ret = readl_poll_timeout(apple->regs + hw->link_state, value,
+-				 value == 4, 10, 10000);
++	if (apple->version)
++		dev_info(avd->dev, "Apple MCPU firmware %u.%u.%u (%08x)\n",
++			 apple->version >> 8, (apple->version >> 4) & 0xf,
++			 apple->version & 0xf, apple->version);
++	avd_apple_mcpu_enable(apple);
++	ret = readl_poll_timeout(avd_apple_reg(apple, hw->ready), value,
++				 value == 1, 10, 10000);
+ 	if (ret)
+ 		return ret;
+-	writel(hw->link_up_value, apple->regs + hw->link_up);
+-	ret = readl_poll_timeout(apple->regs + hw->ready, value,
+-				 value == 1, 10, 10000);
+-	if (!ret) {
+-		apple->producer = 0;
+-		apple->shadow_read = 0;
+-		apple->shadow_write = 0;
++	if (hw->transport == AVD_APPLE_TRANSPORT_MBOX128) {
++		u32 state = (readl(avd_apple_reg(apple, hw->link_state)) >>
++			     hw->link_state_shift) & hw->link_state_mask;
++
++		if (state != 4) {
++			if (!state) {
++				writel(hw->link_up_value,
++				       avd_apple_reg(apple, hw->link_up));
++				usleep_range(10, 20);
++			}
++			ret = readl_poll_timeout(avd_apple_reg(apple, hw->link_state),
++						 value,
++						 ((value >> hw->link_state_shift) &
++						  hw->link_state_mask) == 4,
++						 10, 10000);
++			if (ret)
++				return ret;
++		}
+ 	}
+-	return ret;
++	apple->producer = 0;
++	apple->consumer = 0;
++	apple->shadow_read = 0;
++	apple->shadow_write = 0;
++	return 0;
+ }
+ 
+ static void avd_apple_shutdown(struct avd_dev *avd)
+ {
+ 	struct avd_apple *apple = avd->backend_priv;
++	const struct avd_apple_hw *hw = apple->hw;
+ 
+-	/* MCPU disable value must be proved together with enable in the ledger. */
+-	writel(0, apple->regs + apple->hw->itcm_enable);
++	writel(hw->mcpu_stop_value, avd_apple_reg(apple, hw->mcpu_ctrl));
++	if (hw->transport == AVD_APPLE_TRANSPORT_MBOX128) {
++		u32 val = readl(avd_apple_reg(apple, hw->mcpu_halt));
++
++		writel(val | hw->mcpu_halt_mask, avd_apple_reg(apple, hw->mcpu_halt));
++		if (hw->ready_clr)
++			writel(1, avd_apple_reg(apple, hw->ready_clr));
++		if (hw->mcpu_halt_aux)
++			writel(0, avd_apple_reg(apple, hw->mcpu_halt_aux));
++		if (((readl(avd_apple_reg(apple, hw->link_state)) >>
++		      hw->link_state_shift) & hw->link_state_mask) != 0) {
++			writel(hw->link_down_value, avd_apple_reg(apple, hw->link_up));
++			usleep_range(10, 20);
++		}
++		return;
++	}
++	if (hw->mcpu_halt_aux)
++		writel(0, avd_apple_reg(apple, hw->mcpu_halt_aux));
++	if (hw->ready_clr)
++		writel(1, avd_apple_reg(apple, hw->ready_clr));
++	if (hw->irq_enable)
++		writel(0, avd_apple_reg(apple, hw->irq_enable));
+ }
+ 
+ static unsigned int avd_apple_max_inflight(struct avd_dev *avd)
+@@ -176,21 +342,47 @@ static unsigned int avd_apple_max_inflight(struct avd_dev *avd)
+ 	return min_t(unsigned int, AVD_MAX_FRAMES, avd->variant->fifo_slots ?: 1);
+ }
+ 
++static int avd_apple_tx_notify(struct avd_apple *apple, u32 address, bool abort)
++{
++	const struct avd_apple_hw *hw = apple->hw;
++
++	if (hw->transport == AVD_APPLE_TRANSPORT_MBOX128) {
++		if (!(readl(avd_apple_reg(apple, hw->tx_status)) & hw->tx_status_mask))
++			return -EBUSY;
++		writeq(address, avd_apple_reg(apple, hw->notify));
++		writeq(0, avd_apple_reg(apple, hw->notify + 8));
++		return 0;
++	}
++	if (abort) {
++		if (readl(avd_apple_reg(apple, hw->abort_status)) & hw->tx_status_mask)
++			return -EBUSY;
++		writel(address, avd_apple_reg(apple, hw->abort_notify));
++		return 0;
++	}
++	if (readl(avd_apple_reg(apple, hw->tx_status)) & hw->tx_status_mask)
++		return -EBUSY;
++	writel(address, avd_apple_reg(apple, hw->notify));
++	return 0;
++}
++
+ static int avd_apple_send(struct avd_dev *avd, const u32 cmd[24])
+ {
+ 	struct avd_apple *apple = avd->backend_priv;
+ 	const struct avd_apple_hw *hw = apple->hw;
+-	unsigned int consumer = readl(apple->regs + hw->inbox_consumer) & 7;
+-	u32 address = AVD_APPLE_INBOX_BASE + apple->producer * AVD_APPLE_COMMAND_SIZE;
++	u32 address = avd_apple_slot_offset(hw->inbox_base, apple->producer);
+ 	unsigned int i;
++	int ret;
+ 
+-	if (avd_inbox_full(apple->producer, consumer))
++	if (hw->transport == AVD_APPLE_TRANSPORT_MBOX128 &&
++	    avd_inbox_full(apple->producer, apple->consumer))
+ 		return -EBUSY;
+ 	for (i = 0; i < 24; i++)
+-		writel(cmd[i], apple->regs + address - hw->aperture_origin + i * 4);
+-	/* MMIO commands and coherent fp payload precede the four-byte doorbell. */
++		writel(cmd[i], avd_apple_reg(apple, address + i * 4));
++	/* MMIO commands and coherent fp payload precede the mailbox doorbell. */
+ 	wmb();
+-	writel(avd_apple_notification(apple->producer), apple->regs + hw->notify);
++	ret = avd_apple_tx_notify(apple, address, false);
++	if (ret)
++		return ret;
+ 	apple->producer = (apple->producer + 1) & 7;
+ 	return 0;
+ }
+@@ -199,7 +391,8 @@ static int avd_apple_session_start(struct avd_ctx *ctx)
+ {
+ 	u32 cmd[24] = {};
+ 
+-	if (avd_apple_session_command(cmd, ctx->client_id, 0, 0, 0))
++	if (avd_apple_session_command(cmd, ctx->client_id,
++				      AVD_APPLE_CMD_START_SESSION, 0, 0))
+ 		return -EINVAL;
+ 	return avd_apple_send(ctx->dev, cmd);
+ }
+@@ -208,7 +401,8 @@ static void avd_apple_session_stop(struct avd_ctx *ctx)
+ {
+ 	u32 cmd[24] = {};
+ 
+-	if (avd_apple_session_command(cmd, ctx->client_id, 2, 0, 0))
++	if (avd_apple_session_command(cmd, ctx->client_id,
++				      AVD_APPLE_CMD_STOP_SESSION, 0, 0))
+ 		return;
+ 	if (avd_apple_send(ctx->dev, cmd))
+ 		dev_warn(ctx->dev->dev, "session stop inbox full\n");
+@@ -216,34 +410,48 @@ static void avd_apple_session_stop(struct avd_ctx *ctx)
+ 
+ static void avd_apple_abort(struct avd_ctx *ctx)
+ {
++	struct avd_apple *apple = ctx->dev->backend_priv;
++	const struct avd_apple_hw *hw = apple->hw;
+ 	u32 cmd[24] = {};
++	unsigned int i;
+ 
+-	if (avd_apple_session_command(cmd, ctx->client_id, 5, 0, 0))
++	if (avd_apple_session_command(cmd, ctx->client_id,
++				      AVD_APPLE_CMD_ABORT, 0, 0))
+ 		return;
++	for (i = 0; i < AVD_APPLE_ABORT_WORDS; i++)
++		writel(cmd[i], avd_apple_reg(apple, hw->abort_base + i * 4));
++	/* Flush abort payload words to DMEM before ringing the abort doorbell. */
++	wmb();
+ 	/* Core follows abort with reset before returning any DMA buffer. */
+-	avd_apple_send(ctx->dev, cmd);
++	avd_apple_tx_notify(apple, hw->abort_base, true);
+ }
+ 
+ static int avd_apple_set_property(struct avd_ctx *ctx, u32 property, u32 value)
+ {
+ 	u32 cmd[24] = {};
+ 
+-	if (avd_apple_session_command(cmd, ctx->client_id, 6, property, value))
++	if (avd_apple_session_command(cmd, ctx->client_id,
++				      AVD_APPLE_CMD_SET_PROPERTY,
++				      property, value))
+ 		return -EINVAL;
+ 	return avd_apple_send(ctx->dev, cmd);
+ }
+ 
+ static int avd_apple_submit(struct avd_dev *avd, struct avd_frame *f)
+ {
++	struct avd_apple *apple = avd->backend_priv;
+ 	const struct avd_codec_frame_ops *ops = f->ctx->coded_fmt_desc->frame_ops;
+-	u32 selector;
++	u32 selector, work_seq_mod;
+ 	int ret;
+ 
+-	if (!ops || !ops->pack_cmd || !f->fp->cpu || f->ctx->client_id >= 1024)
++	if (!ops || !ops->pack_cmd || !f->fp || !f->fp->cpu ||
++	    f->fp->size < 8 || f->ctx->client_id >= 1024)
+ 		return -EOPNOTSUPP;
+-	/* SPEC 5.2 prefix precedes the codec-specific builder. */
++	work_seq_mod = (apple && apple->hw && apple->hw->work_seq_mod) ?
++		       apple->hw->work_seq_mod : 4;
+ 	selector = get_unaligned_le32(f->fp->cpu + 4) & 0xf;
+-	ret = avd_apple_decode_prefix(f, f->ctx->client_id, selector, f->seq & 3);
++	ret = avd_apple_decode_prefix(f, f->ctx->client_id, selector,
++				      f->seq % work_seq_mod);
+ 	if (ret)
+ 		return ret;
+ 	ret = ops->pack_cmd(f->ctx, f);
+@@ -252,20 +460,67 @@ static int avd_apple_submit(struct avd_dev *avd, struct avd_frame *f)
+ 	return avd_apple_send(avd, f->cmd);
+ }
+ 
++static bool avd_apple_complete_reply(struct avd_dev *avd,
++				     const struct avd_apple_reply *reply)
++{
++	unsigned long flags;
++	unsigned int i;
++	bool accepted = false;
++
++	spin_lock_irqsave(&avd->queue_lock, flags);
++	for (i = 0; i < AVD_MAX_FRAMES; i++) {
++		struct avd_frame *f = &avd->frames[i];
++
++		if (f->state == AVD_FRAME_SUBMITTED && f->ctx &&
++		    f->frame_num == reply->frame &&
++		    f->ctx->client_id == reply->client) {
++			dma_rmb();
++			accepted = avd_slot_complete(f, f->tag, reply->status);
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&avd->queue_lock, flags);
++	return accepted;
++}
++
++static bool avd_apple_rx_pop(struct avd_apple *apple, u32 *addr)
++{
++	const struct avd_apple_hw *hw = apple->hw;
++	u32 status = readl(avd_apple_reg(apple, hw->receive_status));
++
++	if (hw->transport == AVD_APPLE_TRANSPORT_MBOX128) {
++		u64 lo;
++
++		if (!(status & hw->receive_mask))
++			return false;
++		lo = readq(avd_apple_reg(apple, hw->receive));
++		(void)readq(avd_apple_reg(apple, hw->receive + 8));
++		*addr = (u32)lo;
++		return true;
++	}
++	if (status & hw->receive_mask)
++		return false;
++	*addr = readl(avd_apple_reg(apple, hw->receive));
++	if (hw->receive_ack)
++		writel(hw->receive_ack_value, avd_apple_reg(apple, hw->receive_ack));
++	return true;
++}
++
+ static irqreturn_t avd_apple_irq(struct avd_dev *avd)
+ {
+ 	struct avd_apple *apple = avd->backend_priv;
+ 	const struct avd_apple_hw *hw = apple->hw;
+ 	unsigned int budget = AVD_APPLE_SHADOW_SIZE;
++	bool completed = false;
++	u32 addr;
+ 
+-	while (budget-- && (readl(apple->regs + hw->receive_status) & hw->receive_pending)) {
++	while (budget-- && avd_apple_rx_pop(apple, &addr)) {
+ 		unsigned int next = (apple->shadow_write + 1) & 63;
+ 
+ 		if (next == apple->shadow_read)
+ 			break;
+-		apple->shadow[apple->shadow_write] = readl(apple->regs + hw->receive);
++		apple->shadow[apple->shadow_write] = addr;
+ 		apple->shadow_write = next;
+-		writel(hw->receive_ack_value, apple->regs + hw->receive_ack);
+ 	}
+ 	while (apple->shadow_read != apple->shadow_write) {
+ 		u32 record[AVD_APPLE_RESULT_WORDS];
+@@ -273,30 +528,26 @@ static irqreturn_t avd_apple_irq(struct avd_dev *avd)
+ 		unsigned int i;
+ 		int ret;
+ 
+-		/* Result notification indexing must be verified with the layout. */
+-		u32 index = apple->shadow[apple->shadow_read];
+-
++		addr = apple->shadow[apple->shadow_read];
+ 		apple->shadow_read = (apple->shadow_read + 1) & 63;
+-		if (index >= AVD_APPLE_SHADOW_SIZE)
++		if (!avd_apple_result_offset_valid(addr, hw->dmem, hw->dmem_size))
+ 			continue;
+ 		for (i = 0; i < AVD_APPLE_RESULT_WORDS; i++)
+-			record[i] = readl(apple->regs + hw->result_base +
+-					  index * sizeof(record) + i * 4);
++			record[i] = readl(avd_apple_reg(apple, addr + i * 4));
+ 		ret = avd_apple_parse_reply(record, ARRAY_SIZE(record), &hw->reply, &reply);
+-		if (ret)
++		if (ret == -ENOMSG && avd_apple_reply_is_cmd_ack(reply.type)) {
++			if (hw->transport == AVD_APPLE_TRANSPORT_MBOX128 &&
++			    apple->consumer != apple->producer)
++				apple->consumer = (apple->consumer + 1) & 7;
+ 			continue;
+-		for (i = 0; i < AVD_MAX_FRAMES; i++) {
+-			struct avd_frame *f = &avd->frames[i];
+-
+-			if (f->state == AVD_FRAME_SUBMITTED && f->frame_num == reply.frame &&
+-			    f->ctx->client_id == reply.client) {
+-				dma_rmb();
+-				avd_frame_complete(avd, f->tag, reply.status);
+-				break;
+-			}
+ 		}
++		if (ret)
++			continue;
++		if (avd_apple_complete_reply(avd, &reply))
++			completed = true;
+ 	}
+-	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
++	if (completed)
++		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+ 	return IRQ_HANDLED;
+ }
+ 
+diff --git a/drivers/media/platform/apple/avd/avd-drv.c b/drivers/media/platform/apple/avd/avd-drv.c
+index 3fe99a0d0f..944957eb16 100644
+--- a/drivers/media/platform/apple/avd/avd-drv.c
++++ b/drivers/media/platform/apple/avd/avd-drv.c
+@@ -754,8 +754,8 @@ static const struct avd_variant avd_t8132_variant = {
+  * names h265 in its CODECS trailer.
+  */
+ static const struct avd_variant avd_t6040_variant = {
+-	.apple = &avd_borage_hw,
+-	.fp_size = 0x1130d0,
++	.apple = &avd_t6040_apple_hw,
++	.fp_size = 0x0b8950,
+ 	.vp_slots = {
+ 		[AVD_CODEC_HEVC] = 4,
+ 		[AVD_CODEC_H264] = 4,
+@@ -782,8 +782,8 @@ static const struct avd_variant avd_t6040_variant = {
+ };
+ 
+ static const struct avd_variant avd_t6041_variant = {
+-	.apple = &avd_borage_hw,
+-	.fp_size = 0x1130d0,
++	.apple = &avd_t6040_apple_hw,
++	.fp_size = 0x0b8950,
+ 	.vp_slots = {
+ 		[AVD_CODEC_HEVC] = 4,
+ 		[AVD_CODEC_H264] = 4,
+diff --git a/drivers/media/platform/apple/avd/avd-protocol.rst b/drivers/media/platform/apple/avd/avd-protocol.rst
+index 6516016936..46be450707 100644
+--- a/drivers/media/platform/apple/avd/avd-protocol.rst
++++ b/drivers/media/platform/apple/avd/avd-protocol.rst
+@@ -32,72 +32,67 @@ recovery. The queue capability flags are never toggled around job_finish().
+ This requires the matching V4L2 m2m detach API; an external-module deployment
+ must install the matching m2m module as well as apple-avd.
+ 
+-Apple Borage transport
+-----------------------
+-
+-Only T6040 has Borage match data.  The Apple backend contains the 64-byte
+-little-endian connection configuration, session command builders, decode
+-prefix, eight-entry inbox publishing, a 64-entry completion shadow and bounded
+-20-word result parsing.  Type 7 is VP/parsing completion and never releases a
+-buffer.  The notification address rule has one definition,
+-AVD_APPLE_NOTIFY_BASE, so a capture can correct it.
+-
+-Boot checks a nonzero ITCM span and a nonzero/non-all-ones version word before
+-accepting a preloaded image.  A separately installed firmware image can restore
+-ITCM after power loss.  The last image word is zero padded without reading
+-past the firmware object.  No Apple image is embedded in this source tree.
+-
+-Activation remains disabled in match data: the supplied clean specification
+-has no ITCM register offsets, link programming sequence, result-area address,
+-result field layout or final-completion value.  It would be unsafe to invent
+-these or reuse the different open-firmware mailbox.  The closest executable
+-path is the open compatibility backend.  The Apple register description and
+-reply layout must be completed together from clean facts; setting verified
+-alone is insufficient.  The DT must then describe the complete Apple aperture
+-as an owned named resource before probe can map it.
+-
+-Unresolved field ledger
+------------------------
+-
+-This is the single ledger for fields marked [C] in the common transport.  No
+-semantic names have been assigned to the unknown bits.  Codec-specific fields
+-remain in their codec packers' ledgers.
++Apple firmware transport
++------------------------
++
++T6040 and T6041 (hardware version ``0x40010``) use the Cortex-M3 firmware
++transport (``avd_t6040_apple_hw``) with IMEM at ``+0x01080000`` (72 KiB),
++DMEM at ``+0x01094000`` (72 KiB), eight-slot inbox at ``+0x01096cf8``
++(``0x60`` bytes per command), dedicated 20-word abort slot at ``+0x01096ff8``
++(notified on TX channel 1), M3 mailbox at ``+0x010a8000``, work-sequence
++modulus 6, and ``0x0b8950``-byte per-slot frame-parameter buffers.
++
++Borage (hardware version ``0x40028``/``0x40038``, ``avd_borage_hw``) is a
++later generation using an Mx MCPU with IMEM at ``+0x01400000`` (64 KiB,
++version word at ``+0x01400400``), DMEM at ``+0x01480000`` (64 KiB), inbox at
++``+0x01482cf8``, abort slot at ``+0x01482ff8``, MCPU control/CTRR/ready
++registers at ``+0x01500000``, 128-bit mailbox apertures at ``+0x01558000``
++(128-bit RX/TX data at ``+0x00``/``+0x10``, FIFO status at ``+0x20``,
++aperture-1 link control/state at ``+0x80 + 0x44``), work-sequence modulus 4,
++and ``0x1130d0``-byte per-slot frame-parameter buffers.
++
++Both generations share the same wire command and 20-word completion layout:
++all session and decode commands carry the 10-bit client ID in word 0 bits
++``[31:22]``.  Mailbox receive notifications carry the direct DMEM byte offset
++of the 20-word completion record (bounds- and alignment-checked against DMEM).
++In word 0 of a completion record, bits ``[4:0]`` hold the reply type
++(``0``/``1``/``2``/``6`` command ACKs, ``4`` final frame done, ``7`` VP/parse
++done which never releases buffer ownership), bits ``[8:5]`` hold the ACK
++status (``0`` success, nonzero error/fatal/discard), bits ``[31:22]`` hold
++the client ID, and word 1 holds the 32-bit frame number.  On 128-bit mailbox
++transports, inbox backpressure combines a host-tracked modulo-8 consumer
++index (advanced on command ACKs) with the hardware TX FIFO count; on the M3
++transport, the hardware TX FIFO full bit provides backpressure directly.
++
++Boot on the 128-bit mailbox generation checks a nonzero CTRR ITCM span and a
++nonzero/non-all-ones version word before accepting a retained image; a
++separately installed vendor firmware image can restore IMEM after power loss.
++No Apple firmware image is embedded in this source tree.
++
++Activation remains disabled (``.verified = false``) in match data because no
++codec implements ``struct avd_codec_frame_ops`` (``prepare``, ``pack_cmd``,
++``retire``) yet; the open queued transport remains active on T6040/T6041.
++
++Remaining activation ledger
++---------------------------
+ 
+ ==============================  ================================================
+-Field                           Source and required evidence
++Item                            Status and remaining requirement
+ ==============================  ================================================
+-Config +00/+08/+10/+18/+20/      SPEC 3.2: exact values, meanings unproved;
+-28/+2c/+30/+38                   capture connection construction and LinkUp
+-ITCM start/end/clear/enable      SPEC 3.1: operations, offsets/values absent;
+-                                clean per-SoC register ledger required
+-IMEM version-word offset        SPEC 3.1: display format proved, offset absent
+-Mailbox link register writes    SPEC 3.2: aperture 1, state 4, LinkUp proved;
+-                                offsets and bit operations absent
+-Mailbox ready register          SPEC 3.1: status 1, poll 10 us; offset absent
+-Mailbox notification word       SPEC 4.2; expected inbox-entry address from MIT
+-                                aura trace_avd.py V3 precedent; capture Borage
+-Inbox consumption/full rule     SPEC 4.2: host positions modulo eight;
+-                                hardware consumer register/doorbell absent
+-Result-area base/indexing       SPEC 4.3: 64 entries, 20 words; base and mailbox
+-                                notification interpretation absent
+-Reply type/client/frame/status  SPEC 4.3: correlation proved, word layout absent;
+-                                synthetic KUnit layout is not a hardware fact
+-Final reply type/status values  SPEC 4.3: only VP done = 7 proved; capture final
+-                                completion and error replies before activation
+-Decode +00 bit 9                SPEC 5.2: boolean argument, meaning unproved;
+-                                left zero until the producer is established
+-Decode +50..+5f                 SPEC 5: Borage extension, nonzero use unproved;
+-                                initialized to zero before codec packing
+-Commands 3/4 and other values   SPEC 5.1: unproved; never sent
+-PIODMA mapping stream binding   SPEC 7: three mapper roles proved, Linux binding
+-                                and per-domain fp/program DVA ownership pending
+-Retention and clock floors      SPEC 8: per-SoC capture required; no guessed knobs
++Codec frame_ops packers         None of H.264, HEVC, VP9 or AV1 implement
++                                ``prepare`` / ``pack_cmd`` / ``retire`` yet
++Decode +00 bit 9                Boolean per-submission flag; left zero until
++                                codec packers establish its use
++Decode +50..+5f                 Zero-initialized before codec packing
++Vendor firmware packaging       Separately installed firmware image required
++                                in vendorfw before hardware testing
++DT "apple" aperture & PM        DT resource naming and retention/clock floor
++                                qualification on target silicon
+ ==============================  ================================================
+ 
+ Licensed implementation references: eiln/avd (MIT), avd_emu.py, and
+ https://github.com/aurora-silicon/aura/blob/main/proxyclient/hv/trace_avd.py
+-(MIT).  The Borage facts above come from the supplied clean SPEC sections 3-5;
+-no binary or captured Apple command images are used.
++(MIT).
+ 
+ Firmware-advertised multi-VP pools
+ ---------------------------------
+diff --git a/drivers/media/platform/apple/avd/avd-queue-test.c b/drivers/media/platform/apple/avd/avd-queue-test.c
+index 5730ccb5fd..f99e909e35 100644
+--- a/drivers/media/platform/apple/avd/avd-queue-test.c
++++ b/drivers/media/platform/apple/avd/avd-queue-test.c
+@@ -103,31 +103,48 @@ static void avd_watchdog_and_retry(struct kunit *test)
+ 
+ static void avd_completion_parser(struct kunit *test)
+ {
+-	/* Synthetic layout for parser testing; never a claimed Borage wire ABI. */
+-	struct avd_apple_reply_layout layout = {
+-		.type_word = 0, .type_mask = 0x1f,
+-		.client_word = 1, .client_shift = 16, .client_mask = 0x3ff,
+-		.frame_word = 3, .status_word = 4, .done_type = 8, .verified = true,
+-	};
++	struct avd_apple_reply_layout layout = avd_t6040_apple_hw.reply;
+ 	struct avd_apple_reply reply;
+-	u32 record[AVD_APPLE_RESULT_WORDS] = { 7, 5 << 16, 0, 0x12340 };
++	u32 record[AVD_APPLE_RESULT_WORDS] = {
++		AVD_APPLE_CMD_VP_DONE | (5U << 22),
++		0x12340,
++		0x9999, /* Cycle counter word must not be treated as error status */
++	};
++
++	KUNIT_EXPECT_TRUE(test, avd_t6040_apple_hw.reply.verified);
++	KUNIT_EXPECT_TRUE(test, avd_borage_hw.reply.verified);
++	KUNIT_EXPECT_FALSE(test, avd_t6040_apple_hw.verified);
++	KUNIT_EXPECT_FALSE(test, avd_borage_hw.verified);
+ 
+ 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 19, &layout, &reply), -EMSGSIZE);
+ 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -EINPROGRESS);
+-	record[0] = 8;
++	record[0] = AVD_APPLE_CMD_FRAME_DONE | (5U << 22);
+ 	KUNIT_ASSERT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), 0);
+ 	KUNIT_EXPECT_EQ(test, reply.client, 5U);
+ 	KUNIT_EXPECT_EQ(test, reply.frame, 0x12340U);
++	KUNIT_EXPECT_EQ(test, reply.ack, 0U);
+ 	KUNIT_EXPECT_EQ(test, reply.status, 0);
+-	record[4] = 1;
++	record[0] = AVD_APPLE_CMD_FRAME_DONE | (2U << 5) | (5U << 22);
+ 	KUNIT_ASSERT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), 0);
++	KUNIT_EXPECT_EQ(test, reply.ack, 2U);
+ 	KUNIT_EXPECT_EQ(test, reply.status, -EIO);
++	record[0] = AVD_APPLE_CMD_START_SESSION | (5U << 22);
++	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -ENOMSG);
++	KUNIT_EXPECT_TRUE(test, avd_apple_reply_is_cmd_ack(reply.type));
+ 	record[0] = 3;
+ 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -ENOMSG);
++	KUNIT_EXPECT_FALSE(test, avd_apple_reply_is_cmd_ack(reply.type));
+ 	layout.frame_word = 20;
+ 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -EINVAL);
+ 	layout.verified = false;
+ 	KUNIT_EXPECT_EQ(test, avd_apple_parse_reply(record, 20, &layout, &reply), -EOPNOTSUPP);
++
++	/* Direct DMEM offset validation for completion mailbox records. */
++	KUNIT_EXPECT_TRUE(test, avd_apple_result_offset_valid(0x01094000, 0x01094000, 0x12000));
++	KUNIT_EXPECT_TRUE(test, avd_apple_result_offset_valid(0x010a5fb0, 0x01094000, 0x12000));
++	KUNIT_EXPECT_FALSE(test, avd_apple_result_offset_valid(0x010a5fb4, 0x01094000, 0x12000));
++	KUNIT_EXPECT_FALSE(test, avd_apple_result_offset_valid(0x01094002, 0x01094000, 0x12000));
++	KUNIT_EXPECT_FALSE(test, avd_apple_result_offset_valid(0x01093ffc, 0x01094000, 0x12000));
+ }
+ 
+ static void avd_command_builders(struct kunit *test)
+@@ -142,19 +159,27 @@ static void avd_command_builders(struct kunit *test)
+ 
+ 	for (i = 0; i < ARRAY_SIZE(config); i++)
+ 		KUNIT_EXPECT_EQ(test, get_unaligned_le64(avd_borage_config + i * 8), config[i]);
+-	KUNIT_ASSERT_EQ(test, avd_apple_decode_prefix(&f, 1023, 15, 3), 0);
++	KUNIT_EXPECT_EQ(test, avd_t6040_apple_hw.inbox_base, 0x01096cf8U);
++	KUNIT_EXPECT_EQ(test, avd_t6040_apple_hw.work_seq_mod, 6);
++	KUNIT_EXPECT_EQ(test, avd_borage_hw.inbox_base, 0x01482cf8U);
++	KUNIT_EXPECT_EQ(test, avd_borage_hw.work_seq_mod, 4);
++	KUNIT_ASSERT_EQ(test, avd_apple_decode_prefix(&f, 1023, 15, 5), 0);
+ 	KUNIT_EXPECT_EQ(test, f.cmd[0], 1U | (15U << 10) | (1023U << 22));
+-	KUNIT_EXPECT_EQ(test, f.cmd[1], 15U | (3U << 16));
++	KUNIT_EXPECT_EQ(test, f.cmd[1], 15U | (5U << 16));
+ 	KUNIT_EXPECT_EQ(test, f.cmd[3], 0x1234U);
+ 	KUNIT_EXPECT_EQ(test, f.cmd[23], 0U);
+ 	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 1024, 0, 0), -EINVAL);
+ 	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 0, 16, 0), -EINVAL);
+-	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 0, 0, 4), -EINVAL);
++	KUNIT_EXPECT_EQ(test, avd_apple_decode_prefix(&f, 0, 0, 6), -EINVAL);
+ 	KUNIT_ASSERT_EQ(test, avd_apple_session_command(cmd, 2, 6, 17, 42), 0);
+-	KUNIT_EXPECT_EQ(test, cmd[0], 6U | (2U << 16));
++	KUNIT_EXPECT_EQ(test, cmd[0], 6U | (2U << 22));
+ 	KUNIT_EXPECT_EQ(test, cmd[1], 17U);
+ 	KUNIT_EXPECT_EQ(test, cmd[2], 42U);
+ 	KUNIT_EXPECT_EQ(test, cmd[23], 0U);
++	KUNIT_ASSERT_EQ(test, avd_apple_session_command(cmd, 9, 0, 0, 0), 0);
++	KUNIT_EXPECT_EQ(test, cmd[0], 9U << 22);
++	KUNIT_ASSERT_EQ(test, avd_apple_session_command(cmd, 9, 5, 0, 0), 0);
++	KUNIT_EXPECT_EQ(test, cmd[0], 5U | (9U << 22));
+ 	KUNIT_EXPECT_EQ(test, avd_apple_session_command(cmd, 2, 3, 0, 0), -EINVAL);
+ }
+ 
+diff --git a/drivers/media/platform/apple/avd/tests/queue-host.c b/drivers/media/platform/apple/avd/tests/queue-host.c
+index ac47decffe..b83ed63d8f 100644
+--- a/drivers/media/platform/apple/avd/tests/queue-host.c
++++ b/drivers/media/platform/apple/avd/tests/queue-host.c
+@@ -57,21 +57,28 @@ int main(void)
+ 	}
+ 	{
+ 		struct avd_apple_reply_layout layout = {
+-			.type_word = 0, .type_mask = 31, .client_word = 1,
+-			.client_mask = 1023, .frame_word = 3, .status_word = 4,
+-			.done_type = 8, .verified = true,
++			.type_word = 0, .type_shift = 0, .type_mask = 0x1f,
++			.client_word = 0, .client_shift = 22, .client_mask = 0x3ff,
++			.frame_word = 1, .status_word = 0, .status_shift = 5,
++			.status_mask = 0xf, .done_type = AVD_APPLE_CMD_FRAME_DONE,
++			.verified = true,
+ 		};
+ 		struct avd_apple_reply reply;
+-		u32 record[20] = { 7, 9, 0, 1234 };
++		u32 record[20] = { AVD_APPLE_CMD_VP_DONE | (9U << 22), 1234, 999 };
++		u32 cmd[24];
+ 
+ 		assert(avd_apple_parse_reply(record, 20, &layout, &reply) == -EINPROGRESS);
+-		record[0] = 8;
++		record[0] = AVD_APPLE_CMD_FRAME_DONE | (9U << 22);
+ 		assert(!avd_apple_parse_reply(record, 20, &layout, &reply));
+ 		assert(reply.frame == 1234 && reply.client == 9 && !reply.status);
+-		record[4] = 1;
++		record[0] = AVD_APPLE_CMD_FRAME_DONE | (2U << 5) | (9U << 22);
+ 		assert(!avd_apple_parse_reply(record, 20, &layout, &reply));
+-		assert(reply.status == -EIO);
++		assert(reply.ack == 2 && reply.status == -EIO);
+ 		assert(avd_apple_parse_reply(record, 19, &layout, &reply) == -EMSGSIZE);
++		assert(avd_apple_result_offset_valid(0x01094000, 0x01094000, 0x12000));
++		assert(!avd_apple_result_offset_valid(0x010a5fb4, 0x01094000, 0x12000));
++		assert(!avd_apple_session_command(cmd, 9, AVD_APPLE_CMD_SET_PROPERTY, 3, 7));
++		assert(cmd[0] == (AVD_APPLE_CMD_SET_PROPERTY | (9U << 22)));
+ 	}
+ 	assert(completed > 1000);
+ 	{
+-- 
+2.56.1
+

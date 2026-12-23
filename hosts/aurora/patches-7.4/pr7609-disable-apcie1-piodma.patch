@@ -1,0 +1,27 @@
+diff --git a/arch/arm64/boot/dts/apple/t6040-peripherals.dtsi b/arch/arm64/boot/dts/apple/t6040-peripherals.dtsi
+index f55eee24f8..496bf181ce 100644
+--- a/arch/arm64/boot/dts/apple/t6040-peripherals.dtsi
++++ b/arch/arm64/boot/dts/apple/t6040-peripherals.dtsi
+@@ -126,7 +126,12 @@ apcie0_piodma: dma@410030000 {
+ 		status = "okay";
+ 	};
+ 
+-	/* ADT /arm-io/apcie1-piodma. */
++	/*
++	 * ADT /arm-io/apcie1-piodma. Keep disabled by default: apcie1_dart is
++	 * disabled on J773s, and on J614s/J616s port 1 hosts the SD card
++	 * reader whose port and DART can be powered down when the slot is
++	 * empty (matching t8132-apcie-port2.dtsi).
++	 */
+ 	apcie1_piodma: dma@411030000 {
+ 		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+ 		reg = <0x4 0x11030000 0x0 0x4000>,
+@@ -135,7 +140,7 @@ apcie1_piodma: dma@411030000 {
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 1734 IRQ_TYPE_LEVEL_HIGH>;
+ 		iommus = <&apcie1_dart 17>;
+-		status = "okay";
++		status = "disabled";
+ 	};
+ 
+ 	/* ADT /arm-io/apr0. */

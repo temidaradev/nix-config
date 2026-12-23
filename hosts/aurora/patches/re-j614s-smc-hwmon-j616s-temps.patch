@@ -1,0 +1,144 @@
+From ee88b42725e445a933fb049e9d2597bf3e39c4f4 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:41:08 +0300
+Subject: [PATCH] arm64: dts: apple: t6040: move J616s-only SMC temperature
+ sensors out of shared DTSI
+
+t604x-j614-j616.dtsi is shared by J614s (14-inch) and J616s (16-inch), and
+its smc_hwmon sensor list was populated from the J616s SMC key table.
+
+Because t604x.dtsi declares #thermal-sensor-cells = <1> on smc_hwmon,
+macsmc-hwmon logs a warning for every unavailable temperature-* child at
+boot. On J614s, five keys (TDCR, TDEC, TF2S, TPH3, TVm0) are absent from
+the SMC and return -EIO (-5), hiding temp45, temp46, temp53, temp74, and
+temp127 with boot warnings.
+
+Move those five temperature-* nodes out of t604x-j614-j616.dtsi and into
+t6040-j616s.dts so J616s keeps all five sensors while J614s boots without
+warnings or /delete-node/ directives. All 24 thermal-zone indices
+(smc_hwmon 0..23 from t6040-gpu-thermal.dtsi) precede these nodes and
+remain unchanged on both boards.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/apple/t6040-j616s.dts     | 28 ++++++++++++++
+ .../arm64/boot/dts/apple/t604x-j614-j616.dtsi | 38 ++++---------------
+ 2 files changed, 35 insertions(+), 31 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/apple/t6040-j616s.dts b/arch/arm64/boot/dts/apple/t6040-j616s.dts
+index 082ed9b77b..e9ff2623f9 100644
+--- a/arch/arm64/boot/dts/apple/t6040-j616s.dts
++++ b/arch/arm64/boot/dts/apple/t6040-j616s.dts
+@@ -168,4 +168,32 @@ &dcp {
+ 	apple,display-power = <&dcp_power>;
+ };
+ 
++/* Temperature sensors present in the J616s SMC key table but absent on J614s. */
++&smc_hwmon {
++	temperature-TDCR {
++		apple,key-id = "TDCR";
++		label = "SMC TDCR";
++	};
++
++	temperature-TDEC {
++		apple,key-id = "TDEC";
++		label = "SMC TDEC";
++	};
++
++	temperature-TF2S {
++		apple,key-id = "TF2S";
++		label = "SMC TF2S";
++	};
++
++	temperature-TPH3 {
++		apple,key-id = "TPH3";
++		label = "SMC TPH3";
++	};
++
++	temperature-TVm0 {
++		apple,key-id = "TVm0";
++		label = "SMC TVm0";
++	};
++};
++
+ #include "macbook-pro-16-lcd-camera-cutout.dtsi"
+diff --git a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+index 90207c6bc0..cfab0a0893 100644
+--- a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
++++ b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+@@ -416,12 +416,13 @@ mtp {
+ 
+ &smc_hwmon {
+ 	/*
+-	 * Every key here and in the zone sensors is a readable float in the
+-	 * J616s SMC key table (macOS 26.6.2); the J614s table has not been
+-	 * read. Keys that only read a placeholder (Tz1*, Ta0*) or a fixed
+-	 * limit (TVMx, TVmS, TVms, PHPB, PHPM) are left out. Tg*, Tp* and Te*
+-	 * labels follow GPU and CPU load tests; the others follow the SMC key
+-	 * groups. SBA1-3 are the cells of the 3S battery.
++	 * Every key here and in the zone sensors is a readable float verified
++	 * on both J616s and J614s; the five temperature keys present only on
++	 * J616s (TDCR, TDEC, TF2S, TPH3, TVm0) live in t6040-j616s.dts. Keys
++	 * that only read a placeholder (Tz1*, Ta0*) or a fixed limit (TVMx,
++	 * TVmS, TVms, PHPB, PHPM) are left out. Tg*, Tp* and Te* labels follow
++	 * GPU and CPU load tests; the others follow the SMC key groups. SBA1-3
++	 * are the cells of the 3S battery.
+ 	 */
+ 	temperature-TAOL {
+ 		apple,key-id = "TAOL";
+@@ -523,16 +524,6 @@ temperature-TDBP {
+ 		label = "SMC TDBP";
+ 	};
+ 
+-	temperature-TDCR {
+-		apple,key-id = "TDCR";
+-		label = "SMC TDCR";
+-	};
+-
+-	temperature-TDEC {
+-		apple,key-id = "TDEC";
+-		label = "SMC TDEC";
+-	};
+-
+ 	temperature-TDEL {
+ 		apple,key-id = "TDEL";
+ 		label = "SMC TDEL";
+@@ -563,11 +554,6 @@ temperature-TDeR {
+ 		label = "SMC TDeR";
+ 	};
+ 
+-	temperature-TF2S {
+-		apple,key-id = "TF2S";
+-		label = "SMC TF2S";
+-	};
+-
+ 	temperature-TH0a {
+ 		apple,key-id = "TH0a";
+ 		label = "SMC TH0a";
+@@ -668,11 +654,6 @@ temperature-TPDf {
+ 		label = "SMC TPDf";
+ 	};
+ 
+-	temperature-TPH3 {
+-		apple,key-id = "TPH3";
+-		label = "SMC TPH3";
+-	};
+-
+ 	temperature-TPMP {
+ 		apple,key-id = "TPMP";
+ 		label = "SMC TPMP";
+@@ -933,11 +914,6 @@ temperature-TVh1 {
+ 		label = "SMC TVh1";
+ 	};
+ 
+-	temperature-TVm0 {
+-		apple,key-id = "TVm0";
+-		label = "SMC TVm0";
+-	};
+-
+ 	temperature-TVxx {
+ 		apple,key-id = "TVxx";
+ 		label = "SMC TVxx";
+-- 
+2.56.1
+

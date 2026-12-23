@@ -1,0 +1,537 @@
+From 75a92ec4580bb82fd13c373c28420c7f00dbc256 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:44:35 +0300
+Subject: [PATCH] wifi: brcmfmac: allow toggling AWDL vendor command at runtime
+
+Make the brcmfmac.awdl module parameter writable at runtime (0644) and
+always register BRCMF_VNDR_CMDS_AWDL in wiphy->vendor_commands, gating
+BRCMF_VNDR_AWDL_OP_CREATE dynamically on READ_ONCE(brcmf_awdl_enable).
+
+Previously, booting with brcmfmac.awdl=0 omitted BRCMF_VNDR_CMDS_AWDL from
+wiphy->n_vendor_commands at probe time, preventing on-demand AWDL usage
+without rebooting or reloading brcmfmac. Registering the static vendor
+command descriptor incurs no firmware or radio overhead while awdl=0,
+CREATE continues to return -EOPNOTSUPP until enabled at runtime, and
+BRCMF_VNDR_AWDL_OP_DESTROY remains allowed so an active awdl0 interface
+can still be torn down after toggling awdl back to 0.
+
+Drop the unused boot-time settings->awdl_enable snapshot and add a host
+test covering runtime toggling and negative mutations.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ .../broadcom/brcm80211/brcmfmac/cfg80211.c    |   6 +-
+ .../broadcom/brcm80211/brcmfmac/common.c      |  13 +-
+ .../broadcom/brcm80211/brcmfmac/common.h      |   2 +-
+ .../broadcom/brcm80211/brcmfmac/vendor.c      |   3 +
+ .../broadcom/brcm80211/brcmfmac/vendor.h      |   2 +-
+ tools/asahi/brcmf-awdl-toggle-tests.py        | 379 ++++++++++++++++++
+ tools/asahi/run-host-tests.py                 |   2 +
+ 7 files changed, 395 insertions(+), 12 deletions(-)
+ create mode 100755 tools/asahi/brcmf-awdl-toggle-tests.py
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index 5f467ffdf3..0d7d2cb309 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -10425,11 +10425,9 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 		gscan = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_GSCAN);
+ 		brcmf_pno_wiphy_params(wiphy, gscan);
+ 	}
+-	/* vendor commands/events support; awdl=0 leaves out the AWDL command */
++	/* vendor commands/events support; awdl=0 gates CREATE dynamically */
+ 	wiphy->vendor_commands = brcmf_vendor_cmds;
+-	wiphy->n_vendor_commands = ifp->drvr->settings->awdl_enable ?
+-				   BRCMF_VNDR_CMDS_LAST - 1 :
+-				   BRCMF_VNDR_CMDS_AWDL - 1;
++	wiphy->n_vendor_commands = BRCMF_VNDR_CMDS_LAST - 1;
+ 
+ 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL) ||
+ 	    (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_LPAS) &&
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
+index 85f2362cb9..4214065705 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
+@@ -57,12 +57,14 @@ module_param_named(p2pon, brcmf_p2p_enable, int, 0);
+ MODULE_PARM_DESC(p2pon, "Enable legacy p2p management functionality");
+ 
+ /* AWDL interface creation through the vendor command is on by default.
+- * awdl=0 at module load turns it off: the AWDL vendor command is then not
+- * registered, and nothing in the driver creates or drives an AWDL interface.
++ * awdl=0 turns creation off (BRCMF_VNDR_AWDL_OP_CREATE returns -EOPNOTSUPP),
++ * while teardown (BRCMF_VNDR_AWDL_OP_DESTROY) remains allowed. Writable at
++ * runtime so systems booted with awdl=0 can enable AWDL on demand without
++ * reloading the module.
+  */
+-static int brcmf_awdl_enable = 1;
+-module_param_named(awdl, brcmf_awdl_enable, int, 0444);
+-MODULE_PARM_DESC(awdl, "AWDL interface creation through the vendor command (default 1, 0 turns it off)");
++int brcmf_awdl_enable = 1;
++module_param_named(awdl, brcmf_awdl_enable, int, 0644);
++MODULE_PARM_DESC(awdl, "AWDL interface creation through the vendor command (default 1, 0 turns it off, writable at runtime)");
+ 
+ static int brcmf_feature_disable;
+ module_param_named(feature_disable, brcmf_feature_disable, int, 0);
+@@ -554,7 +556,6 @@ struct brcmf_mp_device *brcmf_get_module_param(struct device *dev,
+ 
+ 	/* start by using the module parameters */
+ 	settings->p2p_enable = !!brcmf_p2p_enable;
+-	settings->awdl_enable = !!brcmf_awdl_enable;
+ 	settings->feature_disable = brcmf_feature_disable;
+ 	settings->fcmode = brcmf_fcmode;
+ 	settings->roamoff = !!brcmf_roamoff;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h
+index 21488a791c..2736d88c07 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h
+@@ -29,6 +29,7 @@ struct brcmf_mp_global_t {
+ };
+ 
+ extern struct brcmf_mp_global_t brcmf_mp_global;
++extern int brcmf_awdl_enable;
+ 
+ /**
+  * struct brcmf_mp_device - Device module parameters.
+@@ -44,7 +45,6 @@ extern struct brcmf_mp_global_t brcmf_mp_global;
+  */
+ struct brcmf_mp_device {
+ 	bool		p2p_enable;
+-	bool		awdl_enable;
+ 	unsigned int	feature_disable;
+ 	int		fcmode;
+ 	bool		roamoff;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.c
+index 25623533ef..20351bf662 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.c
+@@ -10,6 +10,7 @@
+ #include <brcmu_wifi.h>
+ #include "fwil_types.h"
+ #include "core.h"
++#include "common.h"
+ #include "p2p.h"
+ #include "debug.h"
+ #include "cfg80211.h"
+@@ -121,6 +122,8 @@ static int brcmf_cfg80211_vndr_cmds_awdl_handler(struct wiphy *wiphy,
+ 
+ 	switch (op) {
+ 	case BRCMF_VNDR_AWDL_OP_CREATE:
++		if (!READ_ONCE(brcmf_awdl_enable))
++			return -EOPNOTSUPP;
+ 		ndev = dev_get_by_name(wiphy_net(wiphy), BRCMF_AWDL_IFNAME);
+ 		if (ndev) {
+ 			dev_put(ndev);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.h
+index 55e792b0b2..e1ef4cf2c3 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.h
+@@ -11,7 +11,7 @@
+ enum brcmf_vndr_cmds {
+ 	BRCMF_VNDR_CMDS_UNSPEC,
+ 	BRCMF_VNDR_CMDS_DCMD,
+-	/* Last in brcmf_vendor_cmds[]: not registered with awdl=0. */
++	/* Last in brcmf_vendor_cmds[]; CREATE is gated by brcmf_awdl_enable. */
+ 	BRCMF_VNDR_CMDS_AWDL,
+ 	BRCMF_VNDR_CMDS_LAST
+ };
+diff --git a/tools/asahi/brcmf-awdl-toggle-tests.py b/tools/asahi/brcmf-awdl-toggle-tests.py
+new file mode 100755
+index 0000000000..11b8cc669e
+--- /dev/null
++++ b/tools/asahi/brcmf-awdl-toggle-tests.py
+@@ -0,0 +1,379 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only OR MIT
++"""Exercise runtime brcmfmac.awdl gating of BRCMF_VNDR_CMDS_AWDL."""
++
++import argparse
++import json
++import os
++import re
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++DRIVER = Path("drivers/net/wireless/broadcom/brcm80211/brcmfmac")
++
++PREFIX = r"""
++#include <assert.h>
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef uint32_t u32;
++#define READ_ONCE(x) (*(const volatile typeof(x) *)&(x))
++
++enum brcmf_vndr_cmds {
++	BRCMF_VNDR_CMDS_UNSPEC,
++	BRCMF_VNDR_CMDS_DCMD,
++	BRCMF_VNDR_CMDS_AWDL,
++	BRCMF_VNDR_CMDS_LAST
++};
++
++enum brcmf_vndr_awdl_op {
++	BRCMF_VNDR_AWDL_OP_CREATE,
++	BRCMF_VNDR_AWDL_OP_DESTROY,
++};
++
++struct wiphy_vendor_command {
++	int dummy;
++};
++
++static const struct wiphy_vendor_command brcmf_vendor_cmds[2];
++
++struct wiphy {
++	int id;
++	const struct wiphy_vendor_command *vendor_commands;
++	int n_vendor_commands;
++};
++
++struct wireless_dev {
++	struct wiphy *wiphy;
++};
++
++struct net_device {
++	char name[16];
++	struct wireless_dev *ieee80211_ptr;
++	int refcnt;
++};
++
++struct net {
++	int dummy;
++};
++
++struct brcmf_mp_device {
++	bool awdl_enable;
++};
++
++struct brcmf_pub {
++	struct brcmf_mp_device *settings;
++};
++
++struct brcmf_if {
++	struct brcmf_pub *drvr;
++};
++
++static struct net fake_net;
++static struct net_device *registered_awdl;
++static int brcmf_awdl_enable;
++static int add_calls;
++static int del_calls;
++static int add_ret;
++static int del_ret;
++static char last_add_name[16];
++
++#define module_param_named(name, var, type, perm) \
++	static const unsigned int awdl_param_perm = (perm)
++
++static struct net *wiphy_net(struct wiphy *wiphy)
++{
++	(void)wiphy;
++	return &fake_net;
++}
++
++static struct net_device *dev_get_by_name(struct net *net, const char *name)
++{
++	(void)net;
++	if (registered_awdl && strcmp(registered_awdl->name, name) == 0) {
++		registered_awdl->refcnt++;
++		return registered_awdl;
++	}
++	return NULL;
++}
++
++static void dev_put(struct net_device *dev)
++{
++	assert(dev->refcnt > 0);
++	dev->refcnt--;
++}
++
++static int brcmf_awdl_add_vif(struct wiphy *wiphy, const char *name)
++{
++	(void)wiphy;
++	add_calls++;
++	snprintf(last_add_name, sizeof(last_add_name), "%s", name);
++	return add_ret;
++}
++
++static int brcmf_awdl_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev)
++{
++	(void)wiphy;
++	(void)wdev;
++	del_calls++;
++	return del_ret;
++}
++"""
++
++MAIN = r"""
++static void reset_state(void)
++{
++	registered_awdl = NULL;
++	add_calls = 0;
++	del_calls = 0;
++	add_ret = 0;
++	del_ret = 0;
++	memset(last_add_name, 0, sizeof(last_add_name));
++}
++
++int main(void)
++{
++	struct wiphy wiphy = { .id = 1 };
++	struct wiphy other_wiphy = { .id = 2 };
++	struct wireless_dev primary_wdev = { .wiphy = &wiphy };
++	struct wireless_dev awdl_wdev = { .wiphy = &wiphy };
++	struct wireless_dev foreign_wdev = { .wiphy = &other_wiphy };
++	struct net_device awdl_dev = {
++		.name = "awdl0",
++		.ieee80211_ptr = &awdl_wdev,
++		.refcnt = 0,
++	};
++	u32 op;
++	unsigned int controls = 0;
++
++	/* 1. Module parameter must be runtime-writable (0644). */
++	assert(awdl_param_perm == 0644);
++	controls++;
++
++	/* 2. wiphy always registers BRCMF_VNDR_CMDS_AWDL even with awdl=0. */
++	setup_vendor_cmds(&wiphy, false);
++	assert(wiphy.vendor_commands == brcmf_vendor_cmds);
++	assert(wiphy.n_vendor_commands == BRCMF_VNDR_CMDS_LAST - 1);
++	setup_vendor_cmds(&wiphy, true);
++	assert(wiphy.n_vendor_commands == BRCMF_VNDR_CMDS_LAST - 1);
++	controls++;
++
++	/* 3. Booted with awdl=0: CREATE fails with -EOPNOTSUPP, zero VIF calls. */
++	reset_state();
++	brcmf_awdl_enable = 0;
++	op = BRCMF_VNDR_AWDL_OP_CREATE;
++	assert(brcmf_cfg80211_vndr_cmds_awdl_handler(&wiphy, &primary_wdev,
++						     &op, sizeof(op)) == -EOPNOTSUPP);
++	assert(add_calls == 0);
++	controls++;
++
++	/* 4. Even if awdl0 already exists, CREATE with awdl=0 returns -EOPNOTSUPP. */
++	reset_state();
++	brcmf_awdl_enable = 0;
++	registered_awdl = &awdl_dev;
++	op = BRCMF_VNDR_AWDL_OP_CREATE;
++	assert(brcmf_cfg80211_vndr_cmds_awdl_handler(&wiphy, &primary_wdev,
++						     &op, sizeof(op)) == -EOPNOTSUPP);
++	assert(add_calls == 0 && awdl_dev.refcnt == 0);
++	controls++;
++
++	/* 5. Runtime toggle 0 -> 1: CREATE succeeds and creates awdl0. */
++	reset_state();
++	brcmf_awdl_enable = 1;
++	op = BRCMF_VNDR_AWDL_OP_CREATE;
++	assert(brcmf_cfg80211_vndr_cmds_awdl_handler(&wiphy, &primary_wdev,
++						     &op, sizeof(op)) == 0);
++	assert(add_calls == 1 && strcmp(last_add_name, "awdl0") == 0);
++	controls++;
++
++	/* 6. With awdl=1 and awdl0 already present: CREATE returns -EEXIST. */
++	reset_state();
++	brcmf_awdl_enable = 1;
++	registered_awdl = &awdl_dev;
++	op = BRCMF_VNDR_AWDL_OP_CREATE;
++	assert(brcmf_cfg80211_vndr_cmds_awdl_handler(&wiphy, &primary_wdev,
++						     &op, sizeof(op)) == -EEXIST);
++	assert(add_calls == 0 && awdl_dev.refcnt == 0);
++	controls++;
++
++	/* 7. Runtime toggle 1 -> 0 while awdl0 exists: DESTROY still succeeds. */
++	reset_state();
++	brcmf_awdl_enable = 0;
++	registered_awdl = &awdl_dev;
++	op = BRCMF_VNDR_AWDL_OP_DESTROY;
++	assert(brcmf_cfg80211_vndr_cmds_awdl_handler(&wiphy, &primary_wdev,
++						     &op, sizeof(op)) == 0);
++	assert(del_calls == 1 && awdl_dev.refcnt == 0);
++	controls++;
++
++	/* 8. DESTROY rejects absent or foreign-wiphy awdl0 with -ENODEV. */
++	reset_state();
++	brcmf_awdl_enable = 0;
++	op = BRCMF_VNDR_AWDL_OP_DESTROY;
++	assert(brcmf_cfg80211_vndr_cmds_awdl_handler(&wiphy, &primary_wdev,
++						     &op, sizeof(op)) == -ENODEV);
++	awdl_dev.ieee80211_ptr = &foreign_wdev;
++	registered_awdl = &awdl_dev;
++	assert(brcmf_cfg80211_vndr_cmds_awdl_handler(&wiphy, &primary_wdev,
++						     &op, sizeof(op)) == -ENODEV);
++	assert(del_calls == 0 && awdl_dev.refcnt == 0);
++	awdl_dev.ieee80211_ptr = &awdl_wdev;
++	controls++;
++
++	/* 9. Short payload and invalid op return -EINVAL. */
++	reset_state();
++	brcmf_awdl_enable = 1;
++	op = BRCMF_VNDR_AWDL_OP_CREATE;
++	assert(brcmf_cfg80211_vndr_cmds_awdl_handler(&wiphy, &primary_wdev,
++						     &op, sizeof(op) - 1) == -EINVAL);
++	op = 99;
++	assert(brcmf_cfg80211_vndr_cmds_awdl_handler(&wiphy, &primary_wdev,
++						     &op, sizeof(op)) == -EINVAL);
++	assert(add_calls == 0 && del_calls == 0);
++	controls++;
++
++	printf("%u AWDL runtime toggle controls passed\n", controls);
++	return 0;
++}
++"""
++
++MUTATIONS = {
++    "drop-create-gate": (
++        "vendor.c",
++        "\t\tif (!READ_ONCE(brcmf_awdl_enable))\n\t\t\treturn -EOPNOTSUPP;\n",
++        "",
++    ),
++    "gate-destroy": (
++        "vendor.c",
++        "\tcase BRCMF_VNDR_AWDL_OP_DESTROY:\n",
++        "\tcase BRCMF_VNDR_AWDL_OP_DESTROY:\n\t\tif (!READ_ONCE(brcmf_awdl_enable))\n\t\t\treturn -EOPNOTSUPP;\n",
++    ),
++    "readonly-param": (
++        "common.c",
++        "module_param_named(awdl, brcmf_awdl_enable, int, 0644);",
++        "module_param_named(awdl, brcmf_awdl_enable, int, 0444);",
++    ),
++    "boot-hide-cmd": (
++        "cfg80211.c",
++        "wiphy->n_vendor_commands = BRCMF_VNDR_CMDS_LAST - 1;",
++        "wiphy->n_vendor_commands = ifp->drvr->settings->awdl_enable ? BRCMF_VNDR_CMDS_LAST - 1 : BRCMF_VNDR_CMDS_AWDL - 1;",
++    ),
++}
++
++
++def extract_awdl_param(common_src):
++    match = re.search(r"^module_param_named\(awdl,[^;]+;", common_src, re.M)
++    if not match:
++        raise ValueError("module_param_named(awdl, ...) not found")
++    return match.group(0) + "\n"
++
++
++def extract_vendor_setup(cfg_src):
++    match = re.search(
++        r"wiphy->vendor_commands\s*=\s*brcmf_vendor_cmds;\s*\n\s*wiphy->n_vendor_commands\s*=[^;]+;",
++        cfg_src,
++        re.S,
++    )
++    if not match:
++        raise ValueError("wiphy->vendor_commands setup not found")
++    return (
++        "static void setup_vendor_cmds(struct wiphy *wiphy, bool awdl_boot)\n"
++        "{\n"
++        "\tstruct brcmf_mp_device settings = { .awdl_enable = awdl_boot };\n"
++        "\tstruct brcmf_pub drvr = { .settings = &settings };\n"
++        "\tstruct brcmf_if ifp_storage = { .drvr = &drvr };\n"
++        "\tstruct brcmf_if *ifp = &ifp_storage;\n"
++        "\t(void)ifp;\n"
++        "\t" + match.group(0) + "\n"
++        "}\n"
++    )
++
++
++def extract_awdl_handler(source):
++    match = re.search(
++        r"^#define BRCMF_AWDL_IFNAME\b.*?^static int brcmf_cfg80211_vndr_cmds_awdl_handler\(",
++        source,
++        re.M | re.S,
++    )
++    if not match:
++        raise ValueError("brcmf_cfg80211_vndr_cmds_awdl_handler not found")
++    opening = source.index("{", match.end())
++    depth, end = 1, opening + 1
++    while depth:
++        depth += (source[end] == "{") - (source[end] == "}")
++        end += 1
++    return source[match.start() : end] + "\n"
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--root", type=Path, default=ROOT)
++    parser.add_argument("--out", type=Path, help="retain executable and results")
++    parser.add_argument("--cc", default=os.environ.get("CC", "clang"))
++    parser.add_argument("--mutation", choices=sorted(MUTATIONS))
++    args = parser.parse_args()
++
++    sources = {
++        name: (args.root / DRIVER / name).read_text()
++        for name in ("vendor.c", "common.c", "cfg80211.c")
++    }
++    if args.mutation:
++        fname, old, new = MUTATIONS[args.mutation]
++        if old not in sources[fname]:
++            raise RuntimeError(f"mutation {args.mutation!r} target missing in {fname}")
++        sources[fname] = sources[fname].replace(old, new, 1)
++
++    param_decl = extract_awdl_param(sources["common.c"])
++    vendor_setup = extract_vendor_setup(sources["cfg80211.c"])
++    handler = extract_awdl_handler(sources["vendor.c"])
++    code = PREFIX + param_decl + vendor_setup + handler + MAIN
++
++    def run(out):
++        out.mkdir(parents=True, exist_ok=True)
++        src, exe = out / "controls.c", out / "controls"
++        src.write_text(code)
++        subprocess.run(
++            [
++                args.cc,
++                "-std=gnu11",
++                "-O1",
++                "-g",
++                "-Wall",
++                "-Wextra",
++                "-Wno-sign-compare",
++                "-Wno-unused-parameter",
++                "-Werror",
++                "-fsanitize=address,undefined",
++                "-fno-sanitize-recover=all",
++                str(src),
++                "-o",
++                str(exe),
++            ],
++            check=True,
++        )
++        result = subprocess.run([str(exe)], capture_output=True, text=True, cwd=out)
++        receipt = {
++            "exit": result.returncode,
++            "stdout": result.stdout,
++            "stderr": result.stderr,
++            "limits": "AWDL vendor handler runs with host stubs; no firmware or radio.",
++        }
++        (out / "results.json").write_text(json.dumps(receipt, indent=2) + "\n")
++        sys.stdout.write(result.stdout or result.stderr)
++        return result.returncode != 0
++
++    if args.out:
++        return run(args.out.resolve())
++    with tempfile.TemporaryDirectory(prefix="brcmf-awdl-toggle-") as out:
++        return run(Path(out))
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tools/asahi/run-host-tests.py b/tools/asahi/run-host-tests.py
+index 9a59c78bfd..ffb3f4f64c 100755
+--- a/tools/asahi/run-host-tests.py
++++ b/tools/asahi/run-host-tests.py
+@@ -842,6 +842,8 @@ ASAHI_TESTS = {
+         + mutations('--mutation', ('no-ack', 'stale-mode', 'any-event'), out(), PASS),
+     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
+         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
++    'brcmf-awdl-toggle-tests.py': [(out(), PASS)]
++        + mutations('--mutation', ('drop-create-gate', 'gate-destroy', 'readonly-param', 'boot-hide-cmd'), out()),
+     'brcmf-bss-tests.py': [(out(), PASS)],
+     'brcmf-cipher-tests.py': [(out(), PASS)]
+         + [(out() + ['--ref', '33bec4016c466985bfbb5ff4c2089fcab8242dcf'], KILL)],
+-- 
+2.56.1
+

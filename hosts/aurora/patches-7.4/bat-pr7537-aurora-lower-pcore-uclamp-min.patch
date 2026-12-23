@@ -1,0 +1,103 @@
+diff --git a/drivers/gpu/drm/aurora/aurora_core.rs b/drivers/gpu/drm/aurora/aurora_core.rs
+index 5773836050..df7ed23814 100644
+--- a/drivers/gpu/drm/aurora/aurora_core.rs
++++ b/drivers/gpu/drm/aurora/aurora_core.rs
+@@ -4149,20 +4149,48 @@ fn test_max_capacity_cpu_selection() {
+     }
+ 
+     #[test] fn test_top_cpu_util_min() {
+-        use fw::{backlog_cpu_util_min as bg, top_cpu_util_min as top_u, WAIT_UTIL_MIN_BASE as B,
+-            WAIT_UTIL_MIN_CAP as CAP};
++        use fw::{backlog_cpu_util_min as bg, top_cpu_util_min as top_u, WAIT_UTIL_MIN_BASE as B};
++        for (nt, t) in [(0, 1024), (0, 0), (1024, 1024), (512, 512), (1024, 512)] {
++            eqs!(top_u(nt, t) => B, bg(nt, t) => 0);
++        }
+         for (nt, t, exp) in [
+-            (0, 1024, B), (0, 0, B), (1024, 1024, B), (456, 1024, 512), (510, 1024, 512),
+-            (794, 1024, CAP), (512, 1024, 768), (600, 1024, 812), (920, 1024, 921),
+-            (1023, 1024, 1024), (300, 500, 301),
+-        ] { eqs!(top_u(nt, t) => exp); }
++            (1, 1024, 2),
++            (383, 1024, 384),
++            (443, 1024, 444),
++            (456, 1024, 457),
++            (459, 1024, 460),
++            (488, 1024, 489),
++            (510, 1024, 511),
++            (511, 1024, 512),
++            (512, 1024, 513),
++            (522, 1024, 523),
++            (544, 1024, 545),
++            (550, 1024, 551),
++            (576, 1024, 577),
++            (600, 1024, 601),
++            (794, 1024, 795),
++            (920, 1024, 921),
++            (1023, 1024, 1024),
++            (300, 500, 301),
++        ] {
++            eqs!(top_u(nt, t) => exp, bg(nt, t) => exp);
++            checks!(exp > nt, exp <= t);
++        }
++        // T6041/T6040 (383/1024): strictly above E-core capacity and below the 50% CLPC cliff.
++        checks!(top_u(383, 1024) < B, bg(383, 1024) < B);
++        // M5 Max (794/1024): strictly above M-core capacity and strictly below P-core max.
+         let m5 = top_u(794, 1024);
+-        checks!(m5 > 794 && m5 < 1024);
+-        eqs!(bg(0, 1024) => 0, bg(1024, 1024) => 0, bg(456, 1024) => 512, bg(794, 1024) => CAP);
++        checks!(m5 > 794, m5 < 1024);
+         let (nt, t) = shim::cpu_capacity_bounds();
+         let live = top_u(nt, t);
+-        checks!(t <= 1024, nt <= t, (B..=1024).contains(&live));
+-        if nt > 0 && nt < t { checks!(live > nt); }
++        let live_bg = bg(nt, t);
++        checks!(t <= 1024, nt <= t);
++        if nt > 0 && nt < t {
++            eqs!(live => nt + 1, live_bg => nt + 1);
++            checks!(live > nt, live <= t);
++        } else {
++            eqs!(live => B, live_bg => 0);
++        }
+     }
+ 
+     #[test] fn test_backlog_signal_during_arm_retry() {
+diff --git a/drivers/gpu/drm/aurora/fw.rs b/drivers/gpu/drm/aurora/fw.rs
+index 395b6ea710..5c4fb21f03 100644
+--- a/drivers/gpu/drm/aurora/fw.rs
++++ b/drivers/gpu/drm/aurora/fw.rs
+@@ -2561,22 +2561,27 @@ pub(crate) fn kunit_cleans(&self, off: usize, len: usize) -> bool {
+ }
+ 
+ pub(crate) const WAIT_UTIL_MIN_BASE: u32 = 512;
+-pub(crate) const WAIT_UTIL_MIN_CAP: u32 = 896;
+ 
++/// Minimum `uclamp_min` floor that steers latency-sensitive GPU waiters and workers onto
++/// top-capacity CPUs on asymmetric systems (`0 < max_non_top < top`), without inflating the
++/// P-cluster DVFS floor above what placement requires.
++///
++/// Both `util_fits_cpu()` and `rt_task_fits_capacity()` compare `uclamp_min` directly against
++/// CPU capacity with no margin, so `max_non_top + 1` makes every non-top CPU a misfit while
++/// preserving maximum thermal headroom below `top` and avoiding spurious OPP/CLPC bumps.
+ pub(crate) const fn top_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
+-    if top == 0 || max_non_top == 0 || max_non_top >= top { return WAIT_UTIL_MIN_BASE; }
+-    if max_non_top < WAIT_UTIL_MIN_BASE {
+-        return if WAIT_UTIL_MIN_BASE < top { WAIT_UTIL_MIN_BASE } else { max_non_top + 1 };
++    if top == 0 || max_non_top == 0 || max_non_top >= top {
++        return WAIT_UTIL_MIN_BASE;
+     }
+-    let mid = max_non_top + (top - max_non_top) / 2;
+-    let capped = if mid > WAIT_UTIL_MIN_CAP { WAIT_UTIL_MIN_CAP } else { mid };
+-    if capped > max_non_top { capped } else { max_non_top + 1 }
++    max_non_top + 1
+ }
+ 
+ pub(crate) const fn backlog_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
+     if top == 0 || max_non_top == 0 || max_non_top >= top {
+         0
+-    } else { top_cpu_util_min(max_non_top, top) }
++    } else {
++        top_cpu_util_min(max_non_top, top)
++    }
+ }
+ 
+ pub(crate) const fn fw_obj_wc_pte(gpu_accessible: bool) -> u64 {

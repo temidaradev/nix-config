@@ -1,0 +1,636 @@
+From a61d3aef93f6c21de0f8bedbc11ed48fc44bc633 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:37:12 +0300
+Subject: [PATCH] perf: apple_m1: expand M4 CPU PMU event map, affinities, and
+ PMUv3 exposure
+
+The M4/A18 (T6040/T8132/T8140) CPU PMU implementation currently exposes
+only 6 sysfs events, maps cycles to the M1 placeholder selector 0x02
+instead of the architectural 0x0011 selector, maps l1d-load-misses and
+loads to the combined L1D refill/access counters (0x03/0x04), exposes
+only 3 PMUv3 common events to KVM guests, and does not enforce
+counter-7-only affinity on ALU/SIMD-ALU retirement counters.
+
+Hardware validation across both performance (CPU 0) and efficiency
+(CPU 4) cores on T6040 (J614s) shows:
+- 0x0011 (CORE_ACTIVE_CYCLE) counts active cycles on both fixed PMC0
+  and programmable PMC2-PMC7.
+- 0x0003..0x0040 implement 18 standard ARMv8 PMUv3 architectural events
+  at their architectural encodings (including 17 common events < 0x40).
+- 0x05a3 counts L1D load misses (whereas 0x0003 counts load and store
+  refills) and 0x0895 counts retired integer loads (whereas 0x0004
+  counts all L1D accesses).
+- 0x0897 (INST_INT_ALU), 0x089a (INST_SIMD_ALU), and 0x089f
+  (INST_SIMD_ALU_VEC) count only on PMC7 and read zero on PMC2-PMC6.
+
+Update the M4 event table, counter affinity helper, generic hardware and
+cache perf maps, KVM PMUv3 common-event map, sysfs event attributes,
+and KUnit test suite accordingly.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/perf/apple_m1_cpu_pmu-test.c | 138 ++++++++++----
+ drivers/perf/apple_m1_cpu_pmu.c      | 275 +++++++++++++++++++++++----
+ 2 files changed, 339 insertions(+), 74 deletions(-)
+
+diff --git a/drivers/perf/apple_m1_cpu_pmu-test.c b/drivers/perf/apple_m1_cpu_pmu-test.c
+index ace5077230..56f4297a5d 100644
+--- a/drivers/perf/apple_m1_cpu_pmu-test.c
++++ b/drivers/perf/apple_m1_cpu_pmu-test.c
+@@ -352,14 +352,22 @@ static void m1pmu_test_hw_map_m4(struct kunit *test)
+ 	struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,t6040-pmu");
+ 
+ 	KUNIT_EXPECT_EQ(test, m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
+-					     PERF_COUNT_HW_CPU_CYCLES), 0x02);
++					     PERF_COUNT_HW_CPU_CYCLES), 0x011);
+ 	KUNIT_EXPECT_EQ(test, m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
+-					     PERF_COUNT_HW_INSTRUCTIONS), 0x08);
++					     PERF_COUNT_HW_INSTRUCTIONS), 0x008);
+ 	KUNIT_EXPECT_EQ(test, m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
+ 					     PERF_COUNT_HW_BRANCH_INSTRUCTIONS),
+-			0x21);
++			0x021);
+ 	KUNIT_EXPECT_EQ(test, m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
+-					     PERF_COUNT_HW_BRANCH_MISSES), 0x22);
++					     PERF_COUNT_HW_BRANCH_MISSES), 0x022);
++	KUNIT_EXPECT_EQ(test,
++			m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
++				       PERF_COUNT_HW_STALLED_CYCLES_FRONTEND),
++			0x023);
++	KUNIT_EXPECT_EQ(test,
++			m1pmu_test_map(test, pmu, PERF_TYPE_HARDWARE,
++				       PERF_COUNT_HW_STALLED_CYCLES_BACKEND),
++			0x024);
+ }
+ 
+ static void m1pmu_test_hw_map_t6050(struct kunit *test)
+@@ -380,24 +388,34 @@ static void m1pmu_test_hw_map_t6050(struct kunit *test)
+ /* Generic events with no mapping, and out-of-range configs. */
+ static void m1pmu_test_hw_map_unsupported(struct kunit *test)
+ {
+-	static const u64 unmapped[] = {
++	static const u64 always_unmapped[] = {
+ 		PERF_COUNT_HW_CACHE_REFERENCES,
+ 		PERF_COUNT_HW_CACHE_MISSES,
+ 		PERF_COUNT_HW_BUS_CYCLES,
++		PERF_COUNT_HW_REF_CPU_CYCLES,
++	};
++	static const u64 stall_events[] = {
+ 		PERF_COUNT_HW_STALLED_CYCLES_FRONTEND,
+ 		PERF_COUNT_HW_STALLED_CYCLES_BACKEND,
+-		PERF_COUNT_HW_REF_CPU_CYCLES,
+ 	};
+ 	unsigned int i, j;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(m1pmu_test_variants); i++) {
+-		struct arm_pmu *pmu =
+-			m1pmu_test_pmu(test, m1pmu_test_variants[i].compat);
++		const struct m1pmu_test_variant *v = &m1pmu_test_variants[i];
++		struct arm_pmu *pmu = m1pmu_test_pmu(test, v->compat);
+ 
+-		for (j = 0; j < ARRAY_SIZE(unmapped); j++)
++		for (j = 0; j < ARRAY_SIZE(always_unmapped); j++)
+ 			KUNIT_EXPECT_EQ(test,
+-					m1pmu_test_hw(test, pmu, unmapped[j]),
++					m1pmu_test_hw(test, pmu,
++						      always_unmapped[j]),
+ 					-ENOENT);
++		if (v->map_event != m4_pmu_map_event) {
++			for (j = 0; j < ARRAY_SIZE(stall_events); j++)
++				KUNIT_EXPECT_EQ(test,
++						m1pmu_test_hw(test, pmu,
++							      stall_events[j]),
++						-ENOENT);
++		}
+ 		KUNIT_EXPECT_EQ(test, m1pmu_test_hw(test, pmu, PERF_COUNT_HW_MAX),
+ 				-EINVAL);
+ 		/* A type that is neither generic nor this PMU's. */
+@@ -408,31 +426,45 @@ static void m1pmu_test_hw_map_unsupported(struct kunit *test)
+ }
+ 
+ /*
+- * Generic cache events. Only the L1D read miss may ever be mapped (it is
+- * the one event with a known counter on every core), so leave it out.
++ * Generic cache events. M4 maps L1D, L1I, DTLB, ITLB and BPU events;
++ * other variants map at most L1D read misses.
+  */
+ static void m1pmu_test_cache_map(struct kunit *test)
+ {
+-	static const u64 unmapped[] = {
++	static const u64 always_unmapped[] = {
++		M1PMU_CACHE(LL, READ, MISS),
++		M1PMU_CACHE(NODE, PREFETCH, MISS),
++	};
++	static const u64 m4_only_mapped[] = {
+ 		M1PMU_CACHE(L1D, READ, ACCESS),
+ 		M1PMU_CACHE(L1D, WRITE, MISS),
+ 		M1PMU_CACHE(L1I, READ, MISS),
+-		M1PMU_CACHE(LL, READ, MISS),
++		M1PMU_CACHE(DTLB, READ, ACCESS),
+ 		M1PMU_CACHE(DTLB, READ, MISS),
+ 		M1PMU_CACHE(ITLB, READ, MISS),
+ 		M1PMU_CACHE(BPU, READ, ACCESS),
+-		M1PMU_CACHE(NODE, PREFETCH, MISS),
++		M1PMU_CACHE(BPU, READ, MISS),
+ 	};
+ 	unsigned int i, j;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(m1pmu_test_variants); i++) {
+-		struct arm_pmu *pmu =
+-			m1pmu_test_pmu(test, m1pmu_test_variants[i].compat);
++		const struct m1pmu_test_variant *v = &m1pmu_test_variants[i];
++		struct arm_pmu *pmu = m1pmu_test_pmu(test, v->compat);
+ 
+-		for (j = 0; j < ARRAY_SIZE(unmapped); j++)
++		for (j = 0; j < ARRAY_SIZE(always_unmapped); j++)
+ 			KUNIT_EXPECT_EQ(test,
+-					m1pmu_test_cache(test, pmu, unmapped[j]),
++					m1pmu_test_cache(test, pmu,
++							 always_unmapped[j]),
+ 					-ENOENT);
++		for (j = 0; j < ARRAY_SIZE(m4_only_mapped); j++) {
++			int mapped = m1pmu_test_cache(test, pmu,
++						      m4_only_mapped[j]);
++
++			if (v->map_event == m4_pmu_map_event)
++				KUNIT_EXPECT_GE(test, mapped, 0);
++			else
++				KUNIT_EXPECT_EQ(test, mapped, -ENOENT);
++		}
+ 		KUNIT_EXPECT_EQ(test,
+ 				m1pmu_test_cache(test, pmu,
+ 						 PERF_COUNT_HW_CACHE_MAX),
+@@ -759,28 +791,35 @@ static void m1pmu_test_m3(struct kunit *test)
+ 	}
+ }
+ 
+-/* M4: cycles only on 0, instructions on 1 or 2-7, the rest on 2-7. */
++/* M4: cycles on 0 or 2-7, instructions on 1 or 2-7, ALU/SIMD-ALU on 7 only. */
+ static void m1pmu_test_m4_affinity(struct kunit *test)
+ {
+ 	struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,t8140-pmu");
+ 	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+ 	unsigned int i;
+ 
+-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x02), 0);
+-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x02), -EAGAIN);
+-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08), 1);
+-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08), 2);
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x011), 0);
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x011), 2);
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x008), 1);
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x008), 3);
++
++	/* Counter-7-only events take 7 and refuse a second one. */
++	for (i = 0; i < ARRAY_SIZE(m4_pmu_pmc7_events); i++)
++		KUNIT_EXPECT_EQ(test,
++				m4_pmu_event_affinity(m4_pmu_pmc7_events[i]),
++				BIT(7));
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x0897), 7);
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x089a), -EAGAIN);
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x089f), -EAGAIN);
+ 
+-	/* 16-bit selectors: 0x1008 is not INST_ALL. */
+-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x1008), 3);
+-	/* The M1 RETIRE_UOP pin to counter 7 does not apply here. */
+-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x01), 4);
++	/* 16-bit selectors: 0x1008 is not INST_ALL; INST_LDST works on 2-7. */
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x1008), 4);
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x089b), 5);
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x05a3), 6);
+ 
+-	for (i = 5; i <= 7; i++)
+-		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x03), i);
+ 	/* Counters 8 and 9 are never handed out. */
+-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x03), -EAGAIN);
+-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08), -EAGAIN);
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x05a3), -EAGAIN);
++	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x0008), -EAGAIN);
+ 	KUNIT_EXPECT_FALSE(test, test_bit(8, cpuc->used_mask));
+ 	KUNIT_EXPECT_FALSE(test, test_bit(9, cpuc->used_mask));
+ }
+@@ -855,7 +894,7 @@ static void m1pmu_test_t8152_affinity(struct kunit *test)
+ /* The 2-7 and 7-only lists must not overlap, or the order would matter. */
+ static bool m1pmu_test_in_pmc2_7(unsigned int event)
+ {
+-	return t6050_pmu_event_in(t6050_pmu_pmc2_7_events,
++	return apple_pmu_event_in(t6050_pmu_pmc2_7_events,
+ 				  ARRAY_SIZE(t6050_pmu_pmc2_7_events), event);
+ }
+ 
+@@ -920,11 +959,18 @@ static void m1pmu_test_pmuv3_map(struct kunit *test)
+ 			-EOPNOTSUPP);
+ 
+ 	KUNIT_EXPECT_EQ(test, m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_CPU_CYCLES),
+-			0x02);
++			0x011);
+ 	KUNIT_EXPECT_EQ(test, m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_INST_RETIRED),
+-			0x08);
++			0x008);
+ 	KUNIT_EXPECT_EQ(test, m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_BR_RETIRED),
+-			0x21);
++			0x021);
++	KUNIT_EXPECT_EQ(test,
++			m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_BR_MIS_PRED_RETIRED),
++			0x022);
++	KUNIT_EXPECT_EQ(test, m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_L1D_CACHE),
++			0x004);
++	KUNIT_EXPECT_EQ(test, m4->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_STALL_BACKEND),
++			0x024);
+ 
+ 	KUNIT_EXPECT_EQ(test, m5->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_CPU_CYCLES),
+ 			0x011);
+@@ -948,9 +994,11 @@ static void m1pmu_test_pmuv3_map(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, test_bit(ARMV8_PMUV3_PERFCTR_BR_MIS_PRED_RETIRED,
+ 					 m1->pmceid_bitmap));
+ 	KUNIT_EXPECT_EQ(test, bitmap_weight(m4->pmceid_bitmap,
+-					    ARMV8_PMUV3_MAX_COMMON_EVENTS), 3);
+-	KUNIT_EXPECT_FALSE(test, test_bit(ARMV8_PMUV3_PERFCTR_BR_MIS_PRED_RETIRED,
+-					  m4->pmceid_bitmap));
++					    ARMV8_PMUV3_MAX_COMMON_EVENTS), 17);
++	KUNIT_EXPECT_TRUE(test, test_bit(ARMV8_PMUV3_PERFCTR_BR_MIS_PRED_RETIRED,
++					 m4->pmceid_bitmap));
++	KUNIT_EXPECT_TRUE(test, test_bit(ARMV8_PMUV3_PERFCTR_STALL_FRONTEND,
++					 m4->pmceid_bitmap));
+ 	KUNIT_EXPECT_EQ(test, bitmap_weight(m5->pmceid_bitmap,
+ 					    ARMV8_PMUV3_MAX_COMMON_EVENTS), 4);
+ 	KUNIT_EXPECT_TRUE(test, bitmap_empty(m1->pmceid_ext_bitmap,
+@@ -1027,7 +1075,17 @@ static void m1pmu_test_sysfs(struct kunit *test)
+ 	m1pmu_test_expect_show(test, &m3_pmu_events_attr_group, "branches",
+ 			       "");
+ 	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
+-			       "l1d-load-misses", "event=0x0003\n");
++			       "cycles", "event=0x0011\n");
++	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
++			       "l1d-load-misses", "event=0x05a3\n");
++	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
++			       "l1d-cache-refill", "event=0x0003\n");
++	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
++			       "loads", "event=0x0895\n");
++	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
++			       "l1i-cache-misses", "event=0x4006\n");
++	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
++			       "inst-int-alu", "event=0x0897\n");
+ 	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
+ 			       "branch-misses", "event=0x0022\n");
+ 	m1pmu_test_expect_show(test, &t6050_pmu_events_attr_group,
+diff --git a/drivers/perf/apple_m1_cpu_pmu.c b/drivers/perf/apple_m1_cpu_pmu.c
+index 5c58860a09..301ec362f5 100644
+--- a/drivers/perf/apple_m1_cpu_pmu.c
++++ b/drivers/perf/apple_m1_cpu_pmu.c
+@@ -172,47 +172,145 @@ static const u16 m1_pmu_event_affinity[M1_PMU_PERFCTR_LAST + 1] = {
+ /*
+  * The M4 and A18 generation cores (Brava, Tahiti) select events with 16-bit
+  * fields: PMESR0 holds counters 2-5 and PMESR1 counters 6-9, one 16-bit
+- * field each. The event numbering is new as well. Both were identified by
+- * counting reference loops with a known instruction mix, and are identical
+- * on the E and P cores of both SoCs.
++ * field each. Low event IDs 0x0003-0x0040 follow ARMv8 PMUv3 architectural
++ * encodings, while microarchitectural events use 16-bit unit-prefixed
++ * selectors (identical across both E and P clusters).
+  *
+  * Counter 0 counts cycles and counter 1 instructions, as before. Counters
+- * 2-7 count the selected event. Counters 8 and 9 have stayed at zero for
+- * every selection tried, so they are not exposed.
++ * 2-7 count the selected event; INST_INT_ALU (0x0897), INST_SIMD_ALU
++ * (0x089a), and INST_SIMD_ALU_VEC (0x089f) count only on counter 7.
++ * Counters 8 and 9 have stayed at zero for every selection tried, so they
++ * are not exposed.
+  *
+  * The E and P cores share this event encoding and counter layout, so one
+  * PMU instance covers both clusters. Perf events, including the ones KVM
+  * creates to back a guest PMU, then keep counting when a task or vCPU
+  * moves between clusters. Per-cluster counts can still be had with perf's
+  * CPU filtering.
+- *
+- * No configurable event is known to count cycles, so the M1 cycles number
+- * is kept to select the fixed cycle counter.
+  */
+ #define M4_PMU_CFG_EVENT		GENMASK(15, 0)
+ 
+ enum m4_pmu_events {
+-	M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE			= 0x02,
+-	M4_PMU_PERFCTR_L1D_CACHE_MISS_LD			= 0x03,
+-	M4_PMU_PERFCTR_INST_LD					= 0x04,
+-	M4_PMU_PERFCTR_INST_ALL					= 0x08,
+-	M4_PMU_PERFCTR_INST_BRANCH				= 0x21,
+-	M4_PMU_PERFCTR_BRANCH_MISPRED				= 0x22,
++	M4_PMU_PERFCTR_L1D_CACHE_REFILL				= 0x0003,
++	M4_PMU_PERFCTR_L1D_CACHE				= 0x0004,
++	M4_PMU_PERFCTR_INST_ALL					= 0x0008,
++	M4_PMU_PERFCTR_BR_MIS_PRED				= 0x0010,
++	M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE			= 0x0011,
++	M4_PMU_PERFCTR_BR_PRED					= 0x0012,
++	M4_PMU_PERFCTR_INST_BRANCH				= 0x0021,
++	M4_PMU_PERFCTR_BRANCH_MISPRED_NONSPEC			= 0x0022,
++	M4_PMU_PERFCTR_STALL_FRONTEND				= 0x0023,
++	M4_PMU_PERFCTR_STALL_BACKEND				= 0x0024,
++	M4_PMU_PERFCTR_L1D_CACHE_LMISS_RD			= 0x0039,
++	M4_PMU_PERFCTR_RETIRE_UOP				= 0x003a,
++	M4_PMU_PERFCTR_MAP_UOP					= 0x003b,
++	M4_PMU_PERFCTR_STALL					= 0x003c,
++	M4_PMU_PERFCTR_STALL_SLOT_BACKEND			= 0x003d,
++	M4_PMU_PERFCTR_STALL_SLOT_FRONTEND			= 0x003e,
++	M4_PMU_PERFCTR_STALL_SLOT				= 0x003f,
++	M4_PMU_PERFCTR_L1D_CACHE_RD				= 0x0040,
++	M4_PMU_PERFCTR_MAP_DISPATCH_BUBBLE_IC			= 0x0182,
++	M4_PMU_PERFCTR_MAP_DISPATCH_BUBBLE_ITLB			= 0x0183,
++	M4_PMU_PERFCTR_DECODE_UOP				= 0x0186,
++	M4_PMU_PERFCTR_L1I_TLB_MISS_DEMAND			= 0x01d4,
++	M4_PMU_PERFCTR_MAP_DISPATCH_BUBBLE			= 0x01d6,
++	M4_PMU_PERFCTR_FETCH_RESTART				= 0x01de,
++	M4_PMU_PERFCTR_MAP_DISPATCH_BUBBLE_SLOT			= 0x01e1,
++	M4_PMU_PERFCTR_INTERRUPT_PENDING			= 0x026c,
++	M4_PMU_PERFCTR_MAP_STALL_DISPATCH			= 0x0270,
++	M4_PMU_PERFCTR_MAP_REWIND				= 0x0275,
++	M4_PMU_PERFCTR_MAP_STALL				= 0x0276,
++	M4_PMU_PERFCTR_MAP_INT_UOP				= 0x027c,
++	M4_PMU_PERFCTR_MAP_LDST_UOP				= 0x027d,
++	M4_PMU_PERFCTR_MAP_SIMD_UOP				= 0x027e,
++	M4_PMU_PERFCTR_SCHEDULE_UOP_ANY				= 0x0283,
++	M4_PMU_PERFCTR_MAP_INT_SME_UOP				= 0x0285,
++	M4_PMU_PERFCTR_SME_ENGINE_SM_ENABLE			= 0x0286,
++	M4_PMU_PERFCTR_SME_ENGINE_SM_ZA_ENABLE			= 0x0287,
++	M4_PMU_PERFCTR_SME_ENGINE_ZA_ONLY_ENABLE		= 0x0288,
++	M4_PMU_PERFCTR_MAP_RECOVERY				= 0x02ad,
++	M4_PMU_PERFCTR_MAP_STALL_NONRECOVERY			= 0x02ae,
++	M4_PMU_PERFCTR_SCHEDULE_EMPTY				= 0x0351,
++	M4_PMU_PERFCTR_L1I_TLB_FILL				= 0x0404,
++	M4_PMU_PERFCTR_L1D_TLB_FILL				= 0x0405,
++	M4_PMU_PERFCTR_MMU_TABLE_WALK_INSTRUCTION		= 0x0407,
++	M4_PMU_PERFCTR_MMU_TABLE_WALK_DATA			= 0x0408,
++	M4_PMU_PERFCTR_L2_TLB_MISS_INSTRUCTION			= 0x040a,
++	M4_PMU_PERFCTR_L2_TLB_MISS_DATA				= 0x040b,
++	M4_PMU_PERFCTR_LD_SME_NT_UOP				= 0x0573,
++	M4_PMU_PERFCTR_ST_SME_NT_UOP				= 0x0574,
++	M4_PMU_PERFCTR_LD_SME_NORMAL_UOP			= 0x0575,
++	M4_PMU_PERFCTR_ST_SME_NORMAL_UOP			= 0x0576,
++	M4_PMU_PERFCTR_L1D_TLB_ACCESS				= 0x05a0,
++	M4_PMU_PERFCTR_L1D_TLB_MISS				= 0x05a1,
++	M4_PMU_PERFCTR_L1D_CACHE_MISS_ST			= 0x05a2,
++	M4_PMU_PERFCTR_L1D_CACHE_MISS_LD			= 0x05a3,
++	M4_PMU_PERFCTR_LD_UNIT_UOP				= 0x05a6,
++	M4_PMU_PERFCTR_ST_UNIT_UOP				= 0x05a7,
++	M4_PMU_PERFCTR_L1D_CACHE_WRITEBACK			= 0x05a8,
++	M4_PMU_PERFCTR_LDST_X64_UOP				= 0x05b1,
++	M4_PMU_PERFCTR_LDST_XPG_UOP				= 0x05b2,
++	M4_PMU_PERFCTR_ATOMIC_OR_EXCLUSIVE_SUCC			= 0x05b3,
++	M4_PMU_PERFCTR_ATOMIC_OR_EXCLUSIVE_FAIL			= 0x05b4,
++	M4_PMU_PERFCTR_ST_NT_UOP				= 0x05e5,
++	M4_PMU_PERFCTR_LD_NT_UOP				= 0x05e6,
++	M4_PMU_PERFCTR_FLUSH_RESTART_OTHER_NONSPEC		= 0x0884,
++	M4_PMU_PERFCTR_INST_BRANCH_CALL				= 0x088e,
++	M4_PMU_PERFCTR_INST_BRANCH_RET				= 0x088f,
++	M4_PMU_PERFCTR_INST_BRANCH_TAKEN			= 0x0890,
++	M4_PMU_PERFCTR_INST_BRANCH_INDIR			= 0x0893,
++	M4_PMU_PERFCTR_INST_BRANCH_COND				= 0x0894,
++	M4_PMU_PERFCTR_INST_INT_LD				= 0x0895,
++	M4_PMU_PERFCTR_INST_INT_ST				= 0x0896,
++	M4_PMU_PERFCTR_INST_INT_ALU				= 0x0897,
++	M4_PMU_PERFCTR_INST_SIMD_LD				= 0x0898,
++	M4_PMU_PERFCTR_INST_SIMD_ST				= 0x0899,
++	M4_PMU_PERFCTR_INST_SIMD_ALU				= 0x089a,
++	M4_PMU_PERFCTR_INST_LDST				= 0x089b,
++	M4_PMU_PERFCTR_INST_BARRIER				= 0x089c,
++	M4_PMU_PERFCTR_INST_SIMD_ALU_VEC			= 0x089f,
++	M4_PMU_PERFCTR_INST_SME_ENGINE_SCALARFP			= 0x08a0,
++	M4_PMU_PERFCTR_INST_SME_ENGINE_LD			= 0x08a1,
++	M4_PMU_PERFCTR_INST_SME_ENGINE_ST			= 0x08a2,
++	M4_PMU_PERFCTR_INST_SME_ENGINE_ALU			= 0x08a3,
++	M4_PMU_PERFCTR_L1D_CACHE_MISS_LD_NONSPEC		= 0x08bf,
++	M4_PMU_PERFCTR_L1D_CACHE_MISS_ST_NONSPEC		= 0x08c0,
++	M4_PMU_PERFCTR_L1D_TLB_MISS_NONSPEC			= 0x08c1,
++	M4_PMU_PERFCTR_ST_MEM_ORDER_VIOL_LD_NONSPEC		= 0x08c4,
++	M4_PMU_PERFCTR_BRANCH_COND_MISPRED_NONSPEC		= 0x08c5,
++	M4_PMU_PERFCTR_BRANCH_INDIR_MISPRED_NONSPEC		= 0x08c6,
++	M4_PMU_PERFCTR_BRANCH_RET_INDIR_MISPRED_NONSPEC		= 0x08c8,
++	M4_PMU_PERFCTR_BRANCH_CALL_INDIR_MISPRED_NONSPEC	= 0x08ca,
++	M4_PMU_PERFCTR_L1I_CACHE_MISS_DEMAND			= 0x4006,
+ };
+ 
+ #define M4_PMU_CNTR_MASK		GENMASK(7, 0)
+ #define M4_PMU_CNTR_EVT			GENMASK(7, 2)
+ 
++static const u16 m4_pmu_pmc7_events[] = {
++	M4_PMU_PERFCTR_INST_INT_ALU,
++	M4_PMU_PERFCTR_INST_SIMD_ALU,
++	M4_PMU_PERFCTR_INST_SIMD_ALU_VEC,
++};
++
++static bool apple_pmu_event_in(const u16 *list, size_t n, unsigned int event)
++{
++	for (size_t i = 0; i < n; i++)
++		if (list[i] == event)
++			return true;
++	return false;
++}
++
+ static unsigned long m4_pmu_event_affinity(unsigned int event)
+ {
+-	switch (event) {
+-	case M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE:
+-		return BIT(0);
+-	case M4_PMU_PERFCTR_INST_ALL:
++	if (event == M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE)
++		return BIT(0) | M4_PMU_CNTR_EVT;
++	if (event == M4_PMU_PERFCTR_INST_ALL)
+ 		return BIT(1) | M4_PMU_CNTR_EVT;
+-	default:
+-		return M4_PMU_CNTR_EVT;
+-	}
++	if (apple_pmu_event_in(m4_pmu_pmc7_events,
++			       ARRAY_SIZE(m4_pmu_pmc7_events), event))
++		return BIT(7);
++	return M4_PMU_CNTR_EVT;
+ }
+ 
+ /*
+@@ -287,24 +385,16 @@ static const u16 t6050_pmu_pmc7_events[] = {
+ 	0x897, 0x89a, 0x89b, 0x89f, 0x8a4,
+ };
+ 
+-static bool t6050_pmu_event_in(const u16 *list, size_t n, unsigned int event)
+-{
+-	for (size_t i = 0; i < n; i++)
+-		if (list[i] == event)
+-			return true;
+-	return false;
+-}
+-
+ static unsigned long t6050_pmu_event_affinity(unsigned int event)
+ {
+ 	if (event == T6050_PMU_PERFCTR_CORE_ACTIVE_CYCLE)
+ 		return BIT(0) | T6050_PMU_CNTR_EVT;
+ 	if (event == T6050_PMU_PERFCTR_INST_ALL)
+ 		return BIT(1) | M4_PMU_CNTR_EVT;
+-	if (t6050_pmu_event_in(t6050_pmu_pmc7_events,
++	if (apple_pmu_event_in(t6050_pmu_pmc7_events,
+ 			       ARRAY_SIZE(t6050_pmu_pmc7_events), event))
+ 		return BIT(7);
+-	if (t6050_pmu_event_in(t6050_pmu_pmc2_7_events,
++	if (apple_pmu_event_in(t6050_pmu_pmc2_7_events,
+ 			       ARRAY_SIZE(t6050_pmu_pmc2_7_events), event))
+ 		return M4_PMU_CNTR_EVT;
+ 	return T6050_PMU_CNTR_EVT;
+@@ -333,7 +423,15 @@ static const unsigned int m4_pmu_cache_map[PERF_COUNT_HW_CACHE_MAX]
+ 					  [PERF_COUNT_HW_CACHE_OP_MAX]
+ 					  [PERF_COUNT_HW_CACHE_RESULT_MAX] = {
+ 	PERF_CACHE_MAP_ALL_UNSUPPORTED,
++	[C(L1D)][C(OP_READ)][C(RESULT_ACCESS)]	= M4_PMU_PERFCTR_L1D_CACHE_RD,
+ 	[C(L1D)][C(OP_READ)][C(RESULT_MISS)]	= M4_PMU_PERFCTR_L1D_CACHE_MISS_LD,
++	[C(L1D)][C(OP_WRITE)][C(RESULT_MISS)]	= M4_PMU_PERFCTR_L1D_CACHE_MISS_ST,
++	[C(L1I)][C(OP_READ)][C(RESULT_MISS)]	= M4_PMU_PERFCTR_L1I_CACHE_MISS_DEMAND,
++	[C(DTLB)][C(OP_READ)][C(RESULT_ACCESS)]	= M4_PMU_PERFCTR_L1D_TLB_ACCESS,
++	[C(DTLB)][C(OP_READ)][C(RESULT_MISS)]	= M4_PMU_PERFCTR_L1D_TLB_MISS,
++	[C(ITLB)][C(OP_READ)][C(RESULT_MISS)]	= M4_PMU_PERFCTR_L1I_TLB_MISS_DEMAND,
++	[C(BPU)][C(OP_READ)][C(RESULT_ACCESS)]	= M4_PMU_PERFCTR_INST_BRANCH,
++	[C(BPU)][C(OP_READ)][C(RESULT_MISS)]	= M4_PMU_PERFCTR_BRANCH_MISPRED_NONSPEC,
+ };
+ 
+ static const unsigned int m4_pmu_perf_map[PERF_COUNT_HW_MAX] = {
+@@ -341,7 +439,9 @@ static const unsigned int m4_pmu_perf_map[PERF_COUNT_HW_MAX] = {
+ 	[PERF_COUNT_HW_CPU_CYCLES]		= M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE,
+ 	[PERF_COUNT_HW_INSTRUCTIONS]		= M4_PMU_PERFCTR_INST_ALL,
+ 	[PERF_COUNT_HW_BRANCH_INSTRUCTIONS]	= M4_PMU_PERFCTR_INST_BRANCH,
+-	[PERF_COUNT_HW_BRANCH_MISSES]		= M4_PMU_PERFCTR_BRANCH_MISPRED,
++	[PERF_COUNT_HW_BRANCH_MISSES]		= M4_PMU_PERFCTR_BRANCH_MISPRED_NONSPEC,
++	[PERF_COUNT_HW_STALLED_CYCLES_FRONTEND]	= M4_PMU_PERFCTR_STALL_FRONTEND,
++	[PERF_COUNT_HW_STALLED_CYCLES_BACKEND]	= M4_PMU_PERFCTR_STALL_BACKEND,
+ };
+ 
+ /*
+@@ -381,9 +481,23 @@ static const u16 m1_pmu_pmceid_map[ARMV8_PMUV3_MAX_COMMON_EVENTS] = {
+ 
+ static const u16 m4_pmu_pmceid_map[ARMV8_PMUV3_MAX_COMMON_EVENTS] = {
+ 	[0 ... ARMV8_PMUV3_MAX_COMMON_EVENTS - 1]	= HW_OP_UNSUPPORTED,
++	M4_PMUV3_EVENT_MAP(L1D_CACHE_REFILL,	L1D_CACHE_REFILL),
++	M4_PMUV3_EVENT_MAP(L1D_CACHE,		L1D_CACHE),
+ 	M4_PMUV3_EVENT_MAP(INST_RETIRED,	INST_ALL),
++	M4_PMUV3_EVENT_MAP(BR_MIS_PRED,		BR_MIS_PRED),
+ 	M4_PMUV3_EVENT_MAP(CPU_CYCLES,		CORE_ACTIVE_CYCLE),
++	M4_PMUV3_EVENT_MAP(BR_PRED,		BR_PRED),
+ 	M4_PMUV3_EVENT_MAP(BR_RETIRED,		INST_BRANCH),
++	M4_PMUV3_EVENT_MAP(BR_MIS_PRED_RETIRED,	BRANCH_MISPRED_NONSPEC),
++	M4_PMUV3_EVENT_MAP(STALL_FRONTEND,	STALL_FRONTEND),
++	M4_PMUV3_EVENT_MAP(STALL_BACKEND,	STALL_BACKEND),
++	M4_PMUV3_EVENT_MAP(L1D_CACHE_LMISS_RD,	L1D_CACHE_LMISS_RD),
++	M4_PMUV3_EVENT_MAP(OP_RETIRED,		RETIRE_UOP),
++	M4_PMUV3_EVENT_MAP(OP_SPEC,		MAP_UOP),
++	M4_PMUV3_EVENT_MAP(STALL,		STALL),
++	M4_PMUV3_EVENT_MAP(STALL_SLOT_BACKEND,	STALL_SLOT_BACKEND),
++	M4_PMUV3_EVENT_MAP(STALL_SLOT_FRONTEND,	STALL_SLOT_FRONTEND),
++	M4_PMUV3_EVENT_MAP(STALL_SLOT,		STALL_SLOT),
+ };
+ 
+ #define T6050_PMUV3_EVENT_MAP(pmuv3_event, t6050_event)			\
+@@ -433,12 +547,105 @@ static const struct attribute_group m1_pmu_events_attr_group = {
+ };
+ 
+ static struct attribute *m4_pmu_event_attrs[] = {
++	/* Architectural / core */
+ 	M1_PMU_EVENT_ATTR(cycles, M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE),
+ 	M1_PMU_EVENT_ATTR(instructions, M4_PMU_PERFCTR_INST_ALL),
+ 	M1_PMU_EVENT_ATTR(branches, M4_PMU_PERFCTR_INST_BRANCH),
+-	M1_PMU_EVENT_ATTR(branch-misses, M4_PMU_PERFCTR_BRANCH_MISPRED),
++	M1_PMU_EVENT_ATTR(branch-misses, M4_PMU_PERFCTR_BRANCH_MISPRED_NONSPEC),
++	M1_PMU_EVENT_ATTR(branch-pred, M4_PMU_PERFCTR_BR_PRED),
++	M1_PMU_EVENT_ATTR(branch-mispred, M4_PMU_PERFCTR_BR_MIS_PRED),
++	M1_PMU_EVENT_ATTR(stall-frontend, M4_PMU_PERFCTR_STALL_FRONTEND),
++	M1_PMU_EVENT_ATTR(stall-backend, M4_PMU_PERFCTR_STALL_BACKEND),
++	M1_PMU_EVENT_ATTR(stall, M4_PMU_PERFCTR_STALL),
++	M1_PMU_EVENT_ATTR(stall-slot-frontend, M4_PMU_PERFCTR_STALL_SLOT_FRONTEND),
++	M1_PMU_EVENT_ATTR(stall-slot-backend, M4_PMU_PERFCTR_STALL_SLOT_BACKEND),
++	M1_PMU_EVENT_ATTR(stall-slot, M4_PMU_PERFCTR_STALL_SLOT),
++	M1_PMU_EVENT_ATTR(retire-uop, M4_PMU_PERFCTR_RETIRE_UOP),
++	M1_PMU_EVENT_ATTR(map-uop, M4_PMU_PERFCTR_MAP_UOP),
++	M1_PMU_EVENT_ATTR(decode-uop, M4_PMU_PERFCTR_DECODE_UOP),
++	/* L1 caches */
++	M1_PMU_EVENT_ATTR(l1d-cache, M4_PMU_PERFCTR_L1D_CACHE),
++	M1_PMU_EVENT_ATTR(l1d-cache-rd, M4_PMU_PERFCTR_L1D_CACHE_RD),
++	M1_PMU_EVENT_ATTR(l1d-cache-refill, M4_PMU_PERFCTR_L1D_CACHE_REFILL),
++	M1_PMU_EVENT_ATTR(l1d-cache-lmiss-rd, M4_PMU_PERFCTR_L1D_CACHE_LMISS_RD),
+ 	M1_PMU_EVENT_ATTR(l1d-load-misses, M4_PMU_PERFCTR_L1D_CACHE_MISS_LD),
+-	M1_PMU_EVENT_ATTR(loads, M4_PMU_PERFCTR_INST_LD),
++	M1_PMU_EVENT_ATTR(l1d-load-misses-nonspec, M4_PMU_PERFCTR_L1D_CACHE_MISS_LD_NONSPEC),
++	M1_PMU_EVENT_ATTR(l1d-store-misses, M4_PMU_PERFCTR_L1D_CACHE_MISS_ST),
++	M1_PMU_EVENT_ATTR(l1d-store-misses-nonspec, M4_PMU_PERFCTR_L1D_CACHE_MISS_ST_NONSPEC),
++	M1_PMU_EVENT_ATTR(l1d-writeback, M4_PMU_PERFCTR_L1D_CACHE_WRITEBACK),
++	M1_PMU_EVENT_ATTR(l1i-cache-misses, M4_PMU_PERFCTR_L1I_CACHE_MISS_DEMAND),
++	/* TLB and MMU */
++	M1_PMU_EVENT_ATTR(l1d-tlb-access, M4_PMU_PERFCTR_L1D_TLB_ACCESS),
++	M1_PMU_EVENT_ATTR(l1d-tlb-misses, M4_PMU_PERFCTR_L1D_TLB_MISS),
++	M1_PMU_EVENT_ATTR(l1d-tlb-misses-nonspec, M4_PMU_PERFCTR_L1D_TLB_MISS_NONSPEC),
++	M1_PMU_EVENT_ATTR(l1d-tlb-fill, M4_PMU_PERFCTR_L1D_TLB_FILL),
++	M1_PMU_EVENT_ATTR(l1i-tlb-misses, M4_PMU_PERFCTR_L1I_TLB_MISS_DEMAND),
++	M1_PMU_EVENT_ATTR(l1i-tlb-fill, M4_PMU_PERFCTR_L1I_TLB_FILL),
++	M1_PMU_EVENT_ATTR(l2-tlb-data-misses, M4_PMU_PERFCTR_L2_TLB_MISS_DATA),
++	M1_PMU_EVENT_ATTR(l2-tlb-inst-misses, M4_PMU_PERFCTR_L2_TLB_MISS_INSTRUCTION),
++	M1_PMU_EVENT_ATTR(mmu-walk-data, M4_PMU_PERFCTR_MMU_TABLE_WALK_DATA),
++	M1_PMU_EVENT_ATTR(mmu-walk-inst, M4_PMU_PERFCTR_MMU_TABLE_WALK_INSTRUCTION),
++	/* Frontend, map, and schedule */
++	M1_PMU_EVENT_ATTR(fetch-restart, M4_PMU_PERFCTR_FETCH_RESTART),
++	M1_PMU_EVENT_ATTR(map-dispatch-bubble, M4_PMU_PERFCTR_MAP_DISPATCH_BUBBLE),
++	M1_PMU_EVENT_ATTR(map-dispatch-bubble-ic, M4_PMU_PERFCTR_MAP_DISPATCH_BUBBLE_IC),
++	M1_PMU_EVENT_ATTR(map-dispatch-bubble-itlb, M4_PMU_PERFCTR_MAP_DISPATCH_BUBBLE_ITLB),
++	M1_PMU_EVENT_ATTR(map-dispatch-bubble-slot, M4_PMU_PERFCTR_MAP_DISPATCH_BUBBLE_SLOT),
++	M1_PMU_EVENT_ATTR(map-stall, M4_PMU_PERFCTR_MAP_STALL),
++	M1_PMU_EVENT_ATTR(map-stall-dispatch, M4_PMU_PERFCTR_MAP_STALL_DISPATCH),
++	M1_PMU_EVENT_ATTR(map-stall-nonrecovery, M4_PMU_PERFCTR_MAP_STALL_NONRECOVERY),
++	M1_PMU_EVENT_ATTR(map-rewind, M4_PMU_PERFCTR_MAP_REWIND),
++	M1_PMU_EVENT_ATTR(map-recovery, M4_PMU_PERFCTR_MAP_RECOVERY),
++	M1_PMU_EVENT_ATTR(map-int-uop, M4_PMU_PERFCTR_MAP_INT_UOP),
++	M1_PMU_EVENT_ATTR(map-ldst-uop, M4_PMU_PERFCTR_MAP_LDST_UOP),
++	M1_PMU_EVENT_ATTR(map-simd-uop, M4_PMU_PERFCTR_MAP_SIMD_UOP),
++	M1_PMU_EVENT_ATTR(schedule-uop, M4_PMU_PERFCTR_SCHEDULE_UOP_ANY),
++	M1_PMU_EVENT_ATTR(schedule-empty, M4_PMU_PERFCTR_SCHEDULE_EMPTY),
++	M1_PMU_EVENT_ATTR(interrupt-pending, M4_PMU_PERFCTR_INTERRUPT_PENDING),
++	/* Load/store unit and atomics */
++	M1_PMU_EVENT_ATTR(ld-unit-uop, M4_PMU_PERFCTR_LD_UNIT_UOP),
++	M1_PMU_EVENT_ATTR(st-unit-uop, M4_PMU_PERFCTR_ST_UNIT_UOP),
++	M1_PMU_EVENT_ATTR(ldst-x64-uop, M4_PMU_PERFCTR_LDST_X64_UOP),
++	M1_PMU_EVENT_ATTR(ldst-xpg-uop, M4_PMU_PERFCTR_LDST_XPG_UOP),
++	M1_PMU_EVENT_ATTR(atomic-succ, M4_PMU_PERFCTR_ATOMIC_OR_EXCLUSIVE_SUCC),
++	M1_PMU_EVENT_ATTR(atomic-fail, M4_PMU_PERFCTR_ATOMIC_OR_EXCLUSIVE_FAIL),
++	M1_PMU_EVENT_ATTR(ld-nt-uop, M4_PMU_PERFCTR_LD_NT_UOP),
++	M1_PMU_EVENT_ATTR(st-nt-uop, M4_PMU_PERFCTR_ST_NT_UOP),
++	M1_PMU_EVENT_ATTR(st-mem-order-viol, M4_PMU_PERFCTR_ST_MEM_ORDER_VIOL_LD_NONSPEC),
++	/* Retired instructions and branch breakdown */
++	M1_PMU_EVENT_ATTR(loads, M4_PMU_PERFCTR_INST_INT_LD),
++	M1_PMU_EVENT_ATTR(stores, M4_PMU_PERFCTR_INST_INT_ST),
++	M1_PMU_EVENT_ATTR(inst-int-alu, M4_PMU_PERFCTR_INST_INT_ALU),
++	M1_PMU_EVENT_ATTR(inst-simd-ld, M4_PMU_PERFCTR_INST_SIMD_LD),
++	M1_PMU_EVENT_ATTR(inst-simd-st, M4_PMU_PERFCTR_INST_SIMD_ST),
++	M1_PMU_EVENT_ATTR(inst-simd-alu, M4_PMU_PERFCTR_INST_SIMD_ALU),
++	M1_PMU_EVENT_ATTR(inst-simd-alu-vec, M4_PMU_PERFCTR_INST_SIMD_ALU_VEC),
++	M1_PMU_EVENT_ATTR(inst-ldst, M4_PMU_PERFCTR_INST_LDST),
++	M1_PMU_EVENT_ATTR(inst-barrier, M4_PMU_PERFCTR_INST_BARRIER),
++	M1_PMU_EVENT_ATTR(inst-branch-call, M4_PMU_PERFCTR_INST_BRANCH_CALL),
++	M1_PMU_EVENT_ATTR(inst-branch-ret, M4_PMU_PERFCTR_INST_BRANCH_RET),
++	M1_PMU_EVENT_ATTR(inst-branch-taken, M4_PMU_PERFCTR_INST_BRANCH_TAKEN),
++	M1_PMU_EVENT_ATTR(inst-branch-indir, M4_PMU_PERFCTR_INST_BRANCH_INDIR),
++	M1_PMU_EVENT_ATTR(inst-branch-cond, M4_PMU_PERFCTR_INST_BRANCH_COND),
++	M1_PMU_EVENT_ATTR(branch-cond-misses, M4_PMU_PERFCTR_BRANCH_COND_MISPRED_NONSPEC),
++	M1_PMU_EVENT_ATTR(branch-indir-misses, M4_PMU_PERFCTR_BRANCH_INDIR_MISPRED_NONSPEC),
++	M1_PMU_EVENT_ATTR(branch-ret-indir-misses, M4_PMU_PERFCTR_BRANCH_RET_INDIR_MISPRED_NONSPEC),
++	M1_PMU_EVENT_ATTR(branch-call-indir-misses,
++			  M4_PMU_PERFCTR_BRANCH_CALL_INDIR_MISPRED_NONSPEC),
++	M1_PMU_EVENT_ATTR(flush-restart-other, M4_PMU_PERFCTR_FLUSH_RESTART_OTHER_NONSPEC),
++	/* SME */
++	M1_PMU_EVENT_ATTR(sme-sm-enable, M4_PMU_PERFCTR_SME_ENGINE_SM_ENABLE),
++	M1_PMU_EVENT_ATTR(sme-sm-za-enable, M4_PMU_PERFCTR_SME_ENGINE_SM_ZA_ENABLE),
++	M1_PMU_EVENT_ATTR(sme-za-only-enable, M4_PMU_PERFCTR_SME_ENGINE_ZA_ONLY_ENABLE),
++	M1_PMU_EVENT_ATTR(sme-map-int-uop, M4_PMU_PERFCTR_MAP_INT_SME_UOP),
++	M1_PMU_EVENT_ATTR(sme-ld-uop, M4_PMU_PERFCTR_LD_SME_NORMAL_UOP),
++	M1_PMU_EVENT_ATTR(sme-st-uop, M4_PMU_PERFCTR_ST_SME_NORMAL_UOP),
++	M1_PMU_EVENT_ATTR(sme-ld-nt-uop, M4_PMU_PERFCTR_LD_SME_NT_UOP),
++	M1_PMU_EVENT_ATTR(sme-st-nt-uop, M4_PMU_PERFCTR_ST_SME_NT_UOP),
++	M1_PMU_EVENT_ATTR(sme-inst-scalarfp, M4_PMU_PERFCTR_INST_SME_ENGINE_SCALARFP),
++	M1_PMU_EVENT_ATTR(sme-inst-ld, M4_PMU_PERFCTR_INST_SME_ENGINE_LD),
++	M1_PMU_EVENT_ATTR(sme-inst-st, M4_PMU_PERFCTR_INST_SME_ENGINE_ST),
++	M1_PMU_EVENT_ATTR(sme-inst-alu, M4_PMU_PERFCTR_INST_SME_ENGINE_ALU),
+ 	NULL,
+ };
+ 
+-- 
+2.56.1
+

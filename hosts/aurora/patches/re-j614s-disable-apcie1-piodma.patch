@@ -1,0 +1,54 @@
+From f0f3a75293c310b42fd139eb8639835547410aa6 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:37:30 +0300
+Subject: [PATCH] arm64: dts: apple: t6040: keep apcie1_piodma disabled by
+ default
+
+t6040-peripherals.dtsi is shared across all T6040 boards, including J773s
+where apcie1_dart stays disabled (port 2 Ethernet is used instead). Setting
+apcie1_piodma status = "okay" there leaves it without an enabled IOMMU
+supplier on J773s.
+
+On J614s and J616s, apcie1 hosts the GL9755 SDXC card reader on port 1.
+When the card slot is empty and port 1 and apcie1_dart are powered down and
+quiesced, apple-piodma fails probe with -ENOMEM (-12) in
+dmam_alloc_coherent() (or risks unclocked MMIO if probed earlier).
+
+Keep apcie1_piodma disabled by default, matching apcie1_dart in t6040.dtsi
+and the SD reader port's apcie2_piodma in t8132-apcie-port2.dtsi.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/apple/t6040-peripherals.dtsi | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/apple/t6040-peripherals.dtsi b/arch/arm64/boot/dts/apple/t6040-peripherals.dtsi
+index f55eee24f8..496bf181ce 100644
+--- a/arch/arm64/boot/dts/apple/t6040-peripherals.dtsi
++++ b/arch/arm64/boot/dts/apple/t6040-peripherals.dtsi
+@@ -126,7 +126,12 @@ apcie0_piodma: dma@410030000 {
+ 		status = "okay";
+ 	};
+ 
+-	/* ADT /arm-io/apcie1-piodma. */
++	/*
++	 * ADT /arm-io/apcie1-piodma. Keep disabled by default: apcie1_dart is
++	 * disabled on J773s, and on J614s/J616s port 1 hosts the SD card
++	 * reader whose port and DART can be powered down when the slot is
++	 * empty (matching t8132-apcie-port2.dtsi).
++	 */
+ 	apcie1_piodma: dma@411030000 {
+ 		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+ 		reg = <0x4 0x11030000 0x0 0x4000>,
+@@ -135,7 +140,7 @@ apcie1_piodma: dma@411030000 {
+ 		interrupt-parent = <&aic>;
+ 		interrupts = <AIC_IRQ 1734 IRQ_TYPE_LEVEL_HIGH>;
+ 		iommus = <&apcie1_dart 17>;
+-		status = "okay";
++		status = "disabled";
+ 	};
+ 
+ 	/* ADT /arm-io/apr0. */
+-- 
+2.56.1
+

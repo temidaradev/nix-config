@@ -1,0 +1,133 @@
+diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
+index 7f2ceacfbb..bda90ea4e3 100644
+--- a/drivers/gpu/drm/apple/dcp-internal.h
++++ b/drivers/gpu/drm/apple/dcp-internal.h
+@@ -2486,6 +2486,7 @@ void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret);
+ void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
+ 			struct drm_atomic_commit *state, u64 cursor_seq,
+ 			bool cursor_off);
++extern const struct apple_dcp_hw_data apple_dcp_hw_t6041;
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
+index 0e52b6a2a4..73b9c236c5 100644
+--- a/drivers/gpu/drm/apple/dcp.c
++++ b/drivers/gpu/drm/apple/dcp.c
+@@ -19661,12 +19661,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
+ };
+ #endif
+ 
+-/* T6041 (M4 Pro/Max), desktop 26.6 firmware */
+-static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
++/* T6041 (M4 Pro/Max), desktop 26.6 or firmware 27 */
++VISIBLE_IF_KUNIT const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
+ 	.iboot_handoff = "apple,t6041-handoff",
+ 	.num_dptx_ports = 2,
+ 	.ready_timeout_ms = 10000,
+ 	.afk_name_fallback = true,
++	/*
++	 * Active replay (state 4) requires clearing panel refresh compensation
++	 * (property 114) before display power-on when no panel calibration
++	 * tables are loaded; see dcp_v27_idle_cache_disable_prc().
++	 */
++	.v27_idle_cache = true,
+ 	.fw27_xrgb_alpha_only = true,
+ 	.expected_regs = t6041_dcp_regs,
+ 	.num_expected_regs = ARRAY_SIZE(t6041_dcp_regs),
+@@ -20624,6 +20630,8 @@ static int dcp_t6041_display_poweron(struct apple_dcp *dcp)
+ 		WRITE_ONCE(dcp->s2r_dart_err, 0);
+ 		reinit_completion(&dcp->s2r_dart_done);
+ 		WRITE_ONCE(dcp->s2r_active, true);
++		if (READ_ONCE(dcp->prc_cal) && !READ_ONCE(dcp->prc_cal_uploaded))
++			dcp_v27_upload_prc_cal_locked(dcp, true);
+ 		ret = iomfb_s2r_power_v27(dcp, true, true, true);
+ 		if (ret) {
+ 			dcp_s2r_dart_end(dcp);
+diff --git a/drivers/gpu/drm/apple/iomfb_v27_test.c b/drivers/gpu/drm/apple/iomfb_v27_test.c
+index b79fad1af1..89f6fd787a 100644
+--- a/drivers/gpu/drm/apple/iomfb_v27_test.c
++++ b/drivers/gpu/drm/apple/iomfb_v27_test.c
+@@ -3828,6 +3828,61 @@ static void v27_overlay_over_xrgb_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false), 0);
+ }
+ 
++/*
++ * T6041 (M4 Pro/Max) internal mini-LED panels on firmware 27.2 enable
++ * static-frame idle caching with PRC property-114 gating and BLM settling,
++ * enter idle replay cleanly on static single-surface frames, disarm when a
++ * secondary surface is present, and stay disabled on desktop 26.6 firmware.
++ */
++static void v27_idle_t6041_panel_test(struct kunit *test)
++{
++	struct v27_idle_test *t = v27_idle_test_init(test, false);
++	struct apple_dcp *dcp = &t->dcp;
++	const struct dcp_method_entry *m272;
++	const char *missing;
++	unsigned int num_missing;
++
++	KUNIT_ASSERT_EQ(test, dcp_v27_admission("27.2.0", &m272,
++						&missing, &num_missing),
++			DCP_V27_ADMITTED);
++
++	dcp->hw = apple_dcp_hw_t6041;
++	dcp->panel.has_mini_led = true;
++	dcp->v27_methods = m272;
++
++	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_supported(dcp));
++	KUNIT_EXPECT_TRUE(test, dcp_v27_prc_cal_needed(dcp));
++	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_disable_prc(dcp));
++	KUNIT_EXPECT_TRUE(test, dcp_v27_blm_settle_supported(dcp));
++
++	/* Static single-surface present negotiates and enters idle cache replay. */
++	v27_idle_test_present_static(t);
++	v27_idle_test_trigger_worker(dcp);
++	flush_work(&dcp->iomfb.work);
++	flush_work(&t->ack_work);
++	KUNIT_ASSERT_TRUE(test, t->saw_negotiate);
++	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_method_set);
++
++	v27_replay_drive_submit(t);
++	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_idle_obj);
++	v27_expect_replay_geometry(test, t, dcp->v27_idle_obj->dma_addr,
++				   8, 2, false);
++	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 1ULL);
++	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_registered);
++
++	/* Multi-surface present (e.g. active cursor) disarms idle cache cleanly. */
++	iomfb_v27_idle_cache_on_present(dcp, &v27_test_surf,
++					&v27_test_rect, &v27_test_rect, false);
++	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
++	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
++
++	/* Desktop 26.6 firmware keeps firmware-27 idle caching off. */
++	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
++	KUNIT_EXPECT_FALSE(test, dcp_v27_idle_cache_supported(dcp));
++	KUNIT_EXPECT_FALSE(test, dcp_v27_prc_cal_needed(dcp));
++	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
++}
++
+ /*
+  * Firmware 27's default-framebuffer registration call stores a 1-byte boolean
+  * in byte 0 of its 4-byte reply and leaves bytes 1..3 untouched.
+@@ -3913,6 +3968,7 @@ static struct kunit_case v27_cases[] = {
+ 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
+ 	KUNIT_CASE(v27_cursor_plane_opaque_x_test),
+ 	KUNIT_CASE(v27_overlay_over_xrgb_test),
++	KUNIT_CASE(v27_idle_t6041_panel_test),
+ 	KUNIT_CASE(v27_dfb_register_reply_test),
+ 	KUNIT_CASE(v27_notification_callbacks_test),
+ 	{}
+diff --git a/tools/testing/selftests/drivers/gpu/apple-dcp/boot.py b/tools/testing/selftests/drivers/gpu/apple-dcp/boot.py
+index 5ffe4f6fc6..20955bebca 100644
+--- a/tools/testing/selftests/drivers/gpu/apple-dcp/boot.py
++++ b/tools/testing/selftests/drivers/gpu/apple-dcp/boot.py
+@@ -447,7 +447,7 @@ static bool dcp_ext26_admitted(struct device_node *np) { return ext26; }
+ def v27_panel_handoff(root):
+     source = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
+     profiles = ('t6030', 't8122', 't6031', 't6041')
+-    match = '\n'.join(block(source, f'static const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
++    match = '\n'.join(block(source, f'const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
+                       + ';' for soc in profiles)
+     profile = block(source, 'static void dcp_apply_dt_profile(')
+     internal = (root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()

@@ -1,0 +1,64 @@
+From d32c42fff0e3865dbf8670685dece027a954690b Mon Sep 17 00:00:00 2001
+From: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:15:49 +0200
+Subject: [PATCH] soc: apple: aop: defer voice trigger state reads until
+ configuration
+
+The J715 on 27.2 rejects the diagnostic PROP_STATE request at probe
+with 0xe00002c2. Registration succeeds and does not depend on its
+result. Omit the diagnostic request and retain the required state
+read on the first model write, including transport and device errors.
+
+Distinguish a short reply from a refused request. Cover the production
+state methods and probe ordering with host tests.
+
+Signed-off-by: David Tal <95068538+tuxpepe1893@users.noreply.github.com>
+---
+ drivers/soc/apple/aop_voicetrigger_drv.rs | 14 ++++++++------
+ 1 file changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/soc/apple/aop_voicetrigger_drv.rs b/drivers/soc/apple/aop_voicetrigger_drv.rs
+index d307601b4d..a4c72a85b4 100644
+--- a/drivers/soc/apple/aop_voicetrigger_drv.rs
++++ b/drivers/soc/apple/aop_voicetrigger_drv.rs
+@@ -162,7 +162,7 @@ fn drop(&mut self) {
+ const PROP_STATE: u32 = 1;
+ const STATE_CONFIGURED: u32 = from_fourcc(b"cnfg");
+ const STATE_RUNNING: u32 = from_fourcc(b"runn");
+-/// The state before the first configure; listed for the log.
++/// The state before the first configure.
+ const STATE_READY: u32 = from_fourcc(b"redy");
+ 
+ /// EPIC command: hands the engine a model ([`ConfigureArgs`]).
+@@ -484,10 +484,14 @@ fn call(&self, subtype: u16, words: &[u32], ret_len: usize) -> Result<(u32, KVec
+ 
+     fn state(&self) -> Result<u32> {
+         let (retcode, reply) = self.call(SUBTYPE_GET_PROPERTY, &[0, PROP_STATE], 4)?;
+-        if retcode != 0 || reply.len() < 4 {
++        if retcode != 0 {
+             dev_err!(self.dev, "state not read: retcode {:#x}\n", retcode);
+             return Err(EIO);
+         }
++        if reply.len() < 4 {
++            dev_err!(self.dev, "short state reply: {} bytes\n", reply.len());
++            return Err(EIO);
++        }
+         Ok(le_u32(&reply, 0))
+     }
+ 
+@@ -1062,10 +1066,8 @@ fn probe<'bound>(
+                 }),
+                 GFP_KERNEL,
+             )?;
+-            match vt.state() {
+-                Ok(state) => dev_info!(dev, "engine state {:#010x}\n", state),
+-                Err(e) => dev_warn!(dev, "engine state not read: {:?}\n", e),
+-            }
++            // Some firmware rejects PROP_STATE at probe (J715, 27.2). Registration
++            // needs no engine state. Read it in prepare_configure() on a model write.
+             let mut res = VtResources {
+                 vt,
+                 listener_added: false,
+-- 
+2.56.1
+

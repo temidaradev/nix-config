@@ -1,0 +1,24 @@
+diff --git a/arch/arm64/boot/dts/apple/t6040-j773s-usb-front.dtsi b/arch/arm64/boot/dts/apple/t6040-j773s-usb-front.dtsi
+index c9f789b01e..1f811a8222 100644
+--- a/arch/arm64/boot/dts/apple/t6040-j773s-usb-front.dtsi
++++ b/arch/arm64/boot/dts/apple/t6040-j773s-usb-front.dtsi
+@@ -281,6 +281,7 @@ dwc3_3: usb@39a280000 {
+ 		resets = <&atcphy3>;
+ 		phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
+ 		phy-names = "usb2-phy", "usb3-phy";
++		snps,usb3_lpm_capable;
+ 
+ 		apple,tunable-gbl-host =
+ 			<0x4 0x0001ef00 0x00002f00>,
+diff --git a/arch/arm64/boot/dts/apple/t6041-j575c-usb3.dtsi b/arch/arm64/boot/dts/apple/t6041-j575c-usb3.dtsi
+index 9ccf9f996b..751e1de471 100644
+--- a/arch/arm64/boot/dts/apple/t6041-j575c-usb3.dtsi
++++ b/arch/arm64/boot/dts/apple/t6041-j575c-usb3.dtsi
+@@ -920,6 +920,7 @@ &dwc3_3 {
+ 	/delete-property/ maximum-speed;
+ 	phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
+ 	phy-names = "usb2-phy", "usb3-phy";
++	snps,usb3_lpm_capable;
+ 	apple,tunable-gbl-default = <0x64 0x2 0x0>, <0x10 0xfff80000 0x00680000>;
+ 	apple,tunable-dbg = <0x0 0x8 0x8>;
+ 	apple,tunable-link = <0x20 0x7ff00000 0x4e900000>, <0x24 0x001f8000 0x000b8000>, <0x60 0x0003ffff 0x00000600>;

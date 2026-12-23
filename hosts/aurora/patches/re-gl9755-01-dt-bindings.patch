@@ -1,0 +1,253 @@
+From b0ed7b85696324459e67203060d25b8c1f9377f0 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:36:36 +0300
+Subject: [PATCH 1/4] dt-bindings: mmc: add Genesys Logic GL9755 PCI SDHCI
+ properties
+
+Document the pci17a0,9755 PCIe SDHCI device node and its optional
+board-level pad drive strength, clock delay/inversion, spread-spectrum,
+and UHS-II link/PHY tuning properties.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ .../bindings/mmc/genesys,gl9755.yaml          | 228 ++++++++++++++++++
+ 1 file changed, 228 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/mmc/genesys,gl9755.yaml
+
+diff --git a/Documentation/devicetree/bindings/mmc/genesys,gl9755.yaml b/Documentation/devicetree/bindings/mmc/genesys,gl9755.yaml
+new file mode 100644
+index 0000000000..c051fbf8bf
+--- /dev/null
++++ b/Documentation/devicetree/bindings/mmc/genesys,gl9755.yaml
+@@ -0,0 +1,228 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/mmc/genesys,gl9755.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Genesys Logic GL9755 PCIe SDHCI Controller
++
++maintainers:
++  - Ben Chuang <ben.chuang@genesyslogic.com.tw>
++
++description:
++  Optional board-level electrical, clock delay, spread-spectrum, and UHS-II
++  PHY tuning properties for the Genesys Logic GL9755 PCIe SDXC host controller
++  (PCI ID 17a0:9755).
++
++properties:
++  compatible:
++    const: pci17a0,9755
++
++  reg:
++    maxItems: 1
++    description: PCI Bus/Device/Function config space address.
++
++  cd-inverted:
++    type: boolean
++    description: Invert card-detect pin polarity (PCI config 0x44 bit 30).
++
++  wp-inverted:
++    type: boolean
++    description: Invert write-protect pin polarity (PCI config 0x44 bit 31).
++
++  genesys,dat0-drive-strength:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
++    description: DAT0 pad drive strength (PCI config 0x60 bits [3:0]).
++
++  genesys,dat1-drive-strength:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
++    description: DAT1 pad drive strength (PCI config 0x60 bits [7:4]).
++
++  genesys,dat2-drive-strength:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
++    description: DAT2 pad drive strength (PCI config 0x60 bits [11:8]).
++
++  genesys,dat3-drive-strength:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
++    description: DAT3 pad drive strength (PCI config 0x60 bits [15:12]).
++
++  genesys,cmd-drive-strength:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
++    description: CMD pad drive strength (PCI config 0x60 bits [19:16]).
++
++  genesys,clk-drive-strength:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
++    description: Default CLK pad drive strength (PCI config 0x60 bits [23:20]).
++
++  genesys,clk-drive-strength-sdr50:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
++    description: CLK pad drive strength for UHS-I SDR50 mode (PCI config 0x60 bits [23:20]).
++
++  genesys,clk-drive-strength-sdr104:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
++    description: CLK pad drive strength for UHS-I SDR104 mode (PCI config 0x60 bits [23:20]).
++
++  genesys,clk-drive-strength-uhs2:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
++    description: CLK pad drive strength for UHS-II mode (PCI config 0x60 bits [23:20]).
++
++  genesys,uhs1-volt-sel:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 3
++    description: UHS-I voltage regulator trim selection (PCI config 0x60 bits [27:26]).
++
++  genesys,uhs2-volt-sel:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 15
++    description: UHS-II voltage regulator trim selection (PCI config 0x60 bits [31:28]).
++
++  genesys,tx2-delay:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 7
++    description: TX2 clock delay tap (PCI config 0x64 bits [22:20]).
++
++  genesys,tx2-delay-uhs:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 7
++    description: TX2 clock delay tap for UHS-I SDR50/SDR104 modes (PCI config 0x64 bits [22:20]).
++
++  genesys,tx2-invert:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 1
++    description: TX2 clock phase inversion (PCI config 0x64 bit 23).
++
++  genesys,rx-delay:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 7
++    description: RX sampling clock delay tap (MMIO 0x544 bits [2:0]).
++
++  genesys,rx-invert:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 1
++    description: RX sampling clock phase inversion (PCI config 0x78 bit 3).
++
++  genesys,tx1-delay:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 7
++    description: TX1 clock delay tap (PCI config 0x78 bits [6:4]).
++
++  genesys,tx1-invert:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 1
++    description: TX1 clock phase inversion (PCI config 0x78 bit 2).
++
++  genesys,ssc-enable:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 1
++    description: Enable PLL spread-spectrum clocking (PCI config 0x64 bit 31).
++
++  genesys,ssc-step:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 31
++    description: PLL spread-spectrum modulation step (PCI config 0x64 bits [28:24]).
++
++  genesys,ssc-max-freq-dev:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 65535
++    description: PLL spread-spectrum maximum frequency deviation (PCI config 0x68 bits [15:0]).
++
++  genesys,uhs2-layer-ver:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 7
++    description: UHS-II link layer version selection (PCI config 0x68 bits [22:20]).
++
++  genesys,uhs2-disable-decoding:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 1
++    description: Disable UHS-II symbol decoding control (PCI config 0x68 bit 24).
++
++  genesys,uhs2-enable-transition:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 1
++    description: Enable UHS-II transition pass-through (PCI config 0x68 bit 27).
++
++  genesys,uhs2-dir-count-recv:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 3
++    description: UHS-II receive direction switch threshold count (PCI config 0x68 bits [29:28]).
++
++  genesys,uhs2-dir-count-trans:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 3
++    description: UHS-II transmit direction count (PCI config 0x68 bits [31:30]).
++
++  genesys,uhs2-rx-sensitivity:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 7
++    description: UHS-II SerDes receiver sensitivity setting (PCI config 0x70 bits [22:20]).
++
++required:
++  - compatible
++  - reg
++
++additionalProperties: false
++
++examples:
++  - |
++    pcie {
++        #address-cells = <3>;
++        #size-cells = <2>;
++
++        mmc@0,0 {
++            compatible = "pci17a0,9755";
++            reg = <0x20000 0 0 0 0>;
++            cd-inverted;
++            wp-inverted;
++            genesys,cmd-drive-strength = <0xd>;
++            genesys,tx2-delay = <2>;
++            genesys,tx2-invert = <0>;
++            genesys,rx-delay = <6>;
++            genesys,rx-invert = <0>;
++            genesys,tx1-delay = <2>;
++            genesys,tx1-invert = <1>;
++            genesys,ssc-enable = <1>;
++            genesys,ssc-step = <0x16>;
++            genesys,ssc-max-freq-dev = <1>;
++            genesys,uhs2-layer-ver = <2>;
++            genesys,uhs2-disable-decoding = <1>;
++            genesys,uhs2-enable-transition = <1>;
++            genesys,uhs2-dir-count-recv = <3>;
++            genesys,uhs2-dir-count-trans = <3>;
++        };
++    };
+-- 
+2.56.1
+

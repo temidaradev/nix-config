@@ -1,0 +1,98 @@
+diff --git a/drivers/gpu/drm/apple/apple_drv.c b/drivers/gpu/drm/apple/apple_drv.c
+index bf8324590a..0bb27278de 100644
+--- a/drivers/gpu/drm/apple/apple_drv.c
++++ b/drivers/gpu/drm/apple/apple_drv.c
+@@ -2534,13 +2534,25 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
+ 	/*
+ 	 * A panel that shows PQ as EDR keeps its SDR link: SDR and PQ switch
+ 	 * with the next swap, so a compositor turning HDR on at startup does
+-	 * not blank it.  Other EOTFs still go through the mode set's check.
++	 * not blank it.  Pull affected planes in when EOTF or colorspace
++	 * changes on an active CRTC so a connector-only commit re-tags the
++	 * standing surfaces and starts or winds down EDR headroom immediately.
++	 * Other EOTFs still go through the mode set's check.
+ 	 */
+ 	if (old->crtc == new->crtc && to_apple_connector(conn)->dcp &&
+ 	    dcp_edr_live(to_apple_connector(conn)->dcp) &&
+ 	    (apple_connector_eotf(new) == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
+-	     apple_connector_eotf(new) == HDMI_EOTF_SMPTE_ST2084))
++	     apple_connector_eotf(new) == HDMI_EOTF_SMPTE_ST2084)) {
++		if (crtc_state->enable && crtc_state->active &&
++		    (apple_connector_eotf(old) != apple_connector_eotf(new) ||
++		     old->colorspace != new->colorspace)) {
++			ret = drm_atomic_add_affected_planes(state, new->crtc);
++			if (ret)
++				return ret;
++			crtc_state->planes_changed = true;
++		}
+ 		return 0;
++	}
+ 	crtc_state->mode_changed = true;
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
+index 87ef13848e..7ff89abbfb 100644
+--- a/drivers/gpu/drm/apple/dcp.c
++++ b/drivers/gpu/drm/apple/dcp.c
+@@ -15252,10 +15252,11 @@ static int dcp_s2r_warm_restart(struct apple_dcp *dcp)
+ 	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
+ 	if (dcp->s2r_start_stuck)
+ 		return -EIO;
+-	/* The restarted firmware has lost the opaque-X property and PRC tables. */
++	/* The restarted firmware has lost the opaque-X property, PRC tables, and curve clear. */
+ 	iomfb_opaque_x_restarted(dcp);
+ 	iomfb_v27_prc_restarted(dcp);
+ 	iomfb_edr_poweroff_v27(dcp);
++	WRITE_ONCE(dcp->panel_curve_checked, false);
+ 
+ #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+ 	if (dcp->s2r_test_ops) {
+@@ -20897,10 +20898,11 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp, bool cold)
+ 	WRITE_ONCE(dcp->crashed, false);
+ 	WRITE_ONCE(dcp->ext_dead, false);
+ 	iomfb_v27_idle_cache_reset(dcp);
+-	/* The restarted firmware has lost the opaque-X property and PRC tables. */
++	/* The restarted firmware has lost the opaque-X property, PRC tables, and curve clear. */
+ 	iomfb_opaque_x_restarted(dcp);
+ 	iomfb_v27_prc_restarted(dcp);
+ 	iomfb_edr_poweroff_v27(dcp);
++	WRITE_ONCE(dcp->panel_curve_checked, false);
+ 	if (cold) {
+ 		WRITE_ONCE(dcp_t6041_internal_down, false);
+ 		dcp_t6041_hib_handshake(dcp);
+diff --git a/drivers/gpu/drm/apple/dcp_s2r_test.c b/drivers/gpu/drm/apple/dcp_s2r_test.c
+index 2399df3229..542292f4a9 100644
+--- a/drivers/gpu/drm/apple/dcp_s2r_test.c
++++ b/drivers/gpu/drm/apple/dcp_s2r_test.c
+@@ -314,9 +314,11 @@ static void dcp_s2r_t8103_warm_restart_wake_order(struct kunit *test)
+ 	 * warm restart (iomfb_opaque_x_restarted()); this pipe keeps its state.
+ 	 */
+ 	atomic_set(&ctx->dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
++	WRITE_ONCE(ctx->dcp->panel_curve_checked, true);
+ 	KUNIT_ASSERT_EQ(test, dcp_s2r_warm_restart(ctx->dcp), 0);
+ 	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->dcp->iomfb.opaque_x_state),
+ 			IOMFB_OPAQUE_X_READY);
++	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp->panel_curve_checked));
+ 	KUNIT_EXPECT_EQ(test, ctx->nops, 4U);
+ 	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
+ 	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_S2R_TEST_DCP_STREAMS_ON);
+diff --git a/drivers/gpu/drm/apple/dcp_t6041_wake_test.c b/drivers/gpu/drm/apple/dcp_t6041_wake_test.c
+index 26d902434b..ba83e925f1 100644
+--- a/drivers/gpu/drm/apple/dcp_t6041_wake_test.c
++++ b/drivers/gpu/drm/apple/dcp_t6041_wake_test.c
+@@ -799,12 +799,14 @@ static void dcp_t6041_start_internal_hw_resets_opaque_x(struct kunit *test)
+ 	kunit_activate_static_stub(test, dcp_s2r_find_darts,
+ 				   dcp_t6041_opaque_x_noop_find_darts);
+ 
+-	/* Firmware 27.2 panel: restart clears READY back to WAITING. */
++	/* Firmware 27.2 panel: restart clears READY back to WAITING and resets curve check. */
+ 	KUNIT_ASSERT_EQ(test, iomfb_v27_opaque_x_id(host), 0x4fU);
+ 	atomic_set(&host->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
++	WRITE_ONCE(host->panel_curve_checked, true);
+ 	KUNIT_EXPECT_EQ(test, dcp_t6041_start_internal_hw(host, true), 0);
+ 	KUNIT_EXPECT_EQ(test, atomic_read(&host->iomfb.opaque_x_state),
+ 			IOMFB_OPAQUE_X_WAITING);
++	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->panel_curve_checked));
+ 
+ 	/* Without a panel identity: state is left untouched. */
+ 	host->panel_identity = NULL;

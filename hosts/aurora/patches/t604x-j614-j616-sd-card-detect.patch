@@ -1,0 +1,46 @@
+From d3601213f53427cc6ed9abede1f3a21d0a8ed80d Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:10:22 +0300
+Subject: [PATCH] arm64: dts: apple: t604x: wire SD card detect on J614s/J616s
+
+On J614s/J616s the SD reader's card detect is the SMC's gP02; gP09 (used
+on J604) is an output on T6040 and has no interrupt. The SMC reports a
+card on gP02 while the reader's own rail is off, so the PCIe port can
+power the empty reader down and wake on card insert.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+index 777ec2450..f7ad797e1 100644
+--- a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
++++ b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+@@ -3252,6 +3252,7 @@ port01: pci@1,0 {
+ 		reset-gpios = <&pinctrl 5 GPIO_ACTIVE_LOW>;
+ 		bus-range = <2 2>;
+ 		pwren-gpios = <&smc_gpio 0x19 GPIO_ACTIVE_HIGH>;
++		card-detect-gpios = <&smc_gpio 0x02 GPIO_ACTIVE_HIGH>;
+ 		supports-clkreq;
+ 		#address-cells = <3>;
+ 		#size-cells = <2>;
+@@ -3274,6 +3275,15 @@ mmc@0,0 {
+ 	};
+ };
+ 
++/*
++ * The SD reader's card detect is the SMC's gP02 on T6040/T6041
++ * (gP09 is an output there): it reports a card while the reader is off.
++ */
++&smc_gpio {
++	interrupt-controller;
++	#interrupt-cells = <2>;
++};
++
+ /*
+  * Proven on the J616s (MobileNetV1 top-1 16/16). The ANE stays idle until
+  * the loader fills and enables the two preload reservations above.
+-- 
+2.56.1
+

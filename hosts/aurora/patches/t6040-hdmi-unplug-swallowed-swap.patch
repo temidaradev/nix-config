@@ -1,0 +1,223 @@
+From 44330fa9146d6609010f5d9263aa501c3c507c5d Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:21:33 +0300
+Subject: [PATCH] drm/apple: retire a fixed HDMI present swallowed on unplug
+
+Unplugging a fixed HDMI display on firmware 27 powers its pipe off while
+a swap is in flight: the firmware accepts the swap and drops it without
+completion. If the CRTC of the gone display is turned off before the swap
+watchdog fires, dcp_crtc_poweroff() cancels the watchdog because only a
+Type-C output was checked for its display being gone. The present then
+stays in flight until the ten second IOMFB queue timeout, which declares
+the coprocessor crashed; deep sleep then refuses to suspend on T6040
+because of the crashed external display processor.
+
+Keep the swap watchdog on a fixed HDMI power-off while its HPD is low so
+it retires the present as it does when the CRTC is left on. Also retire a
+present the watchdog finds under a low fixed HDMI HPD without retraining
+the pipeline, completing its flip and releasing the displaced framebuffers
+as a completed one would.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/gpu/drm/apple/dcp-fabric.c            |  2 +-
+ drivers/gpu/drm/apple/dcp-fabric.h            |  1 +
+ drivers/gpu/drm/apple/dcp.c                   | 31 ++++----
+ drivers/gpu/drm/apple/dcp_dropped_swap_test.c | 70 +++++++++++++++++++
+ 4 files changed, 90 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/dcp-fabric.c b/drivers/gpu/drm/apple/dcp-fabric.c
+index 7af1e2000..426ff46ee 100644
+--- a/drivers/gpu/drm/apple/dcp-fabric.c
++++ b/drivers/gpu/drm/apple/dcp-fabric.c
+@@ -1667,7 +1667,7 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
+  * System sleep, hibernation freeze, and driver unbind restore the request
+  * before handing control back to the platform or firmware.
+  */
+-static int dcp_hdmi_hpd_value(struct apple_dcp *dcp)
++int dcp_hdmi_hpd_value(struct apple_dcp *dcp)
+ {
+ 	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_hpd_value, dcp);
+ 	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
+diff --git a/drivers/gpu/drm/apple/dcp-fabric.h b/drivers/gpu/drm/apple/dcp-fabric.h
+index 54c796377..1b28ab6b2 100644
+--- a/drivers/gpu/drm/apple/dcp-fabric.h
++++ b/drivers/gpu/drm/apple/dcp-fabric.h
+@@ -205,6 +205,7 @@ void dcp_fabric_hdmi_converter_sleep_off(struct apple_dcp *dcp);
+ void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp);
+ irqreturn_t dcp_dp2hdmi_hpd_edge(int irq, void *data);
+ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data);
++int dcp_hdmi_hpd_value(struct apple_dcp *dcp);
+ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp);
+ void dcp_fabric_release_fixed_xbar_idle(struct apple_dcp *dcp);
+ 
+diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
+index b6ac64e19..6a83f61e9 100644
+--- a/drivers/gpu/drm/apple/dcp.c
++++ b/drivers/gpu/drm/apple/dcp.c
+@@ -2293,16 +2293,19 @@ VISIBLE_IF_KUNIT void dcp_swap_watchdog(struct work_struct *work)
+ 	if (!iomfb_retire_dropped_present_h17p(dcp, &attachment))
+ 		return;
+ 	/*
+-	 * The display it was started for went (its attachment, carried from
+-	 * its SwapStart): nothing to retrain, and the pipeline's connector may
+-	 * hold another display by now. Only the flip is completed, so that the
+-	 * commit waiting for it goes on. Decided under hpd_mutex, where a
+-	 * detach counts itself, and retrained under it: a detach after the
+-	 * retirement is seen here, and one after this finds the retrain done
++	 * The display it was started for went: on a Type-C output its attachment,
++	 * carried from its SwapStart, differs from the detach count; on a fixed
++	 * HDMI output HPD is low. Nothing to retrain, and the pipeline's
++	 * connector may hold another display by now. Only the flip is completed,
++	 * so that the commit waiting for it goes on. Decided under hpd_mutex,
++	 * where a detach counts itself, and retrained under it: a detach after
++	 * the retirement is seen here, and one after this finds the retrain done
+ 	 * for the display it takes away.
+ 	 */
+ 	guard(mutex)(&dcp->hpd_mutex);
+-	if (attachment != dcp->typec_unplugs) {
++	if (attachment != dcp->typec_unplugs ||
++	    (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
++	     dcp_hdmi_hpd_value(dcp) <= 0)) {
+ 		dev_info(dcp->dev, "swap of a display that went retired\n");
+ 		dcp_drm_crtc_vblank(dcp->crtc);
+ 		return;
+@@ -7765,7 +7768,7 @@ int dcp_poweron(struct platform_device *pdev)
+ 			WRITE_ONCE(dcp->typec_poweron_hpd, false);
+ 		}
+ 	} else if (dcp->hdmi_hpd) {
+-		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
++		bool connected = dcp_hdmi_hpd_value(dcp);
+ 		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
+ 
+ 		/* A yielded hybrid is about to take a Type-C display. */
+@@ -7999,16 +8002,18 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
+ 	}
+ 
+ 	/*
+-	 * A Type-C CRTC turned off after its display was unplugged (see
+-	 * below, where its own connection is left alone): a present in flight
+-	 * for that display may never complete, and the power-off waits behind
+-	 * it on the queue's firmware. Its watchdog retires it
++	 * A Type-C or fixed HDMI CRTC turned off after its display was unplugged
++	 * (see below, where the Type-C connection is left alone): a present in
++	 * flight for that display may never complete, and the power-off waits
++	 * behind it on the queue's firmware. Its watchdog retires it
+ 	 * (iomfb_present_lost()). Any other power-off stops the watchdog, as
+ 	 * the display that is still there completes its present.
+ 	 */
+ 	if (dcp_is_typec_output(dcp)) {
+ 		scoped_guard(mutex, &dcp->hpd_mutex)
+ 			display_gone = dcp->typec_unplugs != dcp->crtc_unplugs;
++	} else if (dcp->hdmi_hpd) {
++		display_gone = dcp_hdmi_hpd_value(dcp) <= 0;
+ 	}
+ 	if (display_gone)
+ 		iomfb_present_lost(dcp, true);
+@@ -8138,7 +8143,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
+ 			dcp_dptx_disconnect(dcp, 1);
+ 		}
+ 	} else if (dcp->hdmi_hpd) {
+-		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
++		bool connected = dcp_hdmi_hpd_value(dcp);
+ 		if (!connected) {
+ 			disconnected_hpd_event(dcp->connector);
+ 			dcp_dptx_disconnect(dcp, 0);
+diff --git a/drivers/gpu/drm/apple/dcp_dropped_swap_test.c b/drivers/gpu/drm/apple/dcp_dropped_swap_test.c
+index cc7b62154..6fddedc15 100644
+--- a/drivers/gpu/drm/apple/dcp_dropped_swap_test.c
++++ b/drivers/gpu/drm/apple/dcp_dropped_swap_test.c
+@@ -2,6 +2,7 @@
+ /* Copyright 2026 Ryan Murray */
+ 
+ #include <kunit/platform_device.h>
++#include <kunit/static_stub.h>
+ #include <kunit/test.h>
+ #include <linux/delay.h>
+ #include <linux/jiffies.h>
+@@ -833,6 +834,73 @@ static void dropped_present_fixed_hdmi_test(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
+ }
+ 
++static int fixed_hdmi_unplug_hpd(struct apple_dcp *dcp)
++{
++	return 0;
++}
++
++/*
++ * A fixed HDMI display went under an accepted swap (HPD low): the present
++ * belongs to the display that went, so the watchdog retires it and completes
++ * the flip without retraining the pipeline.
++ */
++static void fixed_hdmi_unplug_retires_present_test(struct kunit *test)
++{
++	struct dropped_test *t = dropped_test_external(test);
++	struct apple_dcp *dcp = &t->dcp;
++
++	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
++	dcp->hdmi_hpd = ERR_PTR(-ENODEV);
++	kunit_activate_static_stub(test, dcp_hdmi_hpd_value, fixed_hdmi_unplug_hpd);
++	KUNIT_ASSERT_FALSE(test, dcp_has_panel(dcp));
++
++	dropped_test_present(test, t, 0, &t->fb[1]);
++	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
++	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, msecs_to_jiffies(2000)), 0);
++	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
++	KUNIT_EXPECT_TRUE(test, dcp_present_was_retired_h17p(&dcp->present_state_h17p,
++							     DROPPED_SWAP_ID));
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->iomfb.timeout));
++	KUNIT_EXPECT_EQ(test, dcp->swap_watchdog_retrains, 0U);
++	flush_delayed_work(&dcp->swap_watchdog_wq);
++	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->mode_state.valid));
++}
++
++/*
++ * The CRTC of a fixed HDMI display that went is powered off while its
++ * accepted swap is still in flight (the firmware swallowed it): the
++ * power-off keeps the watchdog that retires the present instead of
++ * cancelling it, so the queue settles and is not left to its ten second
++ * timeout, which declares the coprocessor crashed and refuses sleep.
++ */
++static void fixed_hdmi_unplug_poweroff_watchdog_test(struct kunit *test)
++{
++	struct dropped_test *t = unplug_test_init(test);
++	struct apple_dcp *dcp = &t->dcp;
++
++	/* The unplug was reported: a fixed HDMI output with HPD low, mode gone. */
++	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
++	dcp->connector_type = DRM_MODE_CONNECTOR_HDMIA;
++	dcp->active_typec_route = NULL;
++	dcp->hdmi_hpd = ERR_PTR(-ENODEV);
++	dcp->mode_state.valid = false;
++	kunit_activate_static_stub(test, dcp_hdmi_hpd_value, fixed_hdmi_unplug_hpd);
++
++	dropped_test_present(test, t, 0, &t->fb[1]);
++	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
++
++	dcp_poweroff(t->pdev);
++	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->swap_watchdog_wq));
++
++	KUNIT_EXPECT_EQ(test, iomfb_queue_settle(dcp, msecs_to_jiffies(2000)), 0);
++	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
++	KUNIT_EXPECT_TRUE(test, dcp_present_was_retired_h17p(&dcp->present_state_h17p,
++							     t->present[0].swap_id));
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->iomfb.timeout));
++	KUNIT_EXPECT_EQ(test, dcp->swap_watchdog_retrains, 0U);
++	unplug_test_expect_settled(test, t);
++}
++
+ /* A built-in panel keeps its swaps unwatched, as before. */
+ static void panel_swap_unwatched_test(struct kunit *test)
+ {
+@@ -1419,6 +1487,8 @@ static struct kunit_case dropped_swap_cases[] = {
+ 	KUNIT_CASE(unplug_reported_late_test),
+ 	KUNIT_CASE(unqueued_unplugged_session_test),
+ 	KUNIT_CASE(dropped_present_fixed_hdmi_test),
++	KUNIT_CASE(fixed_hdmi_unplug_retires_present_test),
++	KUNIT_CASE(fixed_hdmi_unplug_poweroff_watchdog_test),
+ 	KUNIT_CASE(panel_swap_unwatched_test),
+ 	KUNIT_CASE(dropped_present_buffers_test),
+ 	KUNIT_CASE(completed_present_kept_test),
+-- 
+2.56.1
+

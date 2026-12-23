@@ -1,0 +1,88 @@
+From c6790775dca2a735abf8456a6f18932c22050455 Mon Sep 17 00:00:00 2001
+From: temidaradev <temidaradev@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:18:15 +0300
+Subject: [PATCH] ASoC: cs42l84: set PLL reference predivider for 5.6448 MHz
+ BCLK
+
+The 5.6448 MHz entry (88.2 kHz at 64 BCLK/frame) in pll_ratio_table left
+bclk_prediv at 0 instead of 1, doubling the PLL input frequency relative to
+the 11.2896 MHz target (unlike the matching 6.144 MHz entry and CS42L42).
+
+Set bclk_prediv to 1 so 5.6448 MHz divides down to 2.8224 MHz before the
+4x PLL multiplier, and extend the CS42L84 KUnit clock parameters to cover
+5.6448 MHz and 6.144 MHz and assert CCM_CTL3_REFCLK_DIV.
+
+Signed-off-by: temidaradev <temidaradev@users.noreply.github.com>
+---
+ sound/soc/codecs/cs42l84-test.c | 22 ++++++++++++++++++++++
+ sound/soc/codecs/cs42l84.c      |  2 +-
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/codecs/cs42l84-test.c b/sound/soc/codecs/cs42l84-test.c
+index 6b4ce6879..66ec477fd 100644
+--- a/sound/soc/codecs/cs42l84-test.c
++++ b/sound/soc/codecs/cs42l84-test.c
+@@ -55,6 +55,7 @@ struct cs42l84_test_clk_param {
+ 	unsigned int bclk;
+ 	unsigned int rate;
+ 	unsigned int ccm_ctl1;
++	u8 refclk_div;
+ };
+ 
+ /* BCLK rates that run the codec from the PLL */
+@@ -63,11 +64,25 @@ static const struct cs42l84_test_clk_param cs42l84_test_pll_clks[] = {
+ 		.bclk = 3072000, .rate = 48000,
+ 		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
+ 						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
++		.refclk_div = 0,
+ 	},
+ 	{
+ 		.bclk = 2822400, .rate = 44100,
+ 		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
+ 						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
++		.refclk_div = 0,
++	},
++	{
++		.bclk = 6144000, .rate = 96000,
++		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
++						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
++		.refclk_div = 1,
++	},
++	{
++		.bclk = 5644800, .rate = 88200,
++		.ccm_ctl1 = CS42L84_TEST_CCM_CTL1(CS42L84_CCM_CTL1_MCLK_SRC_PLL,
++						  CS42L84_CCM_CTL1_MCLK_F_12_288KHZ),
++		.refclk_div = 1,
+ 	},
+ };
+ 
+@@ -188,6 +203,13 @@ static void cs42l84_test_set_clk(struct kunit *test, const struct cs42l84_test_c
+ 						     SND_SOC_CLOCK_IN), 0);
+ 	priv->cs42l84.srate = clk->rate;
+ 	KUNIT_ASSERT_EQ(test, cs42l84_pll_config(&priv->component), 0);
++	if (FIELD_GET(CS42L84_CCM_CTL1_MCLK_SRC, clk->ccm_ctl1) ==
++	    CS42L84_CCM_CTL1_MCLK_SRC_PLL) {
++		KUNIT_EXPECT_EQ(test,
++				FIELD_GET(CS42L84_CCM_CTL3_REFCLK_DIV,
++					  priv->regs[CS42L84_CCM_CTL3]),
++				clk->refclk_div);
++	}
+ 	cs42l84_test_clear_log(priv);
+ }
+ 
+diff --git a/sound/soc/codecs/cs42l84.c b/sound/soc/codecs/cs42l84.c
+index d9a6285d0..2ca717e44 100644
+--- a/sound/soc/codecs/cs42l84.c
++++ b/sound/soc/codecs/cs42l84.c
+@@ -701,7 +701,7 @@ struct cs42l84_pll_params {
+ static const struct cs42l84_pll_params pll_ratio_table[] = {
+ 	{  2822400, 1, 0, 0x40, 0x000000, 0x03, 0x10, 11289600},
+ 	{  3072000, 1, 0, 0x40, 0x000000, 0x03, 0x10, 12288000},
+-	{  5644800, 1, 0, 0x40, 0x000000, 0x03, 0x10, 11289600},
++	{  5644800, 1, 1, 0x40, 0x000000, 0x03, 0x10, 11289600},
+ 	{  6144000, 1, 1, 0x40, 0x000000, 0x03, 0x10, 12288000},
+ 	{ 11289600, 0, 0, 0, 0, 0, 0,                 11289600},
+ 	{ 12288000, 0, 0, 0, 0, 0, 0,                 12288000},
+-- 
+2.56.1
+

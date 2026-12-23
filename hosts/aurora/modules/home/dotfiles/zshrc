@@ -1,0 +1,32 @@
+HISTFILE="$HOME/.zsh_history"
+HISTSIZE=50000
+SAVEHIST=50000
+setopt appendhistory hist_ignore_dups
+autoload -Uz compinit && compinit
+for prefix in /run/current-system/sw "$HOME/.nix-profile"; do
+  if [[ -f "$prefix/share/zsh-autosuggestions/zsh-autosuggestions.zsh" ]]; then
+    source "$prefix/share/zsh-autosuggestions/zsh-autosuggestions.zsh"
+    break
+  fi
+done
+eval "$(starship init zsh)"
+eval "$(zoxide init zsh --cmd cd)"
+source <(fzf --zsh)
+    alias ls='eza'
+    alias ll='eza -l --git'
+    alias la='eza -la --git'
+    alias lt='eza --tree'
+    alias tree='eza --tree --git-ignore --group-directories-first'
+    alias cat='bat'
+    alias lg='lazygit'
+    alias gs='git status'
+    alias gp='git push'
+    alias gl='git pull'
+    alias ..='cd ..'
+    alias ...='cd ../..'
+for prefix in /run/current-system/sw "$HOME/.nix-profile"; do
+  if [[ -f "$prefix/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh" ]]; then
+    source "$prefix/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
+    break
+  fi
+done

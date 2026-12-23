@@ -1,0 +1,56 @@
+diff --git a/arch/arm64/boot/dts/apple/t6040.dtsi b/arch/arm64/boot/dts/apple/t6040.dtsi
+index 8c581c912..339649928 100644
+--- a/arch/arm64/boot/dts/apple/t6040.dtsi
++++ b/arch/arm64/boot/dts/apple/t6040.dtsi
+@@ -716,6 +716,8 @@ &pmc {
+  */
+ &clpc {
+ 	apple,ane-cpu-opp = <&t6040_p1_opp_3756>;
++	apple,gpu-busy-memory-states = <0 2 4 5>, <0 0 0 2>;
++	apple,gpu-busy-permille = <160 500 800>;
+ };
+ 
+ #include "t6040-pmgr.dtsi"
+diff --git a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+index 777ec2450..8cddad338 100644
+--- a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
++++ b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+@@ -3353,9 +3353,12 @@ &bluetooth0 {
+ 	wake-gpios = <&pinctrl 40 GPIO_ACTIVE_HIGH>;
+ };
+ 
+-/* macOS offers High Power mode on 14- and 16-inch M4 Pro MacBook Pros */
++/* 14- and 16-inch M4 Pro MacBook Pros support High Power mode and Low Power SMC notice */
+ &clpc {
+ 	apple,high-power-mode;
++	apple,low-power-smc-notice;
++	apple,low-power-gpu-cap;
++	apple,power-key-id = "PHPC";
+ };
+ 
+ /*
+diff --git a/drivers/soc/apple/clpc-test.c b/drivers/soc/apple/clpc-test.c
+index d9075643e..cbefcd5c8 100644
+--- a/drivers/soc/apple/clpc-test.c
++++ b/drivers/soc/apple/clpc-test.c
+@@ -185,7 +185,7 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6041.gpu_demand);
+ 	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6041.gpu_input);
+ 	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6041.idle_on_time);
+-	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6040.idle_on_time);
++	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t6040.idle_on_time);
+ 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_khz, 2808000u);
+ 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.low_power_mw, 0u);
+ 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6040.low_power_khz, 0u);
+diff --git a/drivers/soc/apple/clpc.c b/drivers/soc/apple/clpc.c
+index c110f449c..90bd63832 100644
+--- a/drivers/soc/apple/clpc.c
++++ b/drivers/soc/apple/clpc.c
+@@ -4259,6 +4259,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
+ 	.ane_cluster = 2,
+ 	.ane_cluster_khz = 3756000,
+ 	.ane_cluster_machine = "apple,t6040",
++	.idle_on_time = true,
+ };
+ 
+ /*

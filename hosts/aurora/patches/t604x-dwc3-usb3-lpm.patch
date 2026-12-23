@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:25:00 +0300
+Subject: [PATCH] arm64: dts: apple: t604x: enable USB3 LPM on DWC3 controllers
+
+Mark dwc3_0, dwc3_1 and dwc3_2 with snps,usb3_lpm_capable so dwc3 passes
+usb3-lpm-capable to xhci-plat, setting XHCI_LPM_SUPPORT and populating
+root hub U1/U2 exit latencies from HCSPARAMS3 instead of disabling USB3
+Link Power Management on connected SuperSpeed peripherals.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/apple/t604x.dtsi | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/apple/t604x.dtsi b/arch/arm64/boot/dts/apple/t604x.dtsi
+--- a/arch/arm64/boot/dts/apple/t604x.dtsi
++++ b/arch/arm64/boot/dts/apple/t604x.dtsi
+@@ -1693,6 +1693,7 @@ dwc3_0: usb@382280000 {
+ 		resets = <&atcphy0>;
+ 		phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
+ 		phy-names = "usb2-phy", "usb3-phy";
++		snps,usb3_lpm_capable;
+ 		status = "disabled";
+ 	};
+ 
+@@ -1777,6 +1778,7 @@ dwc3_1: usb@38a280000 {
+ 		resets = <&atcphy1>;
+ 		phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
+ 		phy-names = "usb2-phy", "usb3-phy";
++		snps,usb3_lpm_capable;
+ 		status = "disabled";
+ 	};
+ 
+@@ -1861,6 +1863,7 @@ dwc3_2: usb@392280000 {
+ 		resets = <&atcphy2>;
+ 		phys = <&atcphy2 PHY_TYPE_USB2>, <&atcphy2 PHY_TYPE_USB3>;
+ 		phy-names = "usb2-phy", "usb3-phy";
++		snps,usb3_lpm_capable;
+ 		status = "disabled";
+ 	};
+ 
+-- 
+2.52.0

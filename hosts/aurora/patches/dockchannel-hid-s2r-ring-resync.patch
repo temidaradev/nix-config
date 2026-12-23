@@ -1,0 +1,191 @@
+From 8d71094155c375a9f09e0de0fcecbcbbcb88585e Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:58:49 +0300
+Subject: [PATCH] HID: dockchannel-hid: resync receive ring across firmware
+ deep sleep
+
+During committed firmware deep sleep on systems with a narrowed live MTP
+DART, apple_dart_sleep_passthrough_enter() switches the MTP DART to
+pass-through while DRAM is down. If MTP writes a wake frame (such as on
+lid open) before pass-through exits, the frame does not land at the
+translated ring IOVA while the firmware advances its producer pointer,
+leaving stale or zeroed bytes at ring_read.
+
+Because dchid_ring_resync() is only armed on hibernation restore, the
+first wake doorbell hits -EPROTO (-71) in dchid_drain_ring_buf() and
+permanently wedges the receive ring, causing HOST_STATE_AWAKE, actuator,
+keyboard LEDs, and all subsequent keyboard and trackpad reports to fail
+until reboot.
+
+Arm ring_resync in .suspend_noirq before committed firmware sleep
+(matching the IRQF_NO_SUSPEND race window), clear it if the sleep did
+not commit in .resume_noirq, keep it armed while suspended, poison byte
+0 of consumed headers before advancing the consumer index so wrapped
+slots cannot alias stale headers, and retry HOST_STATE_AWAKE once if
+resync discarded its initial acknowledgment.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/hid/dockchannel-hid/dockchannel-hid.c | 85 +++++++++++++++----
+ 1 file changed, 69 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/hid/dockchannel-hid/dockchannel-hid.c b/drivers/hid/dockchannel-hid/dockchannel-hid.c
+index ef48d0d2cb..482e5dff35 100644
+--- a/drivers/hid/dockchannel-hid/dockchannel-hid.c
++++ b/drivers/hid/dockchannel-hid/dockchannel-hid.c
+@@ -263,11 +263,13 @@ struct dockchannel_hid {
+ 	dma_addr_t ring_dma;
+ 	u32 ring_read;
+ 	/*
+-	 * Set by a restore from disk: until a ring frame has been read, the
+-	 * firmware may carry on from the ring position of the boot kernel's
+-	 * session instead of the image's.
++	 * Set across firmware-driven sleep or a restore from disk: until a
++	 * ring frame has been read after resume, the firmware may have
++	 * advanced past a dropped write while the DART passed through
++	 * committed sleep, or carried on from the boot kernel's ring position.
+ 	 */
+ 	bool ring_resync;
++	bool ring_resynced;
+ 	/*
+ 	 * Armed across hibernation freeze/restore: until a valid packet header
+ 	 * is read (or the retry budget expires), tolerate short receive wakes
+@@ -2050,6 +2052,12 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
+ 		dchid_ring_copy_buf(ring, ring_size, dchid->pkt_buf, consumer, size);
+ 		dchid_dispatch(dchid, (void *)dchid->pkt_buf,
+ 			       dchid->pkt_buf + sizeof(struct dchid_hdr), false);
++		/*
++		 * Poison the consumed header length before handing the slot
++		 * back to the producer so a later skipped write over a wrapped
++		 * ring cannot alias a stale header.
++		 */
++		((u8 *)ring + DCHID_RING_HEADER_SIZE)[consumer] = 0;
+ 		consumer += size;
+ 		if (consumer >= capacity)
+ 			consumer -= capacity;
+@@ -2057,32 +2065,42 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
+ 		/* All frame reads must complete before the producer can reuse it. */
+ 		mb();
+ 		WRITE_ONCE(indices[1], consumer);
+-		WRITE_ONCE(dchid->ring_resync, false);
++		if (!READ_ONCE(dchid->suspended))
++			WRITE_ONCE(dchid->ring_resync, false);
+ 		cond_resched();
+ 	}
+ 	return 0;
+ }
+ 
+ /*
+- * The boot kernel of a resume from disk hands the running firmware to the
+- * image, but the ring indices in memory are the image's, while the firmware
+- * goes on writing from where the boot kernel's session left off. The first
+- * ring that does not add up after a restore is therefore skipped: everything
+- * up to the producer the firmware published last is dropped, and receiving
+- * goes on from there.
++ * After a firmware-driven sleep (where the narrowed MTP DART passes through
++ * committed sleep while DRAM is down) or a restore from disk, the firmware may
++ * have advanced its receive ring producer past a dropped write or from the
++ * boot kernel's position. The first ring state that does not add up after wake
++ * is therefore skipped: everything up to the producer the firmware published
++ * last is dropped, and receiving goes on from there.
+  */
+ static bool dchid_ring_resync(struct dockchannel_hid *dchid)
+ {
+ 	const u32 capacity = dchid->ring_size - DCHID_RING_HEADER_SIZE;
+ 	u32 *indices = dchid->ring;
+-	u32 producer = READ_ONCE(indices[0]);
++	u32 producer, consumer;
++	u8 hdr[sizeof(struct dchid_hdr)] = {};
+ 
+-	if (!READ_ONCE(dchid->ring_resync) || producer >= capacity ||
+-	    !IS_ALIGNED(producer, 4))
++	if (!dchid->ring || !READ_ONCE(dchid->ring_resync))
++		return false;
++	producer = READ_ONCE(indices[0]);
++	consumer = READ_ONCE(indices[1]);
++	if (producer >= capacity || !IS_ALIGNED(producer, 4))
+ 		return false;
+-	dev_dbg(dchid->dev, "receive ring resynchronised after a restore (consumer %#x read %#x producer %#x)\n",
+-		READ_ONCE(indices[1]), dchid->ring_read, producer);
++	if (dchid->ring_read < capacity)
++		dchid_ring_copy_buf(dchid->ring, dchid->ring_size, hdr,
++				    dchid->ring_read, sizeof(hdr));
++	dev_info(dchid->dev,
++		 "receive ring resynchronised (consumer %#x read %#x producer %#x hdr %*ph)\n",
++		 consumer, dchid->ring_read, producer, (int)sizeof(hdr), hdr);
+ 	WRITE_ONCE(dchid->ring_resync, false);
++	WRITE_ONCE(dchid->ring_resynced, true);
+ 	dchid->ring_read = producer;
+ 	/* As in dchid_drain_ring(): order the reads before handing space back. */
+ 	mb();
+@@ -2732,6 +2750,7 @@ static int dockchannel_hid_suspend(struct device *dev)
+ 			dev_warn(dev, "host state not set: %d\n", ret);
+ 		dchid->host_asleep = !ret;
+ 	}
++	WRITE_ONCE(dchid->ring_resynced, false);
+ 	WRITE_ONCE(dchid->suspended, true);
+ 	return 0;
+ 
+@@ -2754,8 +2773,12 @@ static int dockchannel_hid_resume(struct device *dev)
+ 	if (dchid->host_asleep) {
+ 		dchid->host_asleep = false;
+ 		ret = dchid_host_state(dchid, HOST_STATE_AWAKE);
++		if (ret == -ETIMEDOUT && READ_ONCE(dchid->ring_resynced))
++			ret = dchid_host_state(dchid, HOST_STATE_AWAKE);
+ 		if (ret)
+ 			dev_warn(dev, "host state not restored: %d\n", ret);
++		else if (dchid->use_rx_ring)
++			WRITE_ONCE(dchid->ring_resync, false);
+ 		ret = 0;
+ 	}
+ 
+@@ -2799,6 +2822,35 @@ static int dockchannel_hid_arm_rx_resync(struct device *dev)
+ 	return 0;
+ }
+ 
++/*
++ * Arm ring_resync before committed firmware sleep: while a narrowed live MTP
++ * DART passes through committed sleep with DRAM down, a wake event can advance
++ * the firmware's ring producer without landing at ring_read. Because the
++ * receive IRQ is IRQF_NO_SUSPEND, it can fire before .resume_noirq runs.
++ */
++static int dockchannel_hid_suspend_noirq(struct device *dev)
++{
++	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
++
++	if (dchid->use_rx_ring && pm_suspend_via_firmware())
++		WRITE_ONCE(dchid->ring_resync, true);
++	return 0;
++}
++
++static int dockchannel_hid_resume_noirq(struct device *dev)
++{
++	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
++
++	WRITE_ONCE(dchid->rx_resync, 0);
++	if (dchid->use_rx_ring) {
++		if (!pm_resume_via_firmware())
++			WRITE_ONCE(dchid->ring_resync, false);
++		else if (!READ_ONCE(dchid->ring_resynced))
++			WRITE_ONCE(dchid->ring_resync, true);
++	}
++	return 0;
++}
++
+ static int dockchannel_hid_clear_rx_resync(struct device *dev)
+ {
+ 	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+@@ -2809,8 +2861,9 @@ static int dockchannel_hid_clear_rx_resync(struct device *dev)
+ 
+ static const struct dev_pm_ops dockchannel_hid_pm_ops = {
+ 	.suspend = pm_sleep_ptr(dockchannel_hid_suspend),
++	.suspend_noirq = pm_sleep_ptr(dockchannel_hid_suspend_noirq),
+ 	.resume = pm_sleep_ptr(dockchannel_hid_resume),
+-	.resume_noirq = pm_sleep_ptr(dockchannel_hid_clear_rx_resync),
++	.resume_noirq = pm_sleep_ptr(dockchannel_hid_resume_noirq),
+ 	.freeze = pm_sleep_ptr(dockchannel_hid_suspend),
+ 	.freeze_noirq = pm_sleep_ptr(dockchannel_hid_arm_rx_resync),
+ 	.thaw = pm_sleep_ptr(dockchannel_hid_resume),
+-- 
+2.56.1
+

@@ -1,0 +1,147 @@
+From f941f538cf29b71db9dd1aac5ad691a5a04bca48 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:43:22 +0300
+Subject: [PATCH] soc: apple: sleep: t6040: handle stopped or reset-parked GP
+ PCIe ports on sleep/wake
+
+t6040_gp_port_stop() previously saved and tore down every mapped GP PCIe
+port unconditionally, setting gp_saved[p] = true even for ports whose
+PHY refclk and application clock were already off. In addition,
+t6040_gp_pcie_clk() unconditionally polled APCIE_PORT_STATUS_READY for
+50 ms on wake even when the saved controller PERST register had
+APCIE_PORT_PERST_OFF clear.
+
+On J614s with an empty SDXC card reader slot powered down by the PCIe
+host driver before sleep, the port keeps its PHY refclk and application
+clock enabled while controller PERST is cleared to 0. Saving and
+restoring those clocks is still required so a card inserted after wake
+can bring the port up, but polling APCIE_PORT_STATUS_READY with PERST=0
+always timed out after 50 ms and logged:
+  wake: 1 GP PCIe clock or ready poll(s) timed out
+
+Skip ports whose PHY refclk or application clock is already off in
+t6040_gp_port_stop() (matching t6041-sleep.c), and poll
+APCIE_PORT_STATUS_READY in t6040_gp_pcie_clk() only when
+APCIE_PORT_PERST_OFF was set before sleep. Add KUnit coverage for both
+t6040_gp_port_active() and t6040_gp_port_expect_ready().
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/soc/apple/sleep-t6040.h | 37 +++++++++++++++++++++++++++------
+ drivers/soc/apple/sleep-test.c  | 14 +++++++++++++
+ 2 files changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/soc/apple/sleep-t6040.h b/drivers/soc/apple/sleep-t6040.h
+index 47e845427a..4d42fcf63e 100644
+--- a/drivers/soc/apple/sleep-t6040.h
++++ b/drivers/soc/apple/sleep-t6040.h
+@@ -10,6 +10,7 @@
+ #define PS_MIN			GENMASK(19, 16)
+ #define APCIE_PORT_STATUS	0x804
+ #define APCIE_PORT_STATUS_READY	BIT(0)
++#define APCIE_PORT_PERST_OFF	BIT(0)
+ 
+ #define PS_STRIDE		8
+ #define PS_MAX_PER_GROUP	16
+@@ -1425,21 +1426,43 @@ static void t6040_atc_lower(struct t6040_sleep *s)
+ 		}
+ }
+ 
++/* A GP PCIe port is active if its PHY refclk and application clock are enabled. */
++static bool t6040_gp_port_active(u32 phy, u32 appclk)
++{
++	return (phy & APCIE_PHY_CTRL_CLK0REQ) && (appclk & APCIE_PORT_APPCLK_EN);
++}
++
++/*
++ * A GP PCIe port reports APCIE_PORT_STATUS_READY on wake only when controller
++ * PERST was deasserted before sleep (APCIE_PORT_PERST_OFF set). An empty card
++ * reader slot parked in controller reset by the PCIe host driver leaves its
++ * clocks enabled with PERST=0 and never asserts READY until reset is released.
++ */
++static bool t6040_gp_port_expect_ready(u32 perst)
++{
++	return !!(perst & APCIE_PORT_PERST_OFF);
++}
++
+ /*
+  * T8140's radio port stop, on the same t602x port block: the link into L2, the endpoint's
+  * PERST# asserted, the PHY's clocks off. The endpoint keeps its power and comes back by its
+- * host after the sleep.
++ * host after the sleep. Skip ports whose clocks are already off (such as an empty SD card
++ * reader slot powered down before sleep) so wake does not poll them for READY.
+  */
+ static void t6040_gp_port_stop(struct t6040_sleep *s, int p)
+ {
+ 	void __iomem *port = s->gp_port[p];
+ 	void __iomem *phy = s->gp_phy[p];
+-	u32 val;
++	u32 phy_val, app_val, val;
+ 
+ 	if (!port || !phy)
+ 		return;
+-	s->gp_phy_saved[p] = readl(phy);
+-	s->gp_appclk_saved[p] = readl(port + APCIE_PORT_APPCLK);
++	phy_val = readl(phy);
++	app_val = readl(port + APCIE_PORT_APPCLK);
++	if (!t6040_gp_port_active(phy_val, app_val))
++		return;
++	s->gp_phy_saved[p] = phy_val;
++	s->gp_appclk_saved[p] = app_val;
+ 	s->gp_perst_saved[p] = readl(port + APCIE_PORT_PERST);
+ 	s->gp_saved[p] = true;
+ 	writel(readl(port + APCIE_PORT_INTMSK) | APCIE_PORT_INT_LINK, port + APCIE_PORT_INTMSK);
+@@ -1574,14 +1597,16 @@ static void t6040_gp_pcie_clk(struct t6040_sleep *s)
+ 		/*
+ 		 * The stop also wrote the controller's PERST register 0, and without it the
+ 		 * port does not report ready. Put it back as it was (the endpoint's PERST# pin
+-		 * stays asserted), with the guard bit set around it.
++		 * stays asserted), with the guard bit set around it. Poll READY only when
++		 * PERST_OFF was set before sleep.
+ 		 */
+ 		writel(readl(port + APCIE_PORT_PERST_GUARD) | BIT(8),
+ 		       port + APCIE_PORT_PERST_GUARD);
+ 		writel(s->gp_perst_saved[i], port + APCIE_PORT_PERST);
+ 		writel(readl(port + APCIE_PORT_PERST_GUARD) & ~BIT(8),
+ 		       port + APCIE_PORT_PERST_GUARD);
+-		if (readl_poll_timeout_atomic(port + APCIE_PORT_STATUS, val,
++		if (t6040_gp_port_expect_ready(s->gp_perst_saved[i]) &&
++		    readl_poll_timeout_atomic(port + APCIE_PORT_STATUS, val,
+ 					      val & APCIE_PORT_STATUS_READY, 1, 50000))
+ 			timeouts++;
+ 	}
+diff --git a/drivers/soc/apple/sleep-test.c b/drivers/soc/apple/sleep-test.c
+index 6f6c749e73..36a24e5842 100644
+--- a/drivers/soc/apple/sleep-test.c
++++ b/drivers/soc/apple/sleep-test.c
+@@ -3678,6 +3678,19 @@ static void apple_sleep_test_t6040_require_enclave(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, true));
+ }
+ 
++static void apple_sleep_test_t6040_gp_port_active(struct kunit *test)
++{
++	KUNIT_EXPECT_TRUE(test, t6040_gp_port_active(APCIE_PHY_CTRL_CLK0REQ,
++						     APCIE_PORT_APPCLK_EN));
++	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(0, 0));
++	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(APCIE_PHY_CTRL_RESET, 0));
++	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(0, APCIE_PORT_APPCLK_EN));
++	KUNIT_EXPECT_FALSE(test, t6040_gp_port_active(APCIE_PHY_CTRL_CLK0REQ, 0));
++	KUNIT_EXPECT_TRUE(test, t6040_gp_port_expect_ready(APCIE_PORT_PERST_OFF));
++	KUNIT_EXPECT_FALSE(test, t6040_gp_port_expect_ready(0));
++	KUNIT_EXPECT_FALSE(test, t6040_gp_port_expect_ready(BIT(16)));
++}
++
+ static struct kunit_case apple_sleep_test_cases[] = {
+ 	KUNIT_CASE(apple_sleep_test_s2idle_state),
+ 	KUNIT_CASE(apple_sleep_test_t6031_ane),
+@@ -3737,6 +3750,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
+ 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
+ 	KUNIT_CASE(apple_sleep_test_driver_veto),
+ 	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
++	KUNIT_CASE(apple_sleep_test_t6040_gp_port_active),
+ 	{}
+ };
+ 
+-- 
+2.56.1
+

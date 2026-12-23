@@ -1,0 +1,156 @@
+From 49bb3bc9ade490b429083b31f712783e5539c554 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:37:13 +0300
+Subject: [PATCH 2/4] mmc: sdhci-pci-gli: GL9755: fix power sequencing and
+ full-reset pulse
+
+Two GL9755 power/reset bugs affect card bring-up and UHS-II detection:
+
+1. gl9755_set_power() unconditionally asserted SDHCI_VDD2_POWER_180 and
+   SDHCI_VDD2_POWER_ON even for legacy/UHS-I cards, waited only 5 ms
+   after VDD1 and 5 ms after VDD2 (too short for UHS-II PHY power-up),
+   and returned immediately on MMC_POWER_OFF after a failed UHS-II
+   detect attempt so mmc_rescan() powered the card back on before its
+   rails had discharged. Gate VDD2 on mmc_card_uhs2() as GL9767 already
+   does, use 15 ms VDD1 + 100 ms VDD2 settle times for UHS-II, and wait
+   150 ms when powering off from VDD2 so the card resets cleanly for
+   legacy/UHS-I initialisation.
+
+2. After SDHCI_RESET_ALL completes, GL9755 requires pulsing bit 24 of
+   PCI vendor config register 0x60 for 1 ms and setting bits 11 and 30
+   of PCI config register 0x64. Issue this pulse in sdhci_gl9755_reset()
+   whenever SDHCI_RESET_ALL runs.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/mmc/host/sdhci-pci-gli.c | 67 ++++++++++++++++++++++++++++----
+ 1 file changed, 59 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/mmc/host/sdhci-pci-gli.c b/drivers/mmc/host/sdhci-pci-gli.c
+index f45ef963a8..74887033b6 100644
+--- a/drivers/mmc/host/sdhci-pci-gli.c
++++ b/drivers/mmc/host/sdhci-pci-gli.c
+@@ -134,11 +134,16 @@
+ #define   PCI_GLI_9755_CFG2_L1DLY    GENMASK(28, 24)
+ #define   GLI_9755_CFG2_L1DLY_VALUE  0x1F
+ 
++#define PCI_GLI_9755_DRIVING        0x60
++#define   PCI_GLI_9755_ALL_RST        BIT(24)
++
+ #define PCI_GLI_9755_PLL            0x64
+ #define   PCI_GLI_9755_PLL_LDIV       GENMASK(9, 0)
++#define   PCI_GLI_9755_PLL_RST_11     BIT(11)
+ #define   PCI_GLI_9755_PLL_PDIV       GENMASK(14, 12)
+ #define   PCI_GLI_9755_PLL_DIR        BIT(15)
+ #define   PCI_GLI_9755_PLLSSC_STEP    GENMASK(28, 24)
++#define   PCI_GLI_9755_PLL_RST_30     BIT(30)
+ #define   PCI_GLI_9755_PLLSSC_EN      BIT(31)
+ 
+ #define PCI_GLI_9755_PLLSSC        0x68
+@@ -1056,6 +1061,8 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
+ 			     unsigned short vdd)
+ {
+ 	struct gl9755_host *gl9755 = gl9755_priv(host);
++	bool uhs2 = mmc_card_uhs2(host->mmc);
++	u8 prev_pwr = host->pwr;
+ 	u8 pwr = 0;
+ 
+ 	/*
+@@ -1072,7 +1079,8 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
+ 		pwr = sdhci_get_vdd_value(vdd);
+ 		if (!pwr)
+ 			WARN(1, "%s: Invalid vdd %#x\n", mmc_hostname(host->mmc), vdd);
+-		pwr |= SDHCI_VDD2_POWER_180;
++		if (uhs2)
++			pwr |= SDHCI_VDD2_POWER_180;
+ 	}
+ 
+ 	if (host->pwr == pwr)
+@@ -1083,18 +1091,32 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
+ 	if (pwr == 0) {
+ 		sdhci_gli_overcurrent_event_enable(host, false);
+ 		sdhci_writeb(host, 0, SDHCI_POWER_CONTROL);
++		/*
++		 * After a failed UHS-II detection attempt, let VDD1/VDD2
++		 * discharge before legacy SD initialisation powers the card
++		 * back up immediately.
++		 */
++		if (prev_pwr & SDHCI_VDD2_POWER_180)
++			msleep(150);
+ 	} else {
+ 		sdhci_gli_overcurrent_event_enable(host, false);
+ 		sdhci_writeb(host, 0, SDHCI_POWER_CONTROL);
+ 
+-		pwr |= (SDHCI_POWER_ON | SDHCI_VDD2_POWER_ON);
++		if (uhs2) {
++			pwr |= SDHCI_POWER_ON | SDHCI_VDD2_POWER_ON;
+ 
+-		sdhci_writeb(host, pwr & 0xf, SDHCI_POWER_CONTROL);
+-		/* wait stable */
+-		mdelay(5);
+-		sdhci_writeb(host, pwr, SDHCI_POWER_CONTROL);
+-		/* wait stable */
+-		mdelay(5);
++			sdhci_writeb(host, pwr & 0xf, SDHCI_POWER_CONTROL);
++			/* wait VDD1 stable before enabling VDD2 */
++			usleep_range(15000, 16000);
++			sdhci_writeb(host, pwr, SDHCI_POWER_CONTROL);
++			/* wait VDD2 stable for UHS-II PHY detect */
++			msleep(100);
++		} else {
++			pwr |= SDHCI_POWER_ON;
++			sdhci_writeb(host, pwr, SDHCI_POWER_CONTROL);
++			/* wait stable */
++			usleep_range(5000, 6000);
++		}
+ 		sdhci_gli_overcurrent_event_enable(host, true);
+ 	}
+ }
+@@ -1157,8 +1179,34 @@ static void sdhci_gli_uhs2_reset_sd_tran(struct sdhci_host *host)
+ 	}
+ }
+ 
++static void gl9755_reset_all_pulse(struct pci_dev *pdev)
++{
++	u32 val;
++
++	gl9755_wt_on(pdev);
++
++	pci_read_config_dword(pdev, PCI_GLI_9755_DRIVING, &val);
++	if (val != U32_MAX) {
++		pci_write_config_dword(pdev, PCI_GLI_9755_DRIVING,
++				       val | PCI_GLI_9755_ALL_RST);
++		mdelay(1);
++		pci_write_config_dword(pdev, PCI_GLI_9755_DRIVING,
++				       val & ~PCI_GLI_9755_ALL_RST);
++
++		pci_read_config_dword(pdev, PCI_GLI_9755_PLL, &val);
++		if (val != U32_MAX) {
++			val |= PCI_GLI_9755_PLL_RST_11 | PCI_GLI_9755_PLL_RST_30;
++			pci_write_config_dword(pdev, PCI_GLI_9755_PLL, val);
++		}
++	}
++
++	gl9755_wt_off(pdev);
++}
++
+ static void sdhci_gl9755_reset(struct sdhci_host *host, u8 mask)
+ {
++	struct sdhci_pci_slot *slot = sdhci_priv(host);
++
+ 	/* need internal clock */
+ 	if (mask & SDHCI_RESET_ALL)
+ 		sdhci_gli_enable_internal_clock(host);
+@@ -1173,6 +1221,9 @@ static void sdhci_gl9755_reset(struct sdhci_host *host, u8 mask)
+ 		host->clock = 0;
+ 
+ 	sdhci_gli_wait_software_reset_done(host, mask);
++
++	if (mask & SDHCI_RESET_ALL)
++		gl9755_reset_all_pulse(slot->chip->pdev);
+ }
+ 
+ static inline void gl9767_vhs_read(struct pci_dev *pdev)
+-- 
+2.56.1
+

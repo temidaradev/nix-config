@@ -1,0 +1,40 @@
+From 12bb5b9ee4bed50250a53ad3653625310ed08f5e Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:09:57 +0300
+Subject: [PATCH] drm/apple: extend the sink EDID retry budget after hotplug
+
+An external display processor that has been idle-powered-off, or has just
+been started after boot, can take longer than the 2.5 second EDID retry
+budget to bring its link up: the firmware answers the EDID read with no
+data while the retries run out, the connector keeps only the EDID-less
+fallback modes and the display stays at 720x480 until the next hotplug.
+
+Retry for up to 10 seconds so the native modes arrive once the link is
+ready.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/gpu/drm/apple/epic/dpavservep.h | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/epic/dpavservep.h b/drivers/gpu/drm/apple/epic/dpavservep.h
+index 9bce88a90..5144e251c 100644
+--- a/drivers/gpu/drm/apple/epic/dpavservep.h
++++ b/drivers/gpu/drm/apple/epic/dpavservep.h
+@@ -57,9 +57,11 @@ struct dcpavserv {
+ 
+ /*
+  * How often, and how far apart, an EDID read the firmware answered without
+- * data is probed again: by this path and by the T8132 external one.
++ * data is probed again: by this path and by the T8132 external one. The
++ * budget covers a cold external display processor and link bring-up after a
++ * hotplug; a shorter one gives up before the sink's EDID is readable.
+  */
+-#define DCPAVSERV_EDID_RETRIES 5
++#define DCPAVSERV_EDID_RETRIES 20
+ #define DCPAVSERV_EDID_RETRY_MS 500
+ 
+ /* The 14.7 external role: close the AV client before the sink is released. */
+-- 
+2.56.1
+

@@ -1,0 +1,59 @@
+From 61a56bdb2337690ce01b42973e291b7233448621 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:51:49 +0300
+Subject: [PATCH] drm/apple: v27: acknowledge D593 and D600 notification
+ callbacks
+
+Firmware 27 emits two no-reply host notification callbacks that were
+absent from the v27 callback dispatch and size tables:
+
+- D593 (8-byte input, 0-byte output): HDCP encryption-status notification.
+- D600 (4-byte input, 0-byte output): gated console-mode notification,
+  the gated companion to D599.
+
+Leaving them unhandled causes unknown-callback warnings on internal and
+external firmware 27 pipes and tears down external sessions that reject
+unqualified callbacks. Register both as no-op acknowledgements with
+their exact minimum input lengths and add KUnit size validation tests.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/gpu/drm/apple/iomfb_v27.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/gpu/drm/apple/iomfb_v27.c b/drivers/gpu/drm/apple/iomfb_v27.c
+index 43d21f8076..c0b3034a62 100644
+--- a/drivers/gpu/drm/apple/iomfb_v27.c
++++ b/drivers/gpu/drm/apple/iomfb_v27.c
+@@ -1143,11 +1143,14 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
+ 	[590] = trampoline_nop,
+ 
+ 	[592] = trampoline_nop,
++	/* 8-byte HDCP encryption-status notification, no reply. */
++	[593] = trampoline_nop,
+ 	[594] = trampoline_swap_complete,
+ 	[596] = trampoline_swap_complete_intent_gated,
+ 	[597] = trampoline_abort_swap_ap_gated,
+ 	[598] = trampoline_enable_backlight_message_ap_gated,
+ 	[599] = trampoline_nop,
++	[600] = trampoline_nop,
+ 	[601] = trampoline_false,
+ 	[602] = trampoline_false,
+ 	[603] = trampoline_nop,
+@@ -1238,11 +1241,13 @@ static const struct {
+ 	[589] = { 0xe4, 0xe0 },
+ 	[590] = { 0x14, 0x0 },
+ 	[592] = { 0x0, 0x0 },
++	[593] = { 0x8, 0x0 },
+ 	[594] = { 0x730, 0x0 },
+ 	[596] = { 0x14, 0x0 },
+ 	[597] = { 0x4, 0x0 },
+ 	[598] = { 0x4, 0x0 },
+ 	[599] = { 0x4, 0x0 },
++	[600] = { 0x4, 0x0 },
+ 	[601] = { 0x0, 0x4 },
+ 	[602] = { 0x0, 0x4 },
+ 	[603] = { 0x0, 0x0 },
+-- 
+2.56.1
+

@@ -1,0 +1,54 @@
+From a59b74568534e4b5ff49183013731bfa4b6e897f Mon Sep 17 00:00:00 2001
+From: temidaradev <temidaradev@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:19:14 +0300
+Subject: [PATCH] ASoC: apple: aop: add 44.1 and 88.2 kHz headphone jack
+ playback
+
+Extend the headphone jack playback stream rates from 48/96 kHz to
+44.1/48/88.2/96 kHz and lower rate_min from the 48 kHz default to 44.1 kHz.
+
+With the existing 64 BCLK/frame serializer record (divider 1, sync count
+63), set_clock_rate() derives MCLK 2.8224 MHz for 44.1 kHz and 5.6448 MHz
+for 88.2 kHz on the same `anco` clock source, matching the CS42L84 PLL
+entries.
+
+Signed-off-by: temidaradev <temidaradev@users.noreply.github.com>
+---
+ sound/soc/apple/aop_spkr.rs | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/apple/aop_spkr.rs b/sound/soc/apple/aop_spkr.rs
+index 95a84735a..7baf8d72d 100644
+--- a/sound/soc/apple/aop_spkr.rs
++++ b/sound/soc/apple/aop_spkr.rs
+@@ -109,8 +109,12 @@
+ const MCA_MCLK_FREQ: usize = 0x0c;
+ const MCA_CLKGEN_DIV: usize = 0x1c;
+ const MCA_SYNC_COUNT: usize = 0x2f;
+-/// The jack's rates: the codec and the bit clock (64 per frame) take both.
+-const JACK_RATES: u32 = bindings::SNDRV_PCM_RATE_48000 | bindings::SNDRV_PCM_RATE_96000;
++/// The jack's rates: the codec and the bit clock (64 per frame) take all four.
++const JACK_RATES: u32 = bindings::SNDRV_PCM_RATE_44100
++    | bindings::SNDRV_PCM_RATE_48000
++    | bindings::SNDRV_PCM_RATE_88200
++    | bindings::SNDRV_PCM_RATE_96000;
++const JACK_RATE_MIN: u32 = 44100;
+ const JACK_RATE_MAX: u32 = 96000;
+ 
+ #[repr(C)]
+@@ -1980,10 +1984,11 @@ fn new() -> Self {
+     }
+ }
+ 
+-/// A jack playback stream: 48 or 96 kHz (`Service::set_clock_rate`).
++/// A jack playback stream: 44.1, 48, 88.2 or 96 kHz (`Service::set_clock_rate`).
+ fn jack_out_stream(name: &'static CStr) -> bindings::snd_soc_pcm_stream {
+     bindings::snd_soc_pcm_stream {
+         rates: JACK_RATES,
++        rate_min: JACK_RATE_MIN,
+         rate_max: JACK_RATE_MAX,
+         ..stream(name, PLAYBACK_FORMATS, JACK_CHANNELS)
+     }
+-- 
+2.56.1
+

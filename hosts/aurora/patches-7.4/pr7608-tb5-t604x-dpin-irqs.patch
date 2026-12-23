@@ -1,0 +1,268 @@
+diff --git a/Documentation/devicetree/bindings/thunderbolt/apple,t8103-usb4-acio.yaml b/Documentation/devicetree/bindings/thunderbolt/apple,t8103-usb4-acio.yaml
+index 1245a73a5f..448dabf862 100644
+--- a/Documentation/devicetree/bindings/thunderbolt/apple,t8103-usb4-acio.yaml
++++ b/Documentation/devicetree/bindings/thunderbolt/apple,t8103-usb4-acio.yaml
+@@ -90,15 +90,18 @@ properties:
+     minItems: 1
+     maxItems: 4
+     description: |
+-      Type 7 SRAM parity interrupt, or interrupts of the router's DP IN
+-      adapter blocks, one per DP IN adapter:
++      Type 7 SRAM parity interrupt, interrupts of the router's DP IN
++      adapter blocks, or both:
+       a change of the HPD level the adapter receives over the tunnel, and
+       IRQ_HPD from the sink.
+ 
+   interrupt-names:
+     oneOf:
+-      - items:
++      - minItems: 1
++        items:
+           - const: sram-parity
++          - const: dpin0
++          - const: dpin1
+       - minItems: 1
+         items:
+           - const: dpin0
+@@ -323,10 +326,14 @@ allOf:
+     then:
+       properties:
+         interrupts:
+-          maxItems: 1
++          minItems: 1
++          maxItems: 3
+         interrupt-names:
++          minItems: 1
+           items:
+             - const: sram-parity
++            - const: dpin0
++            - const: dpin1
+       required:
+         - iommu@1a80000
+         - nhi@1f00000
+diff --git a/arch/arm64/boot/dts/apple/t6040-usb4.dtsi b/arch/arm64/boot/dts/apple/t6040-usb4.dtsi
+index d35010fc1d..9bc8a441ff 100644
+--- a/arch/arm64/boot/dts/apple/t6040-usb4.dtsi
++++ b/arch/arm64/boot/dts/apple/t6040-usb4.dtsi
+@@ -29,8 +29,10 @@ usb4_0_acio: cio@381ac0000 {
+ 		      <0x3 0x81100000 0x0 0x4000>;
+ 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
+ 		interrupt-parent = <&aic>;
+-		interrupts = <AIC_IRQ 1791 IRQ_TYPE_LEVEL_HIGH>;
+-		interrupt-names = "sram-parity";
++		interrupts = <AIC_IRQ 1791 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1786 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1787 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "sram-parity", "dpin0", "dpin1";
+ 		mboxes = <&usb4_0_mbox>;
+ 		resets = <&cio_reset 0>;
+ 		pinctrl-names = "lstx";
+@@ -128,8 +130,10 @@ usb4_1_acio: cio@389ac0000 {
+ 		      <0x3 0x89100000 0x0 0x4000>;
+ 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
+ 		interrupt-parent = <&aic>;
+-		interrupts = <AIC_IRQ 1839 IRQ_TYPE_LEVEL_HIGH>;
+-		interrupt-names = "sram-parity";
++		interrupts = <AIC_IRQ 1839 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1834 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1835 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "sram-parity", "dpin0", "dpin1";
+ 		mboxes = <&usb4_1_mbox>;
+ 		resets = <&cio_reset 1>;
+ 		pinctrl-names = "lstx";
+@@ -227,8 +231,10 @@ usb4_2_acio: cio@391ac0000 {
+ 		      <0x3 0x91100000 0x0 0x4000>;
+ 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
+ 		interrupt-parent = <&aic>;
+-		interrupts = <AIC_IRQ 1887 IRQ_TYPE_LEVEL_HIGH>;
+-		interrupt-names = "sram-parity";
++		interrupts = <AIC_IRQ 1887 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1882 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1883 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "sram-parity", "dpin0", "dpin1";
+ 		mboxes = <&usb4_2_mbox>;
+ 		resets = <&cio_reset 2>;
+ 		pinctrl-names = "lstx";
+diff --git a/arch/arm64/boot/dts/apple/t6041-j575c-usb4-port3.dtsi b/arch/arm64/boot/dts/apple/t6041-j575c-usb4-port3.dtsi
+index 0b43917dd6..dd62e37bda 100644
+--- a/arch/arm64/boot/dts/apple/t6041-j575c-usb4-port3.dtsi
++++ b/arch/arm64/boot/dts/apple/t6041-j575c-usb4-port3.dtsi
+@@ -42,8 +42,10 @@ usb4_3_acio: cio@399ac0000 {
+ 		      <0x3 0x99100000 0x0 0x4000>;
+ 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
+ 		interrupt-parent = <&aic>;
+-		interrupts = <AIC_IRQ 1935 IRQ_TYPE_LEVEL_HIGH>;
+-		interrupt-names = "sram-parity";
++		interrupts = <AIC_IRQ 1935 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1930 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1931 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "sram-parity", "dpin0", "dpin1";
+ 		mboxes = <&usb4_3_mbox>;
+ 		resets = <&cio_reset 3>;
+ 		pinctrl-names = "lstx";
+diff --git a/tools/asahi/run-host-tests.py b/tools/asahi/run-host-tests.py
+index 9a59c78bfd..69b5759f4c 100755
+--- a/tools/asahi/run-host-tests.py
++++ b/tools/asahi/run-host-tests.py
+@@ -1742,6 +1742,9 @@ ASAHI_TESTS = {
+                               (out() + ['--old-classifier', 'dcp'], PASS)],
+     't6031-pmp-agx-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+     't6040-calibration-tests.py': [([], PASS)],
++    't6040-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
++        + mutations('--mutation', ('drop-dpin-irqs', 'swap-dpin-irqs'),
++                    out('--output') + ['--dtc', '{dtc}']),
+     # 403bd959de38 skips GP PCIe save/stop/restore when apcie_sys_gp is auto-clock-gated (ACTUAL 4).
+     't6041-sleep-apcie-auto-tests.py': [([], PASS),
+                                         (['--ref', '403bd959de3818734301c445d1b524a853caa348'], KILL)]
+diff --git a/tools/asahi/t6040-dp-tunnel-dt-tests.py b/tools/asahi/t6040-dp-tunnel-dt-tests.py
+new file mode 100755
+index 0000000000..361140aa2f
+--- /dev/null
++++ b/tools/asahi/t6040-dp-tunnel-dt-tests.py
+@@ -0,0 +1,146 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""Verify T6040/T6041 USB4 router DP IN interrupt wiring in compiled DTBs."""
++
++import argparse
++from pathlib import Path
++import subprocess
++import sys
++
++ROOT = Path(__file__).resolve().parents[2]
++BOARDS = {
++    "t6040-j614s": 3,
++    "t6040-j616s": 3,
++    "t6040-j773s": 3,
++    "t6041-j614c": 3,
++    "t6041-j616c": 3,
++    "t6041-j575c": 4,
++}
++
++# (sram-parity, dpin0, dpin1) AIC IRQ numbers per ATC port (stride +48).
++PORT_IRQS = (
++    (1791, 1786, 1787),
++    (1839, 1834, 1835),
++    (1887, 1882, 1883),
++    (1935, 1930, 1931),
++)
++DPIN_OFFSETS = (0x390000, 0x398000)
++
++
++def read(dtb, node, prop, kind="s", default=None):
++    options = ["-d", default] if default is not None else []
++    result = subprocess.run(["fdtget", "-t", kind, *options, str(dtb), node, prop],
++                            capture_output=True, text=True)
++    assert result.returncode == 0, f"{dtb.name}: {node}/{prop}: {result.stderr.strip()}"
++    return result.stdout.split()
++
++
++def symbol(dtb, name):
++    path, = read(dtb, "/__symbols__", name)
++    return path
++
++
++def reg_base(dtb, node):
++    cells = [int(w, 16) for w in read(dtb, node, "reg", "x")]
++    return (cells[0] << 32) | cells[1]
++
++
++def check_board(dtb, nr_ports):
++    for idx in range(nr_ports):
++        router = symbol(dtb, f"usb4_{idx}_acio")
++        dpin0 = symbol(dtb, f"atc{idx}_dpin0")
++        dpin1 = symbol(dtb, f"atc{idx}_dpin1")
++
++        if idx < 3:
++            assert read(dtb, router, "status", default="okay") in (["okay"], ["ok"]), (
++                f"{dtb.name}: {router} is disabled"
++            )
++
++        assert read(dtb, router, "interrupt-names") == ["sram-parity", "dpin0", "dpin1"], (
++            f"{dtb.name}: {router} unexpected interrupt-names"
++        )
++
++        # AIC IRQ cell format on T6040/T6041: <type irq flags> (0, irq, 4).
++        irqs = tuple(int(w) for w in read(dtb, router, "interrupts", "u"))
++        expected = tuple(cell for irq in PORT_IRQS[idx] for cell in (0, irq, 4))
++        assert irqs == expected, (
++            f"{dtb.name}: {router} interrupts {irqs} != expected {expected}"
++        )
++
++        # Router dpin0/dpin1 IRQs must match the standalone inventory nodes.
++        dpin0_irqs = tuple(int(w) for w in read(dtb, dpin0, "interrupts", "u"))
++        dpin1_irqs = tuple(int(w) for w in read(dtb, dpin1, "interrupts", "u"))
++        assert irqs[3:6] == dpin0_irqs, (
++            f"{dtb.name}: {router} dpin0 IRQ {irqs[3:6]} != {dpin0} {dpin0_irqs}"
++        )
++        assert irqs[6:9] == dpin1_irqs, (
++            f"{dtb.name}: {router} dpin1 IRQ {irqs[6:9]} != {dpin1} {dpin1_irqs}"
++        )
++
++        # Router rc + 0x390000 / 0x398000 must land on atcN_dpin0 / atcN_dpin1.
++        rc_base = reg_base(dtb, router)
++        assert rc_base + DPIN_OFFSETS[0] == reg_base(dtb, dpin0), (
++            f"{dtb.name}: {router} rc + {DPIN_OFFSETS[0]:#x} != {dpin0}"
++        )
++        assert rc_base + DPIN_OFFSETS[1] == reg_base(dtb, dpin1), (
++            f"{dtb.name}: {router} rc + {DPIN_OFFSETS[1]:#x} != {dpin1}"
++        )
++
++
++def compile_dtb(dtc, output, board, mutation):
++    source = ROOT / "arch/arm64/boot/dts/apple" / f"{board}.dts"
++    suffix = f"-{mutation}" if mutation else ""
++    dtb = output / f"{board}{suffix}.dtb"
++    text = subprocess.check_output([
++        "cpp", "-nostdinc", "-undef", "-D__DTS__",
++        "-I", str(ROOT / "scripts/dtc/include-prefixes"),
++        "-x", "assembler-with-cpp", str(source),
++    ]).decode("utf-8")
++
++    if mutation and board == "t6040-j614s":
++        if mutation == "drop-dpin-irqs":
++            text += (
++                "\n&usb4_0_acio {\n"
++                "\tinterrupts = <0 1791 4>;\n"
++                "\tinterrupt-names = \"sram-parity\";\n"
++                "};\n"
++            )
++        elif mutation == "swap-dpin-irqs":
++            text += (
++                "\n&usb4_0_acio {\n"
++                "\tinterrupts = <0 1791 4>, <0 1787 4>, <0 1786 4>;\n"
++                "\tinterrupt-names = \"sram-parity\", \"dpin0\", \"dpin1\";\n"
++                "};\n"
++            )
++        else:
++            raise AssertionError(f"unknown mutation: {mutation}")
++
++    subprocess.run(
++        [dtc, "-@", "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb)],
++        input=text.encode("utf-8"),
++        check=True,
++    )
++    return dtb
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--dtc", required=True)
++    parser.add_argument("--output", required=True, type=Path)
++    parser.add_argument("--mutation", choices=("drop-dpin-irqs", "swap-dpin-irqs"))
++    args = parser.parse_args()
++    args.output.mkdir(parents=True, exist_ok=True)
++
++    for board, nr_ports in BOARDS.items():
++        dtb = compile_dtb(args.dtc, args.output, board, args.mutation)
++        check_board(dtb, nr_ports)
++        print(f"{board}: {nr_ports} USB4 routers have sram-parity + dpin0/dpin1 IRQs",
++              flush=True)
++
++
++if __name__ == "__main__":
++    try:
++        main()
++    except AssertionError as exc:
++        print(f"Assertion failed: {exc}", file=sys.stderr)
++        raise SystemExit(1)

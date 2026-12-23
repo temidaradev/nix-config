@@ -1,0 +1,460 @@
+diff --git a/drivers/media/platform/apple/avd/avd-backend-queue.c b/drivers/media/platform/apple/avd/avd-backend-queue.c
+index d18eea6758..b3a82de6d3 100644
+--- a/drivers/media/platform/apple/avd/avd-backend-queue.c
++++ b/drivers/media/platform/apple/avd/avd-backend-queue.c
+@@ -386,8 +386,10 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
+ 	writel_relaxed(kick, d + D_KICK);
+ 	writel_relaxed(0, d + D_STATUS);
+ 	writel_relaxed(0, d + D_CTAG);
+-	writel_relaxed(AVDQ_FLAG_SRAM | (q->vp_done && ctx->coded_fmt_desc->ops->vp_done ?
+-				AVDQ_FLAG_VP_DONE : 0), d + D_FLAGS);
++	writel_relaxed(AVDQ_FLAG_SRAM |
++		       (q->vp_done && ctx->coded_fmt_desc->ops->vp_done &&
++			!f->skip_vp_done ? AVDQ_FLAG_VP_DONE : 0),
++		       d + D_FLAGS);
+ 	writel_relaxed(extra, d + D_PP_EXTRA);
+ 	writel_relaxed(extra ? cont : 0, d + D_PP_CONT);
+ 	writel_relaxed(0, d + D_RSVD0);
+@@ -535,3 +537,45 @@ void avd_qfw_select(struct avd_dev *avd)
+ 		dev_info(avd->dev, "using %s transport (%u frames in flight)\n",
+ 			 avd->backend->name, avd->backend->max_inflight(avd));
+ }
++
++#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVD_KUNIT_TEST)
++int avd_qfw_kunit_submit_flags(struct avd_dev *avd, struct avd_frame *f,
++			       bool qfw_vp_done, u32 *flags_out)
++{
++	struct avd_qfw *q;
++	void *sram, *mbox;
++	int ret;
++
++	sram = kzalloc(0x10000, GFP_KERNEL);
++	mbox = kzalloc(0x100, GFP_KERNEL);
++	q = kzalloc_obj(*q, GFP_KERNEL);
++	if (!sram || !mbox || !q) {
++		kfree(q);
++		kfree(mbox);
++		kfree(sram);
++		return -ENOMEM;
++	}
++	q->sram = (__force void __iomem *)sram;
++	q->sram_size = 0x10000;
++	q->aperture = 0x01090000;
++	q->ring_off = 0;
++	q->ring_words = 0x1800;
++	q->fifo_slots = 15;
++	q->vp_done = qfw_vp_done;
++	q->usable = true;
++	writel(AVDQ_MBOX_STATUS_EMPTY, (__force void __iomem *)mbox + AVD_REG_MBOX0_STATUS);
++	avd->qfw = q;
++	avd->mbox = (__force void __iomem *)mbox;
++
++	ret = avd_qfw_submit(avd, f);
++	if (!ret && flags_out)
++		*flags_out = readl(avd_qfw_desc(q, f->idx) + D_FLAGS);
++
++	avd->qfw = NULL;
++	avd->mbox = NULL;
++	kfree(q);
++	kfree(mbox);
++	kfree(sram);
++	return ret;
++}
++#endif
+diff --git a/drivers/media/platform/apple/avd/avd-queue-internal.h b/drivers/media/platform/apple/avd/avd-queue-internal.h
+index fa73080f7f..d7791ec482 100644
+--- a/drivers/media/platform/apple/avd/avd-queue-internal.h
++++ b/drivers/media/platform/apple/avd/avd-queue-internal.h
+@@ -24,6 +24,7 @@ static inline int avd_slot_reserve(struct avd_frame *f, struct avd_ctx *ctx,
+ 	f->status = 0;
+ 	f->vp_done = false;
+ 	f->vp_retired = false;
++	f->skip_vp_done = false;
+ 	f->dst_fence = NULL;
+ 	f->prog_words = 0;
+ 	f->codec_priv = NULL;
+@@ -87,6 +88,40 @@ static inline bool avd_inbox_full(unsigned int producer, unsigned int consumer)
+ 	return ((producer + 1) & 7) == consumer;
+ }
+ 
++#define AVD_VP_OVERLAP_HOLD 4U
++
++/*
++ * Decide whether a queued frame can safely omit AVDQ_FLAG_VP_DONE.
++ * Single-frame non-pipelined playback skips the intermediate VP-done IRQ and
++ * runs ops->vp_done() on the single PP completion; pipelined, multi-stream, or
++ * recently overlapped contexts keep AVDQ_FLAG_VP_DONE armed so VP parsing
++ * continues overlapping PP reconstruction without throughput loss.
++ */
++static inline bool avd_slot_should_skip_vp_done(bool has_vp_done_cb,
++						unsigned int inflight,
++						unsigned int ready_src_bufs,
++						unsigned int *overlap_hold)
++{
++	if (!has_vp_done_cb)
++		return false;
++	if (inflight > 1 || ready_src_bufs > 1) {
++		*overlap_hold = AVD_VP_OVERLAP_HOLD;
++		return false;
++	}
++	if (*overlap_hold) {
++		(*overlap_hold)--;
++		return false;
++	}
++	return true;
++}
++
++static inline void avd_slot_note_retire_queue(unsigned int ready_src_bufs,
++					      unsigned int *overlap_hold)
++{
++	if (ready_src_bufs > 0)
++		*overlap_hold = AVD_VP_OVERLAP_HOLD;
++}
++
+ #ifdef __KERNEL__
+ struct avd_apple_reply;
+ struct avd_dev;
+diff --git a/drivers/media/platform/apple/avd/avd-queue-test.c b/drivers/media/platform/apple/avd/avd-queue-test.c
+index adec100a0f..2d527af097 100644
+--- a/drivers/media/platform/apple/avd/avd-queue-test.c
++++ b/drivers/media/platform/apple/avd/avd-queue-test.c
+@@ -848,6 +848,147 @@ static void avd_apple_complete_reply_skips_null_ctx(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, avd_apple_complete_reply(avd, &reply));
+ }
+ 
++static void avd_test_qfw_configure_stream(struct avd_dev *avd, dma_addr_t addr,
++					  u8 fifo_idx, u32 vp_slot)
++{
++}
++
++static unsigned int avd_test_qfw_vp_done_calls;
++
++static void avd_test_qfw_vp_done_cb(struct avd_ctx *ctx,
++				    struct vb2_v4l2_buffer *dst)
++{
++	avd_test_qfw_vp_done_calls++;
++}
++
++static void avd_qfw_vp_done_flag_test(struct kunit *test)
++{
++	static const struct avd_coded_fmt_ops ops = {
++		.vp_done = avd_test_qfw_vp_done_cb,
++	};
++	static const struct avd_codec_frame_ops frame_ops = {};
++	static const struct avd_coded_fmt_desc desc = {
++		.ops = &ops,
++	};
++	static const struct avd_coded_fmt_desc frame_ops_desc = {
++		.frame_ops = &frame_ops,
++	};
++	static const struct avd_variant variant = {
++		.revision = 4,
++		.fifo_slots = 15,
++		.vp_slots = { 4, 4, 1, 3 },
++		.configure_stream = avd_test_qfw_configure_stream,
++	};
++	struct avd_dev *avd;
++	struct avd_ctx *ctx;
++	struct avd_frame *f;
++	struct avd_buf *prog;
++	unsigned long lock_flags;
++	u32 *words;
++	u32 flags = 0;
++	unsigned int hold = 0;
++	unsigned int i;
++
++	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
++	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
++	prog = kunit_kzalloc(test, sizeof(*prog), GFP_KERNEL);
++	words = kunit_kcalloc(test, 4, sizeof(*words), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, avd);
++	KUNIT_ASSERT_NOT_NULL(test, ctx);
++	KUNIT_ASSERT_NOT_NULL(test, prog);
++	KUNIT_ASSERT_NOT_NULL(test, words);
++
++	spin_lock_init(&avd->queue_lock);
++	avd->variant = &variant;
++	avd->capabilities = BIT(AVD_CODEC_VP9) | BIT(AVD_CODEC_AV1);
++	ctx->dev = avd;
++	ctx->coded_fmt_desc = &desc;
++	prog->cpu = words;
++	prog->size = 4 * sizeof(*words);
++	f = &avd->frames[0];
++	f->idx = 0;
++	KUNIT_ASSERT_EQ(test, avd_slot_reserve(f, ctx, 1), 0);
++	f->prog = prog;
++	f->prog_words = 1;
++	f->fifo_iova = 0x200000000ULL;
++	f->cmd[0] = AVD_CODEC_VP9;
++
++	/* Single-frame solo submit omits AVDQ_FLAG_VP_DONE (BIT(1)). */
++	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 1, 1, &hold);
++	KUNIT_EXPECT_TRUE(test, f->skip_vp_done);
++	KUNIT_EXPECT_EQ(test, hold, 0U);
++	KUNIT_ASSERT_EQ(test, avd_qfw_kunit_submit_flags(avd, f, true, &flags), 0);
++	KUNIT_EXPECT_EQ(test, flags, (u32)BIT(0));
++
++	/*
++	 * Single-frame PP completion without AVDQ_VP_NOTIFY still runs ops->vp_done()
++	 * once before retirement, skips duplicate calls, and skips error completions.
++	 */
++	avd_test_qfw_vp_done_calls = 0;
++	f->state = AVD_FRAME_DONE;
++	f->vp_done = false;
++	f->vp_retired = false;
++	f->status = 0;
++	avd_queue_kunit_retire_vp(avd);
++	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
++	KUNIT_EXPECT_TRUE(test, f->vp_retired);
++	avd_queue_kunit_retire_vp(avd);
++	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
++
++	f->state = AVD_FRAME_SUBMITTED;
++	f->vp_done = false;
++	f->vp_retired = false;
++	f->status = 0;
++	spin_lock_irqsave(&avd->queue_lock, lock_flags);
++	KUNIT_EXPECT_TRUE(test, avd_slot_complete(f, f->tag, -EIO));
++	spin_unlock_irqrestore(&avd->queue_lock, lock_flags);
++	avd_queue_kunit_retire_vp(avd);
++	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
++	KUNIT_EXPECT_TRUE(test, f->vp_retired);
++
++	/* frame_ops codecs have no legacy ops->vp_done and must not dereference ops. */
++	ctx->coded_fmt_desc = &frame_ops_desc;
++	f->state = AVD_FRAME_DONE;
++	f->vp_done = false;
++	f->vp_retired = false;
++	f->status = 0;
++	avd_queue_kunit_retire_vp(avd);
++	KUNIT_EXPECT_EQ(test, avd_test_qfw_vp_done_calls, 1U);
++	KUNIT_EXPECT_TRUE(test, f->vp_retired);
++	ctx->coded_fmt_desc = &desc;
++
++	/* Pipelined 2-frame queued submit keeps AVDQ_FLAG_VP_DONE and arms hold. */
++	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 1, 2, &hold);
++	KUNIT_EXPECT_FALSE(test, f->skip_vp_done);
++	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
++	KUNIT_ASSERT_EQ(test, avd_qfw_kunit_submit_flags(avd, f, true, &flags), 0);
++	KUNIT_EXPECT_EQ(test, flags, (u32)(BIT(0) | BIT(1)));
++
++	/* Hold drains cleanly over AVD_VP_OVERLAP_HOLD solo frames before skipping again. */
++	for (i = 0; i < AVD_VP_OVERLAP_HOLD; i++)
++		KUNIT_EXPECT_FALSE(test, avd_slot_should_skip_vp_done(true, 1, 1, &hold));
++	KUNIT_EXPECT_EQ(test, hold, 0U);
++	KUNIT_EXPECT_TRUE(test, avd_slot_should_skip_vp_done(true, 1, 1, &hold));
++
++	/*
++	 * Contrasting 2-frame async pipeline: frame 2 arrives while frame 1 is in
++	 * flight; retire sees ready_src_bufs > 0 and arms hold so frame 2 enables
++	 * AVDQ_FLAG_VP_DONE and restores VP/PP overlap immediately.
++	 */
++	avd_slot_note_retire_queue(1, &hold);
++	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
++	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 1, 1, &hold);
++	KUNIT_EXPECT_FALSE(test, f->skip_vp_done);
++	KUNIT_ASSERT_EQ(test, avd_qfw_kunit_submit_flags(avd, f, true, &flags), 0);
++	KUNIT_EXPECT_EQ(test, flags, (u32)(BIT(0) | BIT(1)));
++
++	/* Multi-stream (inflight > 1) also keeps AVDQ_FLAG_VP_DONE armed. */
++	hold = 0;
++	f->skip_vp_done = avd_slot_should_skip_vp_done(true, 2, 1, &hold);
++	KUNIT_EXPECT_FALSE(test, f->skip_vp_done);
++	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
++}
++
+ static struct kunit_case avd_queue_cases[] = {
+ 	KUNIT_CASE(avd_slots_and_tags),
+ 	KUNIT_CASE(avd_retirement_order),
+@@ -865,6 +1006,7 @@ static struct kunit_case avd_queue_cases[] = {
+ 	KUNIT_CASE(avd_cleanup_serializes_retiring_frame),
+ 	KUNIT_CASE(avd_apple_submit_validates_fp),
+ 	KUNIT_CASE(avd_apple_complete_reply_skips_null_ctx),
++	KUNIT_CASE(avd_qfw_vp_done_flag_test),
+ 	{}
+ };
+ 
+diff --git a/drivers/media/platform/apple/avd/avd-queue.c b/drivers/media/platform/apple/avd/avd-queue.c
+index fc417a1d27..9a17047682 100644
+--- a/drivers/media/platform/apple/avd/avd-queue.c
++++ b/drivers/media/platform/apple/avd/avd-queue.c
+@@ -38,17 +38,34 @@ bool avd_backend_is_apple(const struct avd_dev *avd)
+ /* Only the CPU callback releases a probability dependency, never the IRQ. */
+ static void avd_retire_vp(struct avd_dev *avd)
+ {
++	unsigned long flags;
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
+ 		struct avd_frame *f = &avd->frames[i];
+ 		const struct avd_coded_fmt_ops *ops;
++		enum avd_frame_state state;
++		bool vp_done;
++		int status;
++
++		spin_lock_irqsave(&avd->queue_lock, flags);
++		state = f->state;
++		vp_done = f->vp_done;
++		status = f->status;
++		spin_unlock_irqrestore(&avd->queue_lock, flags);
+ 
+-		if (f->state == AVD_FRAME_FREE || !f->vp_done || f->vp_retired)
++		if (state == AVD_FRAME_FREE ||
++		    (!vp_done && state != AVD_FRAME_DONE) ||
++		    f->vp_retired)
+ 			continue;
++		if (!f->ctx || !f->ctx->coded_fmt_desc ||
++		    f->ctx->coded_fmt_desc->frame_ops) {
++			f->vp_retired = true;
++			continue;
++		}
+ 		ops = f->ctx->coded_fmt_desc->ops;
+ 		/* A reset/error must not publish partial symbol counts. */
+-		if (!f->status && ops && ops->vp_done) {
++		if (!status && !f->scheduler_held && ops && ops->vp_done) {
+ 			dma_rmb();
+ 			ops->vp_done(f->ctx, f->dst);
+ 		}
+@@ -247,8 +264,17 @@ static void avd_retire(struct avd_dev *avd)
+ 			    (avd_backend_is_apple(avd) || !ctx->coded_fmt_desc->ops)) {
+ 				if (ctx->coded_fmt_desc->frame_ops->retire)
+ 					ctx->coded_fmt_desc->frame_ops->retire(ctx, f, state);
+-			} else if (ctx->coded_fmt_desc->ops->done) {
+-				ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, state);
++			} else {
++				if (!f->vp_retired) {
++					if (!f->status && !f->scheduler_held &&
++					    ctx->coded_fmt_desc->ops->vp_done) {
++						dma_rmb();
++						ctx->coded_fmt_desc->ops->vp_done(ctx, f->dst);
++					}
++					f->vp_retired = true;
++				}
++				if (ctx->coded_fmt_desc->ops->done)
++					ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, state);
+ 			}
+ 			avd_frame_put_refs(f);
+ 			if (ctx->coded_fmt_desc->frame_ops &&
+@@ -265,6 +291,12 @@ static void avd_retire(struct avd_dev *avd)
+ 				v4l2_m2m_buf_done(f->dst, state);
+ 				v4l2_m2m_buf_done(f->src, state);
+ 			}
++			if (ctx->fh.m2m_ctx) {
++				unsigned int rdy =
++					v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx);
++
++				avd_slot_note_retire_queue(rdy, &ctx->vp_overlap_hold);
++			}
+ 			spin_lock_irqsave(&avd->queue_lock, flags);
+ 			f->ctx = NULL;
+ 			f->src = NULL;
+@@ -775,6 +807,17 @@ static void avd_queue_submit_work(struct work_struct *work)
+ 	if (READ_ONCE(avd->pm.perf_ops))
+ 		avd_pm_perf_frame_start(avd, fmt_width(ctx), fmt_height(ctx),
+ 					avd_active_inflight(avd));
++	{
++		bool has_vp_cb = !ops && ctx->coded_fmt_desc->ops &&
++				 ctx->coded_fmt_desc->ops->vp_done;
++		unsigned int ready = ctx->fh.m2m_ctx ?
++			v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx) : 0;
++
++		f->skip_vp_done = avd_slot_should_skip_vp_done(has_vp_cb,
++							       avd_active_inflight(avd),
++							       ready,
++							       &ctx->vp_overlap_hold);
++	}
+ 	ret = avd_send_frame(avd, f);
+ 	if (ret && ret != -EBUSY) {
+ 		spin_lock_irqsave(&avd->queue_lock, flags);
+@@ -950,6 +993,7 @@ void avd_queue_drain(struct avd_ctx *ctx)
+ 	    ctx->session_generation == avd->fw_generation)
+ 		avd->backend->session_stop(ctx);
+ 	ctx->session_started = false;
++	ctx->vp_overlap_hold = 0;
+ 	if (avd->compat_ctx == ctx)
+ 		avd->compat_ctx = NULL;
+ 	if (!avd->stopping)
+@@ -1044,4 +1088,11 @@ void avd_queue_cleanup(struct avd_dev *avd)
+ 	mutex_unlock(&avd->queue_mutex);
+ }
+ 
++#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVD_KUNIT_TEST)
++void avd_queue_kunit_retire_vp(struct avd_dev *avd)
++{
++	avd_retire_vp(avd);
++}
++#endif
++
+ MODULE_IMPORT_NS("DMA_BUF");
+diff --git a/drivers/media/platform/apple/avd/avd-queue.h b/drivers/media/platform/apple/avd/avd-queue.h
+index 5462bdfb7f..754e6da72b 100644
+--- a/drivers/media/platform/apple/avd/avd-queue.h
++++ b/drivers/media/platform/apple/avd/avd-queue.h
+@@ -61,6 +61,8 @@ struct avd_frame {
+ 	/* Tagged VP event and CPU codec callback, independent of PP retirement. */
+ 	bool vp_done;
+ 	bool vp_retired;
++	/* Omit AVDQ_FLAG_VP_DONE when no other frame can overlap VP with PP. */
++	bool skip_vp_done;
+ 	/* VP to PP instruction FIFO for this frame (open backends). */
+ 	dma_addr_t fifo_iova;
+ 	/*
+diff --git a/drivers/media/platform/apple/avd/avd.h b/drivers/media/platform/apple/avd/avd.h
+index 42f238eca6..dba67e2f6d 100644
+--- a/drivers/media/platform/apple/avd/avd.h
++++ b/drivers/media/platform/apple/avd/avd.h
+@@ -425,6 +425,8 @@ struct avd_ctx {
+ 	int fifo_idx;
+ 	/* Pictures of this context the queue may hold at once (0 or 1: one). */
+ 	unsigned int max_frames;
++	/* Remaining frames to keep AVDQ_FLAG_VP_DONE armed after pipelined demand. */
++	unsigned int vp_overlap_hold;
+ 	/* VP to PP FIFO for the job being built; 0 means ctx->inst. */
+ 	dma_addr_t job_fifo;
+ 	struct avd_job job;
+@@ -640,6 +642,11 @@ void avd_qfw_debug(struct avd_dev *avd, struct avd_frame *f, const char *where);
+ bool avd_backend_is_qfw(const struct avd_dev *avd);
+ bool avd_backend_is_open(const struct avd_dev *avd);
+ bool avd_qfw_has_vp_done(const struct avd_dev *avd);
++#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVD_KUNIT_TEST)
++int avd_qfw_kunit_submit_flags(struct avd_dev *avd, struct avd_frame *f,
++			       bool qfw_vp_done, u32 *flags_out);
++void avd_queue_kunit_retire_vp(struct avd_dev *avd);
++#endif
+ unsigned int avd_qfw_picture_banks(const struct avd_dev *avd, unsigned int codec);
+ int avd_backend_select(struct avd_dev *avd);
+ bool avd_mbox_pop(struct avd_dev *avd, u32 *msg);
+diff --git a/drivers/media/platform/apple/avd/tests/dispatch-test.py b/drivers/media/platform/apple/avd/tests/dispatch-test.py
+index 58a83f1af4..89e5011f91 100755
+--- a/drivers/media/platform/apple/avd/tests/dispatch-test.py
++++ b/drivers/media/platform/apple/avd/tests/dispatch-test.py
+@@ -243,7 +243,7 @@ struct format { unsigned int fourcc; const struct avd_codec_frame_ops *frame_ops
+ struct avd_ctx {
+  struct avd_dev *dev; struct { struct fake_m2m *m2m_ctx; } fh;
+  const struct format *coded_fmt_desc; struct work_struct submit_work;
+- bool draining,broken; unsigned int hw_errors,max_frames; enum avd_frame_dep next_dep;
++ bool draining,broken; unsigned int hw_errors,max_frames,vp_overlap_hold; enum avd_frame_dep next_dep;
+  bool session_started; u64 session_generation;
+  u64 fence_context, fence_seqno;
+  u32 width,height;
+@@ -277,6 +277,7 @@ static void avd_pm_enable_irq(struct avd_dev *d) { (void)d;irq_enables++; }
+ static u32 send_tags[64];static unsigned int send_count;
+ static unsigned int capacity=1;
+ static struct vb2_v4l2_buffer *v4l2_m2m_next_src_buf(struct fake_m2m *m) { return m->src; }
++static unsigned int v4l2_m2m_num_src_bufs_ready(struct fake_m2m *m) { return m->src ? 1U : 0U; }
+ static struct vb2_v4l2_buffer *v4l2_m2m_next_dst_buf(struct fake_m2m *m) { return m->dst; }
+ static struct vb2_v4l2_buffer *v4l2_m2m_src_buf_remove(struct fake_m2m *m) {
+  struct vb2_v4l2_buffer *b=m->src;m->src=NULL;return b;
+diff --git a/drivers/media/platform/apple/avd/tests/program-test.py b/drivers/media/platform/apple/avd/tests/program-test.py
+index 025c2c09b7..ca083fd2f0 100755
+--- a/drivers/media/platform/apple/avd/tests/program-test.py
++++ b/drivers/media/platform/apple/avd/tests/program-test.py
+@@ -92,7 +92,7 @@ struct avd_qfw;
+ struct avd_buf { void *cpu; dma_addr_t addr; size_t size; };
+ struct avd_frame { unsigned int idx; struct avd_buf *prog; size_t prog_words;
+                    dma_addr_t fifo_iova; u32 cmd[24], tag; unsigned long deadline; int state,status;
+-                   struct avd_ctx *ctx; };
++                   bool skip_vp_done; struct avd_ctx *ctx; };
+ struct avd_segment { u32 instructions[AVD_MAX_INST]; size_t num; };
+ struct avd_job { struct avd_segment *segments; unsigned int num, codec; size_t max, cap; bool overflow; };
+ struct avd_dev;

@@ -1,0 +1,168 @@
+diff --git a/drivers/gpu/drm/aurora/fw.rs b/drivers/gpu/drm/aurora/fw.rs
+index 87e86a8be0..b961a5ce4f 100644
+--- a/drivers/gpu/drm/aurora/fw.rs
++++ b/drivers/gpu/drm/aurora/fw.rs
+@@ -5952,6 +5952,14 @@ fn classic_read_fault_regs(&self) -> (u64, u64, bool) {
+         }
+     }
+ 
++    #[inline(always)]
++    pub(crate) fn is_sleep_paused_or_parked(&self) -> bool {
++        crate::queue::sksm_idle_shrink_deferred(
++            self.sleep_paused.load(Ordering::Acquire),
++            self.sksm_parked.load(Ordering::Acquire),
++        )
++    }
++
+     #[inline(always)]
+     fn unpause_sleep(&self) {
+         self.s2idle_paused.store(false, Ordering::Release);
+@@ -8599,6 +8607,7 @@ fn sksm_devctl_publish_ring(
+         &self, asserts_power: bool, fill: impl FnOnce(&mut [u8]) -> Result,
+     ) -> Result<(u32, u64, RtkGuard<'_>)> {
+         if !self.is_healthy() { return Err(EIO); }
++        if self.sksm_parked.load(Ordering::Acquire) { return Err(EAGAIN); }
+         let Some(rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
+         let (ctrl_st, ring) = {
+             let store = self.init_store.lock();
+@@ -8608,6 +8617,7 @@ fn sksm_devctl_publish_ring(
+         if ctrl_st.is_null() || ring.is_null() { return Err(ENODEV); }
+         let (next, posted) = {
+             let mut tx = self.sksm_tx.lock();
++            if self.sksm_parked.load(Ordering::Acquire) { return Err(EAGAIN); }
+             let prod = tx.devctl_prod & 0xff;
+             shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+             // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
+diff --git a/drivers/gpu/drm/aurora/queue.rs b/drivers/gpu/drm/aurora/queue.rs
+index 87da064ee8..4995bdc5cb 100644
+--- a/drivers/gpu/drm/aurora/queue.rs
++++ b/drivers/gpu/drm/aurora/queue.rs
+@@ -2377,6 +2377,10 @@ pub(crate) struct BulkReclaimState {
+     pub(crate) m5_install_pending: bool,
+ }
+ 
++pub(crate) const fn sksm_idle_shrink_deferred(sleep_paused: bool, sksm_parked: bool) -> bool {
++    sleep_paused || sksm_parked
++}
++
+ pub(crate) const fn sksm_bulk_reclaim_due(
+     s: BulkReclaimState,
+     now_ns: u64,
+@@ -3778,10 +3782,18 @@ fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm:
+     fn reclaim_open_bulk_take(&mut self) -> Option<KBox<ReclaimedComputeBulk>> {
+         if self.bulk.is_none() || !self.is_drained() || !self.pool_settled()
+             || !self.fw.is_healthy() || self.fw.stopped() || self.fw.is_classic_recovering()
++            || self.fw.is_sleep_paused_or_parked()
+         {
+             return None;
+         }
+         let slot = KBox::<ReclaimedComputeBulk>::new_uninit(GFP_KERNEL).ok()?;
++        let fw = self.fw.clone();
++        // Hold the kick gate across `release_freelist()` so `stage_c_drain()` waits
++        // for completion instead of stopping firmware mid-release and poisoning the ctx.
++        let _gate = fw.try_enter_kick_gate()?;
++        if fw.is_sleep_paused_or_parked() {
++            return None;
++        }
+         if self.pool_used {
+             if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+                 return None;
+@@ -3790,6 +3802,7 @@ fn reclaim_open_bulk_take(&mut self) -> Option<KBox<ReclaimedComputeBulk>> {
+             self.needs_reconfig = true;
+             self.pool_used = false;
+         }
++        drop(_gate);
+         let bulk = self.bulk.take()?;
+         let grown_pool = self.grown_pool.take();
+         self.g18_hwm = None;
+@@ -4723,13 +4736,28 @@ fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm:
+     fn reclaim_open_bulk_take(&mut self) -> Option<KBox<ReclaimedRenderBulk>> {
+         if self.bulk.is_none() || !self.is_drained() || !self.fw.is_healthy()
+             || self.fw.stopped() || self.fw.is_classic_recovering()
++            || self.fw.is_sleep_paused_or_parked()
+         {
+             return None;
+         }
+         let slot = KBox::<ReclaimedRenderBulk>::new_uninit(GFP_KERNEL).ok()?;
++        let fw = self.fw.clone();
+         // Unpublish TVB before releasing freelist/bulk so no firmware TVB-grow worker can
+-        // commit an extension concurrently.
+-        self.unpublish_tvb();
++        // commit an extension concurrently, and hold the kick gate across freelist release
++        // so `stage_c_drain()` waits instead of stopping firmware mid-release. Lock order
++        // matches `reply_tvb` and `shrink_grown_tvb_take`: `tvb_growth` -> nonblocking gate.
++        let _gate = {
++            let _growth = self.tvb_growth.lock();
++            let gate = fw.try_enter_kick_gate()?;
++            if fw.is_sleep_paused_or_parked() {
++                return None;
++            }
++            if self.tvb_published {
++                fw.unregister_tvb(self.pb_slot, self.pb_token);
++                self.tvb_published = false;
++            }
++            gate
++        };
+         if self.plan_pool_used {
+             if !self.release_freelist_if_needed() {
+                 return None;
+@@ -4738,6 +4766,7 @@ fn reclaim_open_bulk_take(&mut self) -> Option<KBox<ReclaimedRenderBulk>> {
+             self.needs_reconfig = true;
+             self.plan_pool_used = false;
+         }
++        drop(_gate);
+         let tvb_exts = {
+             let mut tg = self.tvb_growth.lock();
+             tg.grown = 0;
+@@ -14722,6 +14751,17 @@ fn run_tvb_idle_shrink(&self) {
+         self.tvb_idle_armed.store(false, Ordering::Release);
+         let pressed = self.tvb_pressure_shrink.swap(false, Ordering::AcqRel)
+             || self.ledger_pressed();
++        // Per-queue delayed work runs on the non-freezable system workqueue and
++        // can fire on deep-sleep wake before `stage_a_complete()` restarts RTKit.
++        // Back off while sleep is paused or SKSM is parked so we never touch the
++        // device-control ring or ring EP_DOORBELL (0x21) against a stopped ASC.
++        if self.fw.is_sleep_paused_or_parked() {
++            if pressed {
++                self.tvb_pressure_shrink.store(true, Ordering::Release);
++            }
++            self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
++            return;
++        }
+         // Serialize against `Queue::kick` (`prepare_kick_unlocked`) so open-queue bulk
+         // unmapping outside `self.inner` can never race a concurrent restore of the same fixed VA.
+         let Some(_kick_guard) = self.pending_kick.try_lock() else {
+@@ -14747,6 +14787,13 @@ fn run_tvb_idle_shrink(&self) {
+                 self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
+                 return;
+             };
++            if self.fw.is_sleep_paused_or_parked() {
++                if pressed {
++                    self.tvb_pressure_shrink.store(true, Ordering::Release);
++                }
++                self.arm_tvb_idle_work(TVB_SHRINK_RETRY_MS);
++                return;
++            }
+             let inner = &mut *g;
+             let open = inner.closed == Closed::Open && !inner.destroyed;
+             if !open {
+@@ -14847,6 +14894,9 @@ fn run_tvb_idle_shrink(&self) {
+                             *bulk_out = Some(reclaimed);
+                             any_shrunk = true;
+                             return;
++                        } else if sr.bulk.is_some() {
++                            bump_next(TVB_SHRINK_RETRY_MS);
++                            return;
+                         }
+                     }
+                     BulkReclaimDecision::Wait(rem_ns) => {
+@@ -16515,5 +16565,9 @@ fn test_sksm_bulk_reclaim_idle_pressure_and_guards() {
+                 BulkReclaimDecision::Skip,
+             );
+         }
++        assert!(!sksm_idle_shrink_deferred(false, false));
++        assert!(sksm_idle_shrink_deferred(true, false));
++        assert!(sksm_idle_shrink_deferred(false, true));
++        assert!(sksm_idle_shrink_deferred(true, true));
+     }
+ }

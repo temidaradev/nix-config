@@ -1,0 +1,536 @@
+From f9db5a1fe85f5f659e6989337d7deb740d3bbd48 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:54:01 +0300
+Subject: [PATCH] drm/aurora: expose SKSM power, temperature, and target
+ frequency in agx_stats
+
+Read firmware-maintained power and performance controller telemetry on
+SKSM GPUs instead of hardcoding requested_frequency_hz, power_mw, and
+temperature_raw to unsupported in agx_stats:
+
+- On 26B123 SKSM GPUs (T6040/T6041), sample the arbitrated target
+  operating point (power_cfg +0x0050, scaled by 100) and filtered GPU
+  power in mW (power_cfg +0x0a10, IEEE-754 f32 decoded in integer Rust)
+  under the power_state +0x05c4 sequence lock while the cores are
+  powered, reporting 0 Hz and 0 mW while power-gated.
+- On 26B123 SKSM GPUs, seed the host temperature generation counter at
+  priv_cluster +0xd34c0 (already pointed to by power_cfg +0x3b98) and
+  read the firmware overall maximum GPU die temperature (power_cfg
+  +0x3b64, integer degrees C, rejecting the 0x100 invalid sentinel and
+  unmatched/stale epochs via power_cfg +0x3b68).
+- On multi-cluster M5 GPUs with has_m5_policy_gpu_power(), export the
+  shared power-policy GPU power word (bundle +0x5380 +0xad4) as
+  power_mw while healthy and not suspended.
+- Add KUnit tests covering the IEEE-754 integer decoder, target
+  frequency interpolation, temperature generation handshake, and
+  AgxStatsSnapshot formatting.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/gpu/drm/aurora/aurora_core.rs   |  76 ++++++++++++
+ drivers/gpu/drm/aurora/fw.rs            | 151 +++++++++++++++++++++++-
+ drivers/gpu/drm/aurora/t6040_v26b123.rs | 133 +++++++++++++++++++++
+ 3 files changed, 357 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/aurora/aurora_core.rs b/drivers/gpu/drm/aurora/aurora_core.rs
+index a33b73be62..fd44291fae 100644
+--- a/drivers/gpu/drm/aurora/aurora_core.rs
++++ b/drivers/gpu/drm/aurora/aurora_core.rs
+@@ -7000,6 +7000,82 @@ fn write_str(&mut self, s: &str) -> core::fmt::Result {
+         eqs!(unsup.pstate_status => STATS_UNSUPPORTED);
+         eqs!(unsup.busy_status => STATS_UNSUPPORTED);
+         checks!(!unsup.util_supported);
++
++        /* Verify populated power_mw and temperature_raw formatting. */
++        let mut with_pt = snap;
++        with_pt.requested_frequency_hz = Some(1_578_000_000);
++        with_pt.power_mw = Some(14_250);
++        with_pt.temperature_raw = Some(48);
++        let mut out = FixedBuf { buf: [0; 512], len: 0 };
++        checks!(with_pt.write(&mut out).is_ok());
++        let text = core::str::from_utf8(&out.buf[..out.len]).unwrap_or("");
++        checks!(text.contains("requested_frequency_hz 1578000000\n"));
++        checks!(text.contains("power_mw 14250\n"));
++        checks!(text.contains("temperature_raw 48\n"));
++    }
++    #[test]
++    fn test_v26b123_telemetry_decoders() {
++        use t6040_v26b123::{
++            f32_bits_to_u32_round, v26b123_next_temp_gen, v26b123_target_freq_hz,
++            v26b123_temp_step, V26B123_TEMP_INVALID_SENTINEL,
++        };
++
++        /* IEEE-754 f32 -> rounded u32 mW decode without FP registers. */
++        eqs!(
++            f32_bits_to_u32_round(0x0000_0000) => Some(0),
++            f32_bits_to_u32_round(0x8000_0000) => Some(0),
++            f32_bits_to_u32_round(0x0000_0001) => Some(0),
++            f32_bits_to_u32_round(0x8000_0001) => None,
++            f32_bits_to_u32_round(0x3ef0_0000) => Some(0),
++            f32_bits_to_u32_round(0x3f00_0000) => Some(1),
++            f32_bits_to_u32_round(0x3f80_0000) => Some(1),
++            f32_bits_to_u32_round(0x42c7_cccd) => Some(100),
++            f32_bits_to_u32_round(0x447a_0000) => Some(1_000),
++            f32_bits_to_u32_round(0x4788_b800) => Some(70_000),
++            f32_bits_to_u32_round(0x4f7f_ffff) => Some(4_294_967_040),
++            f32_bits_to_u32_round(0x4f80_0000) => None,
++            f32_bits_to_u32_round(0xbf80_0000) => None,
++            f32_bits_to_u32_round(0x7f80_0000) => None,
++            f32_bits_to_u32_round(0xff80_0000) => None,
++            f32_bits_to_u32_round(0x7fc0_0000) => None,
++        );
++
++        /* Arbitrated target operating point (hundredths of a pstate) -> Hz. */
++        let mhz = [0, 338, 618, 796, 924, 1056, 1188, 1296, 1398, 1488, 1578];
++        eqs!(
++            v26b123_target_freq_hz(0, &mhz) => Some(0),
++            v26b123_target_freq_hz(50, &mhz) => Some(169_000_000),
++            v26b123_target_freq_hz(100, &mhz) => Some(338_000_000),
++            v26b123_target_freq_hz(150, &mhz) => Some(478_000_000),
++            v26b123_target_freq_hz(525, &mhz) => Some(1_089_000_000),
++            v26b123_target_freq_hz(1000, &mhz) => Some(1_578_000_000),
++            v26b123_target_freq_hz(1001, &mhz) => None,
++            v26b123_target_freq_hz(u32::MAX, &mhz) => None,
++            v26b123_target_freq_hz(100, &[0]) => None,
++            v26b123_target_freq_hz(100, &[0, 0]) => None,
++        );
++
++        /* Temperature generation handshake and epoch freshness. */
++        eqs!(
++            v26b123_next_temp_gen(0) => 1,
++            v26b123_next_temp_gen(1) => 2,
++            v26b123_next_temp_gen(u32::MAX) => 1,
++            v26b123_temp_step(45, 0, 0, 0) => (None, Some(1), 0),
++            v26b123_temp_step(45, 1, 0, 0) => (None, None, 0),
++            v26b123_temp_step(45, 1, 1, 0) => (Some(45), Some(2), 1),
++            /* Back-to-back read before firmware echoes gen 2 keeps same-epoch value. */
++            v26b123_temp_step(45, 2, 1, 1) => (Some(45), None, 1),
++            /* New power epoch with cleared epoch_gen rejects stale prior-epoch gen 1. */
++            v26b123_temp_step(45, 2, 1, 0) => (None, None, 0),
++            /* Invalid sentinel and out-of-range values fail closed but still advance gen. */
++            v26b123_temp_step(V26B123_TEMP_INVALID_SENTINEL, 2, 2, 1) => (None, Some(3), 0),
++            v26b123_temp_step(0, 3, 3, 0) => (None, Some(4), 0),
++            v26b123_temp_step(-5, 4, 4, 0) => (None, Some(5), 0),
++            v26b123_temp_step(201, 5, 5, 0) => (None, Some(6), 0),
++            /* Wraparound across u32::MAX skips 0. */
++            v26b123_temp_step(52, u32::MAX, u32::MAX, 0) => (Some(52), Some(1), u32::MAX),
++            v26b123_temp_step(52, 1, u32::MAX, u32::MAX) => (Some(52), None, u32::MAX),
++        );
+     }
+     #[test]
+     fn test_m5_compute_record_ticks() {
+diff --git a/drivers/gpu/drm/aurora/fw.rs b/drivers/gpu/drm/aurora/fw.rs
+index 04f361b824..f2b67295da 100644
+--- a/drivers/gpu/drm/aurora/fw.rs
++++ b/drivers/gpu/drm/aurora/fw.rs
+@@ -3890,6 +3890,8 @@ pub(crate) struct AgxStatsSnapshot {
+     pub(crate) achieved_frequency_hz: u64,
+     pub(crate) busy_status: u32,
+     pub(crate) busy_ns: u64,
++    pub(crate) power_mw: Option<u32>,
++    pub(crate) temperature_raw: Option<u32>,
+     pub(crate) util_supported: bool,
+     pub(crate) util_samples: u64,
+     pub(crate) util_host_ns: u64,
+@@ -3934,8 +3936,16 @@ pub(crate) fn write<W: core::fmt::Write>(&self, w: &mut W) -> core::fmt::Result
+         } else {
+             writeln!(w, "busy_ns unsupported")?;
+         }
+-        writeln!(w, "power_mw unsupported")?;
+-        writeln!(w, "temperature_raw unsupported")?;
++        if let Some(mw) = self.power_mw {
++            writeln!(w, "power_mw {}", mw)?;
++        } else {
++            writeln!(w, "power_mw unsupported")?;
++        }
++        if let Some(raw) = self.temperature_raw {
++            writeln!(w, "temperature_raw {}", raw)?;
++        } else {
++            writeln!(w, "temperature_raw unsupported")?;
++        }
+         writeln!(
+             w,
+             "utilisation_source {}",
+@@ -4122,6 +4132,8 @@ pub(crate) fn snapshot(&self, now_ns: u64, pstate_view: u32, mhz: &[u32]) -> Agx
+                 achieved_frequency_hz: 0,
+                 busy_status: STATS_UNSUPPORTED,
+                 busy_ns: 0,
++                power_mw: None,
++                temperature_raw: None,
+                 util_supported: false,
+                 util_samples: 0,
+                 util_host_ns: 0,
+@@ -4169,6 +4181,8 @@ pub(crate) fn snapshot(&self, now_ns: u64, pstate_view: u32, mhz: &[u32]) -> Agx
+                 STATS_UNSUPPORTED
+             },
+             busy_ns: self.busy_ns,
++            power_mw: None,
++            temperature_raw: None,
+             util_supported: true,
+             util_samples,
+             util_host_ns: self.util_host_ns,
+@@ -4248,6 +4262,8 @@ pub(crate) struct Firmware {
+     pstate: FwPstate,
+     #[pin]
+     agx_stats: SpinLockIrq<KBox<AgxStats>>,
++    v26_temp_epoch_gen: AtomicU32,
++    v26_temp_need_bump: AtomicBool,
+     priv_cpu_ptr: AtomicU64,
+     priv_gpu_va: AtomicU64,
+     classic_sched_ctx_va: AtomicU64,
+@@ -4918,6 +4934,8 @@ pub(crate) fn boot(
+                 opp_mhz_len: AtomicU32::new(0),
+                 pstate: FwPstate::new(),
+                 agx_stats <- new_spinlock_irq!(agx_stats_init),
++                v26_temp_epoch_gen: AtomicU32::new(0),
++                v26_temp_need_bump: AtomicBool::new(false),
+                 priv_cpu_ptr: AtomicU64::new(0),
+                 priv_gpu_va: AtomicU64::new(0), classic_sched_ctx_va: AtomicU64::new(0),
+                 sksm_zero_cpu: AtomicU64::new(0), sksm_csched_va: AtomicU64::new(0), sksm_qos,
+@@ -5306,6 +5324,7 @@ struct V26PopulateScratch {
+             let priv_buf = data.priv_cluster.as_mut_slice();
+             put_u32(priv_buf, v26::STATUS_A_OFF + 0x04, 1);
+             put_u32(priv_buf, v26::STATUS_B_OFF + 0x04, 1);
++            put_u32(priv_buf, v26::CONFIG_TEMP_GEN_OFF, 1);
+             put_u64(priv_buf, v26::STATUS_B_OFF + v26::STATUS_B_FWCTL_STATE_OFF, data.fwctl.gpu_va);
+             put_u64(
+                 priv_buf, v26::STATUS_B_OFF + v26::STATUS_B_FWCTL_RING_OFF,
+@@ -6055,6 +6074,8 @@ fn reset_statistics(&self) {
+         self.pstate.view.store(v, Ordering::Release);
+         st.invalidate();
+         self.last_report_drain_ns.store(0, Ordering::Relaxed);
++        self.v26_temp_epoch_gen.store(0, Ordering::Release);
++        self.v26_temp_need_bump.store(true, Ordering::Release);
+     }
+ 
+     fn start_sksm_eps(rtk: *mut bindings::apple_rtkit) -> Result {
+@@ -6155,6 +6176,9 @@ fn boot_sksm(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
+             owned.data.sec_event_state, &self.sec_trace_state_ptr, &self.sec_stats_state_ptr,
+         );
+         self.reset_statistics();
++        if self.spec.is_sksm_v26b123() {
++            self.v26_temp_need_bump.store(false, Ordering::Release);
++        }
+         *self.init_store.lock() = Some(owned);
+         self.uat.sync_and_mirror();
+         self.sksm_postboot_hw_setup();
+@@ -6809,6 +6833,8 @@ fn observe_stats_power(&self) -> u32 {
+         let powered = live != 0;
+         let prev = self.pstate.powered.swap(powered, Ordering::AcqRel);
+         if prev == powered { return live; }
++        self.v26_temp_epoch_gen.store(0, Ordering::Release);
++        self.v26_temp_need_bump.store(true, Ordering::Release);
+         {
+             let mut st = self.agx_stats.lock();
+             let v = st.pstate_epoch.end_epoch(!powered);
+@@ -6897,6 +6923,112 @@ unsafe fn note_stats_records(
+         }
+     }
+ 
++    fn sample_sksm_telemetry(
++        &self, mhz: &[u32], live: u32,
++    ) -> (Option<u64>, Option<u32>, Option<u32>) {
++        if self.spec.is_sksm_v26b123() {
++            if live == 0 {
++                return (Some(0), Some(0), None);
++            }
++            let store = self.init_store.lock();
++            let Some(owned) = store.as_deref() else { return (None, None, None); };
++            let Some(v26) = owned._v26.as_deref() else { return (None, None, None); };
++            if v26.power_state.cpu.is_null()
++                || v26.power_state.size < v26::V26B123_POWER_STATE_SIZE
++                || v26.power_cfg.cpu.is_null()
++                || v26.power_cfg.size < v26::V26B123_POWER_CONFIG_SIZE
++                || owned.data.priv_cluster.cpu.is_null()
++                || owned.data.priv_cluster.size < v26::CONFIG_TEMP_GEN_OFF + 4
++            {
++                return (None, None, None);
++            }
++            let mut sampled = None;
++            for _ in 0..8 {
++                // SAFETY: bounds checked above against live WC-mapped firmware objects.
++                unsafe {
++                    let seq_ptr =
++                        v26.power_state.cpu.add(v26::V26B123_POWER_STATE_SEQ_OFF).cast::<u32>();
++                    let s1 = u32::from_le(core::ptr::read_volatile(seq_ptr));
++                    if s1 == 0 {
++                        break;
++                    }
++                    if (s1 & 1) != 0 {
++                        core::hint::spin_loop();
++                        continue;
++                    }
++                    shim::dsb_ld();
++                    let target = u32::from_le(core::ptr::read_volatile(
++                        v26.power_cfg.cpu.add(v26::V26B123_POWER_CFG_TARGET_OFF).cast::<u32>(),
++                    ));
++                    let pwr_bits = u32::from_le(core::ptr::read_volatile(
++                        v26.power_cfg
++                            .cpu
++                            .add(v26::V26B123_POWER_CFG_FILTERED_POWER_OFF)
++                            .cast::<u32>(),
++                    ));
++                    shim::dsb_ld();
++                    let s2 = u32::from_le(core::ptr::read_volatile(seq_ptr));
++                    if s1 == s2 {
++                        sampled = Some((target, pwr_bits));
++                        break;
++                    }
++                }
++            }
++            let requested_hz =
++                sampled.and_then(|(target, _)| v26::v26b123_target_freq_hz(target, mhz));
++            let power_mw = sampled
++                .and_then(|(_, bits)| v26::f32_bits_to_u32_round(bits))
++                .filter(|&mw| mw <= v26::V26B123_MAX_SANE_POWER_MW);
++            // SAFETY: bounds checked above against live WC-mapped `priv_cluster` and `power_cfg`.
++            let temp_raw = unsafe {
++                let gen_ptr =
++                    owned.data.priv_cluster.cpu.add(v26::CONFIG_TEMP_GEN_OFF).cast::<u32>();
++                let req_gen = u32::from_le(core::ptr::read_volatile(gen_ptr));
++                let fw_gen = u32::from_le(core::ptr::read_volatile(
++                    v26.power_cfg.cpu.add(v26::V26B123_POWER_CFG_TEMP_GEN_OFF).cast::<u32>(),
++                ));
++                if self.v26_temp_need_bump.swap(false, Ordering::AcqRel) {
++                    if req_gen == 0 || req_gen == fw_gen {
++                        let next = v26::v26b123_next_temp_gen(fw_gen);
++                        core::ptr::write_volatile(gen_ptr, next.to_le());
++                        shim::dsb_sy();
++                    }
++                    None
++                } else {
++                    shim::dsb_ld();
++                    let temp_c = i32::from_le(core::ptr::read_volatile(
++                        v26.power_cfg.cpu.add(v26::V26B123_POWER_CFG_TEMP_MAX_OFF).cast::<i32>(),
++                    ));
++                    let epoch_gen = self.v26_temp_epoch_gen.load(Ordering::Acquire);
++                    let (raw, next_req, next_epoch) =
++                        v26::v26b123_temp_step(temp_c, req_gen, fw_gen, epoch_gen);
++                    self.v26_temp_epoch_gen.store(next_epoch, Ordering::Release);
++                    if let Some(next) = next_req {
++                        core::ptr::write_volatile(gen_ptr, next.to_le());
++                        shim::dsb_sy();
++                    }
++                    raw
++                }
++            };
++            return (requested_hz, power_mw, temp_raw);
++        }
++        if self.spec.is_m5_family() && !self.spec.is_g17p_silicon() && !self.spec.is_j813_forms() {
++            let store = self.init_store.lock();
++            let Some(owned) = store.as_deref() else { return (None, None, None); };
++            let off = M5_BUNDLE_POLICY_OFF + M5_POLICY_GPU_POWER;
++            if !owned.data.bundle.cpu.is_null() && owned.data.bundle.size >= off + 4 {
++                // SAFETY: `bundle` is a live coherent mapping with `off + 4 <= size`.
++                let mw = unsafe {
++                    u32::from_le(core::ptr::read_volatile(
++                        owned.data.bundle.cpu.add(off).cast::<u32>(),
++                    ))
++                };
++                return (None, Some(mw), None);
++            }
++        }
++        (None, None, None)
++    }
++
+     pub(crate) fn agx_stats_snapshot(&self) -> AgxStatsSnapshot {
+         let (mhz, len) = self.copy_state_mhz();
+         let now_ns = crate::fence::now_ns();
+@@ -6921,7 +7053,18 @@ pub(crate) fn agx_stats_snapshot(&self) -> AgxStatsSnapshot {
+                         power.ready.then_some(power.effective)
+                     })
+                     .flatten();
+-                return self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
++                let mut snap =
++                    self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
++                if !self.spec.is_classic() {
++                    let (req_hz, power_mw, temp_raw) =
++                        self.sample_sksm_telemetry(&mhz[..len], live);
++                    if req_hz.is_some() {
++                        snap.requested_frequency_hz = req_hz;
++                    }
++                    snap.power_mw = power_mw;
++                    snap.temperature_raw = temp_raw;
++                }
++                return snap;
+             }
+         }
+         let pstate_view = self.pstate.view.load(Ordering::Acquire);
+@@ -12051,6 +12194,8 @@ fn stage_c_drain(&self) -> Result {
+         const DRAIN_BUDGET_MS: u32 = 3_000;
+         const DRAIN_TICK_MS: u32 = 5;
+         self.sleep_paused.store(true, Ordering::Release);
++        self.v26_temp_epoch_gen.store(0, Ordering::Release);
++        self.v26_temp_need_bump.store(true, Ordering::Release);
+         {
+             let mut st = self.agx_stats.lock();
+             let v = st.pstate_epoch.end_epoch(false);
+diff --git a/drivers/gpu/drm/aurora/t6040_v26b123.rs b/drivers/gpu/drm/aurora/t6040_v26b123.rs
+index 2e264ae4c2..d0bbb51d43 100644
+--- a/drivers/gpu/drm/aurora/t6040_v26b123.rs
++++ b/drivers/gpu/drm/aurora/t6040_v26b123.rs
+@@ -14,8 +14,17 @@
+ pub(crate) const STATUS_B_OFF: usize = 0x1_0000;
+ pub(crate) const STATUS_A_OFF: usize = 0x1_f180;
+ pub(crate) const CONFIG_OFF: usize = 0xd_3440;
++pub(crate) const CONFIG_TEMP_GEN_OFF: usize = CONFIG_OFF + 0x80;
+ pub(crate) const MAIN_HEADER_OFF: usize = 0x8000;
+ 
++pub(crate) const V26B123_POWER_CFG_TARGET_OFF: usize = 0x0050;
++pub(crate) const V26B123_POWER_CFG_FILTERED_POWER_OFF: usize = 0x0a10;
++pub(crate) const V26B123_POWER_CFG_TEMP_MAX_OFF: usize = 0x3b64;
++pub(crate) const V26B123_POWER_CFG_TEMP_GEN_OFF: usize = 0x3b68;
++pub(crate) const V26B123_POWER_STATE_SEQ_OFF: usize = 0x05c4;
++pub(crate) const V26B123_TEMP_INVALID_SENTINEL: i32 = 0x100;
++pub(crate) const V26B123_MAX_SANE_POWER_MW: u32 = 1_000_000;
++
+ pub(crate) const STATUS_B_RECOVERY_INFO_OFF: usize = 0x4298;
+ pub(crate) const STATUS_B_FWCTL_STATE_OFF: usize = 0x4ac0;
+ pub(crate) const STATUS_B_FWCTL_RING_OFF: usize = 0x4ac8;
+@@ -1030,12 +1039,134 @@ pub(crate) fn encode_sksm_init_buffer_manager(
+     Ok(())
+ }
+ 
++/// Advance the host temperature generation counter without landing on zero.
++pub(crate) const fn v26b123_next_temp_gen(gen: u32) -> u32 {
++    let next = gen.wrapping_add(1);
++    if next == 0 {
++        1
++    } else {
++        next
++    }
++}
++
++/// Convert IEEE-754 single-precision bits to a rounded `u32` (halfway up) without FP registers.
++/// Rejects NaN, infinities, strictly negative values, and values above `u32::MAX`.
++pub(crate) const fn f32_bits_to_u32_round(bits: u32) -> Option<u32> {
++    let sign = bits >> 31;
++    let exp = (bits >> 23) & 0xff;
++    let frac = bits & 0x7f_ffff;
++    if exp == 0xff {
++        return None;
++    }
++    if exp == 0 {
++        if sign != 0 && frac != 0 {
++            return None;
++        }
++        return Some(0);
++    }
++    if sign != 0 {
++        return None;
++    }
++    let unbiased = exp as i32 - 127;
++    if unbiased < -1 {
++        return Some(0);
++    }
++    if unbiased == -1 {
++        return Some(1);
++    }
++    if unbiased >= 32 {
++        return None;
++    }
++    let sig = (frac | 0x80_0000) as u64;
++    let val = if unbiased >= 23 {
++        sig << (unbiased - 23)
++    } else {
++        let shift = (23 - unbiased) as u32;
++        (sig + (1u64 << (shift - 1))) >> shift
++    };
++    if val > u32::MAX as u64 {
++        None
++    } else {
++        Some(val as u32)
++    }
++}
++
++/// Map a firmware arbitrated operating-point target (scaled by 100) to Hz.
++/// Exact states map directly, intermediate values linearly interpolate between
++/// adjacent table entries, and sub-state-1 values scale state 1 proportionally.
++pub(crate) fn v26b123_target_freq_hz(target: u32, mhz: &[u32]) -> Option<u64> {
++    if mhz.len() < 2 {
++        return None;
++    }
++    let max_state = (mhz.len() - 1) as u32;
++    if target > max_state.saturating_mul(100) {
++        return None;
++    }
++    if target == 0 {
++        return Some(0);
++    }
++    let lo = (target / 100) as usize;
++    let frac = u64::from(target % 100);
++    if lo == 0 {
++        let m1 = *mhz.get(1)?;
++        return (m1 != 0).then(|| u64::from(m1) * frac * 10_000);
++    }
++    let m_lo = *mhz.get(lo)?;
++    if m_lo == 0 {
++        return None;
++    }
++    if frac == 0 {
++        return Some(u64::from(m_lo) * 1_000_000);
++    }
++    let m_hi = *mhz.get(lo + 1)?;
++    if m_hi == 0 {
++        return None;
++    }
++    Some((u64::from(m_lo) * (100 - frac) + u64::from(m_hi) * frac) * 10_000)
++}
++
++/// Validate one 26B123 overall maximum die temperature handshake sample (degrees C).
++/// Returns `(temperature_raw, next_req_gen_to_write, next_epoch_gen)`.
++pub(crate) const fn v26b123_temp_step(
++    temp_c: i32,
++    req_gen: u32,
++    fw_gen: u32,
++    epoch_gen: u32,
++) -> (Option<u32>, Option<u32>, u32) {
++    if req_gen == 0 {
++        return (None, Some(1), 0);
++    }
++    if fw_gen == 0 {
++        return (None, None, 0);
++    }
++    let valid = if temp_c != V26B123_TEMP_INVALID_SENTINEL && temp_c >= 1 && temp_c <= 200 {
++        Some(temp_c as u32)
++    } else {
++        None
++    };
++    if fw_gen == req_gen {
++        let next_req = v26b123_next_temp_gen(req_gen);
++        let next_epoch = if valid.is_some() { fw_gen } else { 0 };
++        return (valid, Some(next_req), next_epoch);
++    }
++    if epoch_gen != 0 && fw_gen == epoch_gen && req_gen == v26b123_next_temp_gen(fw_gen) {
++        return (valid, None, epoch_gen);
++    }
++    (None, None, epoch_gen)
++}
++
+ const _: () = {
+     assert!(REGMAP_END == 0xfa0 && V26B123_REGISTER_MAP_SLOTS <= 64);
+     assert!(WORK_RINGS_OFF + V26B123_WORK_CHANNELS * WORK_RING_SIZE == MAIN_CONFIG_OFF);
+     assert!(MAIN_CONFIG_OFF + MAIN_CONFIG_SIZE == DEVCTL_RING_OFF);
+     assert!(DEVCTL_RING_OFF + 256 * 0x40 <= V26B123_BUNDLE_SIZE);
+     assert!(CONFIG_OFF + 0x80 <= V26B123_PRIV_CLUSTER_SIZE);
++    assert!(CONFIG_TEMP_GEN_OFF + 4 <= V26B123_PRIV_CLUSTER_SIZE);
++    assert!(V26B123_POWER_STATE_SEQ_OFF + 4 <= V26B123_POWER_STATE_SIZE);
++    assert!(V26B123_POWER_CFG_TARGET_OFF + 4 <= V26B123_POWER_CONFIG_SIZE);
++    assert!(V26B123_POWER_CFG_FILTERED_POWER_OFF + 4 <= V26B123_POWER_CONFIG_SIZE);
++    assert!(V26B123_POWER_CFG_TEMP_MAX_OFF + 4 <= V26B123_POWER_CONFIG_SIZE);
++    assert!(V26B123_POWER_CFG_TEMP_GEN_OFF + 4 <= V26B123_POWER_CONFIG_SIZE);
+     assert!(V26B123_HWDATA_SIZE <= V26B123_HWDATA_ALLOC_SIZE);
+     assert!(V26B123_POWER_CONFIG_SIZE <= V26B123_POWER_CONFIG_ALLOC_SIZE);
+     assert!(V26B123_POWER_STATE_SIZE <= V26B123_POWER_STATE_ALLOC_SIZE);
+@@ -1043,6 +1174,8 @@ pub(crate) fn encode_sksm_init_buffer_manager(
+     assert!(u32_to_f32_bits(0x0100_0001) == 0x4b80_0001);
+     assert!(u32_to_f32_bits(u32::MAX) == 0x4f80_0000);
+     assert!(neg_1000_div_u32_f32_bits(70_000) == 0xbc6a_0ea1);
++    assert!(matches!(f32_bits_to_u32_round(0x4788_b800), Some(70_000)));
++    assert!(matches!(f32_bits_to_u32_round(0x7fc0_0000), None));
+ 
+     let mut next = V26B123_MMIO_APERTURE + 0x20_0000;
+     let mut windows = T6040_REGISTER_WINDOWS.as_slice();
+-- 
+2.56.1
+

@@ -1,0 +1,21 @@
+pkgs: with pkgs; [
+  gcc
+  gnumake
+  pkg-config
+  go
+  rustc
+  cargo
+  nodejs
+  python3
+  uv
+  sqlite
+  nixfmt
+  nil
+  direnv
+  nix-direnv
+  hyperfine
+  tokei
+  typos
+  jj
+  helix
+]

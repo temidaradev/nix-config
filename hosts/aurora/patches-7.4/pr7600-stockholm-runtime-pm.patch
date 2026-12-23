@@ -1,0 +1,203 @@
+diff --git a/drivers/nfc/apple-stockholm-test.c b/drivers/nfc/apple-stockholm-test.c
+index 4f8f518bb4..b9f657b072 100644
+--- a/drivers/nfc/apple-stockholm-test.c
++++ b/drivers/nfc/apple-stockholm-test.c
+@@ -242,6 +242,23 @@ static void stockholm_test_irq_base(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, stockholm_irq_base(true, true, 0x1b0, 0xa0), 0xa0);
+ }
+ 
++/* Runtime PM wiring and parked-state callbacks do not touch hardware. */
++static void stockholm_test_runtime_pm(struct kunit *test)
++{
++	struct device dev = {};
++	struct stockholm st = { .powered = false };
++
++	dev_set_drvdata(&dev, &st);
++	KUNIT_EXPECT_PTR_EQ(test, (void *)stockholm_driver.remove,
++			    (void *)stockholm_remove);
++	KUNIT_EXPECT_PTR_EQ(test, (void *)stockholm_driver.driver.pm,
++			    (void *)pm_ptr(&stockholm_pm_ops));
++	KUNIT_EXPECT_EQ(test, stockholm_runtime_suspend(&dev), 0);
++	KUNIT_EXPECT_FALSE(test, st.powered);
++	KUNIT_EXPECT_EQ(test, stockholm_runtime_resume(&dev), 0);
++	KUNIT_EXPECT_FALSE(test, st.powered);
++}
++
+ static struct kunit_case stockholm_test_cases[] = {
+ 	KUNIT_CASE(stockholm_test_reset),
+ 	KUNIT_CASE(stockholm_test_reset_errors),
+@@ -254,6 +271,7 @@ static struct kunit_case stockholm_test_cases[] = {
+ 	KUNIT_CASE(stockholm_test_se_nfcee),
+ 	KUNIT_CASE(stockholm_test_follower_id),
+ 	KUNIT_CASE(stockholm_test_irq_base),
++	KUNIT_CASE(stockholm_test_runtime_pm),
+ 	{}
+ };
+ 
+diff --git a/drivers/nfc/apple-stockholm.c b/drivers/nfc/apple-stockholm.c
+index c015e1bf8c..8c7acd1074 100644
+--- a/drivers/nfc/apple-stockholm.c
++++ b/drivers/nfc/apple-stockholm.c
+@@ -30,6 +30,8 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
++#include <linux/pm.h>
++#include <linux/pm_runtime.h>
+ #include <linux/property.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -115,6 +117,7 @@ struct stockholm {
+ 	struct gpio_desc *enable_gpio;
+ 	int data_irq;
+ 	int error_irq;
++	bool powered;
+ 
+ 	/* Serialises FIFO access and the awaited-response state below. */
+ 	struct mutex io_lock;
+@@ -186,6 +189,7 @@ static int stockholm_power_on(struct stockholm *st)
+ 	if (ret)
+ 		return ret;
+ 
++	st->powered = true;
+ 	usleep_range(delay, delay + delay / 10);
+ 	ret = stockholm_standby_off(st);
+ 	if (ret)
+@@ -202,7 +206,11 @@ static int stockholm_park(struct stockholm *st)
+ 	if (ret)
+ 		dev_dbg(&st->sdev->dev, "standby disable failed: %d\n", ret);
+ 
+-	return gpiod_direction_output(st->enable_gpio, 0);
++	ret = gpiod_direction_output(st->enable_gpio, 0);
++	if (!ret)
++		st->powered = false;
++
++	return ret;
+ }
+ 
+ static void stockholm_tap_push(struct stockholm *st, const u8 *pkt, u16 len)
+@@ -1110,8 +1118,10 @@ static int stockholm_se_apdus_run(struct stockholm_se_run *run)
+ static void stockholm_se_run(struct stockholm_se_run *run, bool apdus)
+ {
+ 	struct stockholm *st = run->st;
++	struct device *dev = &st->sdev->dev;
+ 	struct stockholm_ident id = {};
+ 	struct stockholm_tap *tap;
++	bool rpm_held = false;
+ 	int ret, err;
+ 
+ 	tap = kzalloc_obj(*tap);
+@@ -1127,6 +1137,11 @@ static void stockholm_se_run(struct stockholm_se_run *run, bool apdus)
+ 	st->tap = tap;
+ 	spin_unlock(&st->tap_lock);
+ 
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		goto park;
++	rpm_held = true;
++
+ 	ret = stockholm_power_on(st);
+ 	if (!ret)
+ 		ret = stockholm_check_follower(st);
+@@ -1154,9 +1169,11 @@ static void stockholm_se_run(struct stockholm_se_run *run, bool apdus)
+ 	disable_irq(st->error_irq);
+ 
+ park:
+-	err = stockholm_park(st);
++	err = st->powered ? stockholm_park(st) : 0;
+ 	if (err && !ret)
+ 		ret = err;
++	if (rpm_held)
++		pm_runtime_put_sync(dev);
+ 
+ 	spin_lock(&st->tap_lock);
+ 	if (tap->dropped)
+@@ -1304,6 +1321,7 @@ static int stockholm_probe(struct spmi_device *sdev)
+ 		return -ENOMEM;
+ 
+ 	st->sdev = sdev;
++	dev_set_drvdata(dev, st);
+ 	st->model = device_get_match_data(dev);
+ 	if (!st->model)
+ 		return -ENODEV;
+@@ -1331,10 +1349,14 @@ static int stockholm_probe(struct spmi_device *sdev)
+ 		err = stockholm_park(st);
+ 		if (err)
+ 			return dev_err_probe(dev, err, "failed to park VEN low\n");
+-		if (!ret)
+-			dev_info(dev, "follower %#04x present, no interrupt path; parked off\n",
+-				 st->follower_id);
+-		return ret;
++		if (ret)
++			return ret;
++		dev_info(dev, "follower %#04x present, no interrupt path; parked off\n",
++			 st->follower_id);
++		device_enable_async_suspend(dev);
++		/* Release the runtime PM reference acquired by spmi_drv_probe(). */
++		pm_runtime_put_sync(dev);
++		return 0;
+ 	}
+ 
+ 	st->data_irq = stockholm_request_irq(st, "data-ready",
+@@ -1369,9 +1391,48 @@ static int stockholm_probe(struct spmi_device *sdev)
+ 		return ret;
+ 
+ 	device_enable_async_suspend(dev);
+-	return stockholm_se_debugfs_init(st);
++	ret = stockholm_se_debugfs_init(st);
++	if (ret)
++		return ret;
++
++	/* Release the runtime PM reference acquired by spmi_drv_probe(). */
++	pm_runtime_put_sync(dev);
++	return 0;
+ }
+ 
++static void stockholm_remove(struct spmi_device *sdev)
++{
++	/*
++	 * Balance the pm_runtime_put_sync() in probe so spmi_drv_remove()
++	 * sees the runtime PM reference count it expects.
++	 */
++	pm_runtime_get_noresume(&sdev->dev);
++}
++
++static int stockholm_runtime_suspend(struct device *dev)
++{
++	struct stockholm *st = dev_get_drvdata(dev);
++
++	if (!st || !st->powered)
++		return 0;
++
++	return stockholm_park(st);
++}
++
++static int stockholm_runtime_resume(struct device *dev)
++{
++	/*
++	 * Keep VEN parked low on runtime resume; the controller is only
++	 * powered during probe or an explicit debugfs Secure Element run.
++	 */
++	return 0;
++}
++
++static const struct dev_pm_ops stockholm_pm_ops = {
++	RUNTIME_PM_OPS(stockholm_runtime_suspend, stockholm_runtime_resume, NULL)
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
++};
++
+ static const struct of_device_id stockholm_of_match[] = {
+ 	{ .compatible = "apple,stockholm-nci", .data = &stockholm_model96 },
+ 	{ .compatible = "apple,t8103-stockholm-spmi", .data = &stockholm_model_b2 },
+@@ -1384,9 +1445,11 @@ MODULE_DEVICE_TABLE(of, stockholm_of_match);
+ 
+ static struct spmi_driver stockholm_driver = {
+ 	.probe = stockholm_probe,
++	.remove = stockholm_remove,
+ 	.driver = {
+ 		.name = "apple-stockholm",
+ 		.of_match_table = stockholm_of_match,
++		.pm = pm_ptr(&stockholm_pm_ops),
+ 	},
+ };
+ 

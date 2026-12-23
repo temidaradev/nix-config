@@ -1,0 +1,247 @@
+diff --git a/drivers/thermal/apple-pmp-thermal.c b/drivers/thermal/apple-pmp-thermal.c
+index 5509db76b1..00ee9ca40f 100644
+--- a/drivers/thermal/apple-pmp-thermal.c
++++ b/drivers/thermal/apple-pmp-thermal.c
+@@ -97,6 +97,7 @@ static struct {
+ 	bool owner; /* apple-soc-cpufreq's unmanaged cap is released */
+ 	bool critical_dumped;
+ 	bool ready;
++	bool setup_paused;
+ 	bool sleep_paused;
+ 	u64 sleep_paused_ns;
+ } pmp_thermal = {
+@@ -872,6 +873,7 @@ static void apple_pmp_thermal_cleanup(void)
+ 	pmp_thermal.failed_reader = NULL;
+ 	pmp_thermal.gpu_published = false;
+ 	pmp_thermal.sleep_paused_ns = 0;
++	pmp_thermal.setup_paused = false;
+ 	pmp_thermal.enabled = false;
+ 	pmp_thermal.ready = false;
+ }
+@@ -1139,10 +1141,15 @@ static void apple_pmp_thermal_setup_work(struct work_struct *work)
+ 	 * deferred platform probes. Retry only this startup dependency while
+ 	 * cpufreq keeps its unmanaged QoS ceiling and no ownership is claimed.
+ 	 */
+-	if (ret == -EPROBE_DEFER)
+-		schedule_delayed_work(&pmp_thermal.setup_work, HZ);
+-	else if (ret)
++	if (ret == -EPROBE_DEFER) {
++		if (!schedule_delayed_work(&pmp_thermal.setup_work, HZ)) {
++			guard(mutex)(&pmp_thermal.lifecycle_lock);
++			if (!pmp_thermal.ready)
++				pmp_thermal.setup_paused = true;
++		}
++	} else if (ret) {
+ 		pr_err("apple-pmp-thermal: setup failed: %d; cpufreq ownership retained\n", ret);
++	}
+ }
+ 
+ static int apple_pmp_thermal_probe(struct platform_device *pdev)
+@@ -1156,6 +1163,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
+ 		return -ENODEV;
+ 	pmp_thermal.sensors = sensors;
+ 	pmp_thermal.gpu_published = false;
++	pmp_thermal.setup_paused = false;
+ 	pmp_thermal.sleep_paused_ns = 0;
+ 	pmp_thermal.cached_error = -EAGAIN;
+ 	pmp_thermal.power_error = -EAGAIN;
+@@ -1185,7 +1193,18 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
+  */
+ static int apple_pmp_thermal_prepare(struct device *dev)
+ {
++	bool setup_pending;
++
++	/*
++	 * Stop and disable deferred setup retries before taking lifecycle_lock
++	 * so a running setup_work cannot deadlock on the same lock and a late
++	 * -EPROBE_DEFER retry cannot re-arm setup_work across sleep.
++	 */
++	setup_pending = disable_delayed_work_sync(&pmp_thermal.setup_work);
++
+ 	guard(mutex)(&pmp_thermal.lifecycle_lock);
++	if (setup_pending && !pmp_thermal.ready)
++		pmp_thermal.setup_paused = true;
+ 	if (pmp_thermal.polling)
+ 		apple_pmp_poll_stop();
+ 	if (pmp_thermal.power_polling)
+@@ -1199,11 +1218,14 @@ static int apple_pmp_thermal_prepare(struct device *dev)
+ static void apple_pmp_thermal_complete(struct device *dev)
+ {
+ 	struct apple_pmp_power_policy *p = &pmp_thermal.power;
++	bool resume_setup = false;
+ 
+ 	guard(mutex)(&pmp_thermal.lifecycle_lock);
+ 	if (!pmp_thermal.sleep_paused)
+ 		return;
+ 	pmp_thermal.sleep_paused = false;
++	resume_setup = pmp_thermal.setup_paused && !pmp_thermal.ready;
++	pmp_thermal.setup_paused = false;
+ 	scoped_guard(mutex, &pmp_thermal.lock) {
+ 		u64 now = ktime_get_ns();
+ 
+@@ -1231,6 +1253,9 @@ static void apple_pmp_thermal_complete(struct device *dev)
+ 			}
+ 		}
+ 	}
++	enable_delayed_work(&pmp_thermal.setup_work);
++	if (resume_setup)
++		schedule_delayed_work(&pmp_thermal.setup_work, 0);
+ 	if (pmp_thermal.power_polling)
+ 		queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,
+ 				   msecs_to_jiffies(APPLE_PMP_POWER_POLL_MS));
+diff --git a/tools/asahi/pmp-thermal-poll-tests.py b/tools/asahi/pmp-thermal-poll-tests.py
+index c30d27d8ed..a5b3522739 100755
+--- a/tools/asahi/pmp-thermal-poll-tests.py
++++ b/tools/asahi/pmp-thermal-poll-tests.py
+@@ -38,6 +38,7 @@ code = '\n'.join([
+     extract_fn('static void apple_pmp_poll_start('),
+     extract_fn('static void apple_pmp_poll_stop('),
+     extract_fn('static enum hrtimer_restart apple_pmp_poll_timer('),
++    extract_fn('static void apple_pmp_thermal_setup_work('),
+     prep_fn,
+     extract_fn('static void apple_pmp_thermal_complete('),
+ ])
+@@ -62,6 +63,8 @@ struct mutex { int locked; };
+ typedef struct { int locked; } spinlock_t;
+ enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
+ #define HRTIMER_MODE_REL 0
++#define HZ 100
++#define EPROBE_DEFER 517
+ #define BIT(x) (1U << (x))
+ #define APPLE_PMP_POLL_MS 5
+ #define APPLE_PMP_SLOW_POLL_MS 100
+@@ -75,6 +78,7 @@ enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
+ #define pr_info_ratelimited(...) discard(__VA_ARGS__)
+ #define pr_debug_ratelimited(...) discard(__VA_ARGS__)
+ #define pr_warn_ratelimited(...) discard(__VA_ARGS__)
++#define pr_err(...) discard(__VA_ARGS__)
+ 
+ static void discard(const char *fmt, ...) { (void)fmt; }
+ static u64 div64_u64(u64 a, u64 b) { return a / b; }
+@@ -105,6 +109,10 @@ static bool timer_active;
+ static bool poll_work_pending;
+ static unsigned long poll_work_delay;
+ static bool power_work_pending;
++static bool setup_work_pending;
++static unsigned long setup_work_delay;
++static unsigned int setup_work_disabled;
++static int mock_setup_ret;
+ static unsigned int poll_work_queued;
+ static unsigned int gpu_publishes;
+ static u64 last_gpu_ns;
+@@ -152,6 +160,7 @@ static struct {
+ 	struct mutex lifecycle_lock;
+ 	spinlock_t poll_lock;
+ 	struct workqueue_struct *poll_wq;
++	struct delayed_work setup_work;
+ 	struct apple_pmp_power_policy power;
+ 	struct delayed_work power_work;
+ 	u64 gpu_epoch;
+@@ -164,6 +173,8 @@ static struct {
+ 	bool fast_timer_armed;
+ 	bool fast_poll;
+ 	bool sleep_paused;
++	bool setup_paused;
++	bool ready;
+ 	u64 sleep_paused_ns;
+ } pmp_thermal = {
+ 	.poll_wq = &mock_poll_wq,
+@@ -207,6 +218,40 @@ static bool cancel_delayed_work_sync(struct delayed_work *dw)
+ 	return cancel_delayed_work(dw);
+ }
+ 
++static bool schedule_delayed_work(struct delayed_work *dw, unsigned long delay)
++{
++	assert(dw == &pmp_thermal.setup_work);
++	if (setup_work_disabled || setup_work_pending)
++		return false;
++	setup_work_pending = true;
++	setup_work_delay = delay;
++	return true;
++}
++
++static bool disable_delayed_work_sync(struct delayed_work *dw)
++{
++	assert(dw == &pmp_thermal.setup_work);
++	assert(!pmp_thermal.lifecycle_lock.locked);
++	bool was = setup_work_pending;
++	setup_work_pending = false;
++	setup_work_delay = 0;
++	setup_work_disabled++;
++	return was;
++}
++
++static bool enable_delayed_work(struct delayed_work *dw)
++{
++	assert(dw == &pmp_thermal.setup_work);
++	assert(setup_work_disabled > 0);
++	setup_work_disabled--;
++	return setup_work_disabled == 0;
++}
++
++static int apple_pmp_thermal_setup(void)
++{
++	return mock_setup_ret;
++}
++
+ static bool sensors_dark;
+ 
+ static int apple_pmp_sample_all(struct apple_pmp_snapshot *snapshot, long *value)
+@@ -294,6 +339,11 @@ static void reset_live(bool fast)
+ 	poll_work_pending = !fast;
+ 	poll_work_delay = fast ? 0 : APPLE_PMP_SLOW_POLL_MS;
+ 	power_work_pending = true;
++	setup_work_pending = false;
++	setup_work_delay = 0;
++	setup_work_disabled = 0;
++	mock_setup_ret = 0;
++	pmp_thermal.ready = true;
+ 	poll_work_queued = 0;
+ 	gpu_publishes = 0;
+ 	last_gpu_ns = 0;
+@@ -495,6 +545,45 @@ int main(void)
+ 	apple_pmp_poll_reschedule();
+ 	assert(!poll_work_pending && poll_work_queued == 0 && timer_active && pmp_thermal.fast_timer_armed);
+ 
++	/* 4a. Pending setup_work is cancelled/disabled during sleep and rescheduled on wake. */
++	reset_live(false);
++	pmp_thermal.polling = false;
++	pmp_thermal.power_polling = false;
++	pmp_thermal.ready = false;
++	assert(schedule_delayed_work(&pmp_thermal.setup_work, HZ));
++	assert(setup_work_pending);
++	assert(apple_pmp_thermal_prepare(&dev) == 0);
++	assert(!setup_work_pending && setup_work_disabled == 1 && pmp_thermal.setup_paused);
++	assert(!schedule_delayed_work(&pmp_thermal.setup_work, HZ));
++	apple_pmp_thermal_complete(&dev);
++	assert(setup_work_disabled == 0 && !pmp_thermal.setup_paused);
++	assert(setup_work_pending && setup_work_delay == 0);
++
++	/* 4b. In-flight setup_work returning -EPROBE_DEFER while disabled records setup_paused. */
++	reset_live(false);
++	pmp_thermal.polling = false;
++	pmp_thermal.power_polling = false;
++	pmp_thermal.ready = false;
++	mock_setup_ret = -EPROBE_DEFER;
++	assert(apple_pmp_thermal_prepare(&dev) == 0);
++	assert(!setup_work_pending && setup_work_disabled == 1 && !pmp_thermal.setup_paused);
++	apple_pmp_thermal_setup_work(&pmp_thermal.setup_work.work);
++	assert(!setup_work_pending && pmp_thermal.setup_paused);
++	apple_pmp_thermal_complete(&dev);
++	assert(setup_work_disabled == 0 && !pmp_thermal.setup_paused);
++	assert(setup_work_pending && setup_work_delay == 0);
++
++	/* 4c. Already-ready driver stays disable/enable-balanced without scheduling setup_work. */
++	reset_live(false);
++	pmp_thermal.polling = false;
++	pmp_thermal.power_polling = false;
++	pmp_thermal.ready = true;
++	assert(apple_pmp_thermal_prepare(&dev) == 0);
++	assert(!setup_work_pending && setup_work_disabled == 1 && !pmp_thermal.setup_paused);
++	apple_pmp_thermal_complete(&dev);
++	assert(setup_work_disabled == 0 && !setup_work_pending && !pmp_thermal.setup_paused);
++	assert(schedule_delayed_work(&pmp_thermal.setup_work, HZ));
++
+ 	puts("PASS pmp-thermal-poll: s2idle/sleep prepare+complete and fast/slow handoff invariants");
+ 	return 0;
+ }

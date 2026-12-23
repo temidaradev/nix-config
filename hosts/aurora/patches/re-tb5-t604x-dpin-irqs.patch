@@ -1,0 +1,150 @@
+From 0ab63ecde50520756030bbe20d611290db69ed7b Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:41:48 +0300
+Subject: [PATCH 1/2] dt-bindings: thunderbolt: allow DP IN interrupts on
+ apple,t6040-usb4-acio
+
+Allow optional dpin0 and dpin1 interrupts after sram-parity on
+apple,t6040-usb4-acio nodes (1 to 3 interrupts). Keeping minItems at 1
+preserves compatibility with sram-parity-only nodes such as T6032.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ .../thunderbolt/apple,t8103-usb4-acio.yaml        | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/thunderbolt/apple,t8103-usb4-acio.yaml b/Documentation/devicetree/bindings/thunderbolt/apple,t8103-usb4-acio.yaml
+index 1245a73a5f..448dabf862 100644
+--- a/Documentation/devicetree/bindings/thunderbolt/apple,t8103-usb4-acio.yaml
++++ b/Documentation/devicetree/bindings/thunderbolt/apple,t8103-usb4-acio.yaml
+@@ -90,15 +90,18 @@ properties:
+     minItems: 1
+     maxItems: 4
+     description: |
+-      Type 7 SRAM parity interrupt, or interrupts of the router's DP IN
+-      adapter blocks, one per DP IN adapter:
++      Type 7 SRAM parity interrupt, interrupts of the router's DP IN
++      adapter blocks, or both:
+       a change of the HPD level the adapter receives over the tunnel, and
+       IRQ_HPD from the sink.
+ 
+   interrupt-names:
+     oneOf:
+-      - items:
++      - minItems: 1
++        items:
+           - const: sram-parity
++          - const: dpin0
++          - const: dpin1
+       - minItems: 1
+         items:
+           - const: dpin0
+@@ -323,10 +326,14 @@ allOf:
+     then:
+       properties:
+         interrupts:
+-          maxItems: 1
++          minItems: 1
++          maxItems: 3
+         interrupt-names:
++          minItems: 1
+           items:
+             - const: sram-parity
++            - const: dpin0
++            - const: dpin1
+       required:
+         - iommu@1a80000
+         - nhi@1f00000
+-- 
+2.56.1
+
+
+From bb59ab8a0138be5655004bcfba6ac59cbf1f73e1 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:41:49 +0300
+Subject: [PATCH 2/2] arm64: dts: apple: t604x: wire DP IN interrupts onto the
+ USB4 routers
+
+Describe the per-port dpin0 and dpin1 AIC interrupts alongside
+sram-parity on usb4_0_acio through usb4_3_acio:
+
+- usb4_0_acio (0x381ac0000): sram-parity 1791, dpin0 1786, dpin1 1787
+- usb4_1_acio (0x389ac0000): sram-parity 1839, dpin0 1834, dpin1 1835
+- usb4_2_acio (0x391ac0000): sram-parity 1887, dpin0 1882, dpin1 1883
+- usb4_3_acio (0x399ac0000): sram-parity 1935, dpin0 1930, dpin1 1931
+
+Each pair matches the corresponding standalone atcN_dpin0/atcN_dpin1
+inventory nodes and live J614s device tree (+48 IRQ stride per port).
+The USB4 router driver already looks up optional dpin0/dpin1 named
+interrupts at probe with IRQF_NO_AUTOEN, so they stay masked until
+the T6040 DP IN policy enables interrupt handling.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/apple/t6040-usb4.dtsi      | 18 ++++++++++++------
+ .../boot/dts/apple/t6041-j575c-usb4-port3.dtsi |  6 ++++--
+ 2 files changed, 16 insertions(+), 8 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/apple/t6040-usb4.dtsi b/arch/arm64/boot/dts/apple/t6040-usb4.dtsi
+index d35010fc1d..9bc8a441ff 100644
+--- a/arch/arm64/boot/dts/apple/t6040-usb4.dtsi
++++ b/arch/arm64/boot/dts/apple/t6040-usb4.dtsi
+@@ -29,8 +29,10 @@ usb4_0_acio: cio@381ac0000 {
+ 		      <0x3 0x81100000 0x0 0x4000>;
+ 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
+ 		interrupt-parent = <&aic>;
+-		interrupts = <AIC_IRQ 1791 IRQ_TYPE_LEVEL_HIGH>;
+-		interrupt-names = "sram-parity";
++		interrupts = <AIC_IRQ 1791 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1786 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1787 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "sram-parity", "dpin0", "dpin1";
+ 		mboxes = <&usb4_0_mbox>;
+ 		resets = <&cio_reset 0>;
+ 		pinctrl-names = "lstx";
+@@ -128,8 +130,10 @@ usb4_1_acio: cio@389ac0000 {
+ 		      <0x3 0x89100000 0x0 0x4000>;
+ 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
+ 		interrupt-parent = <&aic>;
+-		interrupts = <AIC_IRQ 1839 IRQ_TYPE_LEVEL_HIGH>;
+-		interrupt-names = "sram-parity";
++		interrupts = <AIC_IRQ 1839 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1834 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1835 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "sram-parity", "dpin0", "dpin1";
+ 		mboxes = <&usb4_1_mbox>;
+ 		resets = <&cio_reset 1>;
+ 		pinctrl-names = "lstx";
+@@ -227,8 +231,10 @@ usb4_2_acio: cio@391ac0000 {
+ 		      <0x3 0x91100000 0x0 0x4000>;
+ 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
+ 		interrupt-parent = <&aic>;
+-		interrupts = <AIC_IRQ 1887 IRQ_TYPE_LEVEL_HIGH>;
+-		interrupt-names = "sram-parity";
++		interrupts = <AIC_IRQ 1887 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1882 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1883 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "sram-parity", "dpin0", "dpin1";
+ 		mboxes = <&usb4_2_mbox>;
+ 		resets = <&cio_reset 2>;
+ 		pinctrl-names = "lstx";
+diff --git a/arch/arm64/boot/dts/apple/t6041-j575c-usb4-port3.dtsi b/arch/arm64/boot/dts/apple/t6041-j575c-usb4-port3.dtsi
+index 0b43917dd6..dd62e37bda 100644
+--- a/arch/arm64/boot/dts/apple/t6041-j575c-usb4-port3.dtsi
++++ b/arch/arm64/boot/dts/apple/t6041-j575c-usb4-port3.dtsi
+@@ -42,8 +42,10 @@ usb4_3_acio: cio@399ac0000 {
+ 		      <0x3 0x99100000 0x0 0x4000>;
+ 		reg-names = "rc", "sram", "pcie-adapter", "cpu";
+ 		interrupt-parent = <&aic>;
+-		interrupts = <AIC_IRQ 1935 IRQ_TYPE_LEVEL_HIGH>;
+-		interrupt-names = "sram-parity";
++		interrupts = <AIC_IRQ 1935 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1930 IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_IRQ 1931 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "sram-parity", "dpin0", "dpin1";
+ 		mboxes = <&usb4_3_mbox>;
+ 		resets = <&cio_reset 3>;
+ 		pinctrl-names = "lstx";
+-- 
+2.56.1
+

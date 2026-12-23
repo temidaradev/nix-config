@@ -1,0 +1,199 @@
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index 48b8e85767..32a82cd6e5 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -126,7 +126,8 @@
+ #define BRCMF_PS_NAP_BULK_FPS		250
+ #define BRCMF_PS_NAP_IDLE_TICKS		3
+ #define BRCMF_PS_NAP_IDLE_DTIM		3
+-#define BRCMF_PS_NAP_IDLE_FPS		2
++#define BRCMF_PS_NAP_DTIM_IDLE_FPS	2
++#define BRCMF_PS_NAP_IDLE_FPS		8
+ #define BRCMF_PS_NAP_BUSY_TIMEOUT_MS	200
+ #define BRCMF_PS_NAP_DEEP_TIMEOUT_MS	10
+ #define BRCMF_PS_NAP_BCN_RET_MS		10
+@@ -4001,6 +4002,7 @@ static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
+ 		return;
+ 
+ 	cfg->ps_nap.idle_ticks = 0;
++	cfg->ps_nap.dtim_idle_ticks = 0;
+ 	cfg->ps_nap.dtim_prd_valid = false;
+ 	cfg->ps_nap.applied_dtim = 0;
+ 	cfg->ps_nap.applied_bcn_ret_ms = 0;
+@@ -4036,6 +4038,7 @@ static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg, bool disarm)
+ 	else
+ 		cfg->ps_nap.up = false;
+ 	cfg->ps_nap.idle_ticks = 0;
++	cfg->ps_nap.dtim_idle_ticks = 0;
+ 	cfg->ps_nap.dtim_prd_valid = false;
+ 	mutex_unlock(&cfg->ps_nap.lock);
+ 	/* The work rechecks armed and up under the lock and does not requeue. */
+@@ -4087,11 +4090,19 @@ static void brcmf_ps_nap_work(struct work_struct *work)
+ 		cfg->ps_nap.idle_ticks = 0;
+ 	}
+ 
++	if (fps <= BRCMF_PS_NAP_DTIM_IDLE_FPS) {
++		if (cfg->ps_nap.dtim_idle_ticks < BRCMF_PS_NAP_IDLE_TICKS)
++			cfg->ps_nap.dtim_idle_ticks++;
++	} else {
++		cfg->ps_nap.dtim_idle_ticks = 0;
++	}
++
+ 	bool queried_dtim = false;
+ 
+ 	if (cfg->ps_nap.idle_ticks >= BRCMF_PS_NAP_IDLE_TICKS) {
+ 		want_ret = BRCMF_PS_NAP_DEEP_TIMEOUT_MS;
+-		if (!cfg->ps_nap.dtim_unsupported &&
++		if (cfg->ps_nap.dtim_idle_ticks >= BRCMF_PS_NAP_IDLE_TICKS &&
++		    !cfg->ps_nap.dtim_unsupported &&
+ 		    test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
+ 			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_MS;
+ 			if (cfg->ps_nap.dtim_prd_valid &&
+@@ -4168,7 +4179,7 @@ static void brcmf_set_rxchain_pwrsave(struct brcmf_if *ifp, bool enable)
+ 		return;
+ 
+ 	if (enable) {
+-		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_quiet_time", 10);
++		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_quiet_time", 3);
+ 		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_pps", 10);
+ 	}
+ 	brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_enable", enable ? 1 : 0);
+@@ -4208,6 +4219,7 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
+ 			if (!cfg->ps_nap.applied_dtim)
+ 				cfg->ps_nap.applied_dtim = 1;
+ 			cfg->ps_nap.idle_ticks = 0;
++			cfg->ps_nap.dtim_idle_ticks = 0;
+ 			cfg->ps_nap.dtim_prd_valid = false;
+ 			mutex_unlock(&cfg->ps_nap.lock);
+ 		}
+@@ -4250,6 +4262,7 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
+ 		if (!cfg->ps_nap.applied_dtim)
+ 			cfg->ps_nap.applied_dtim = 1;
+ 		cfg->ps_nap.idle_ticks = 0;
++		cfg->ps_nap.dtim_idle_ticks = 0;
+ 		cfg->ps_nap.dtim_prd_valid = false;
+ 		cfg->ps_nap.armed = true;
+ 		/* Going down already stopped the sampler: leave it to up. */
+@@ -10576,6 +10589,7 @@ static s32 brcmf_config_dongle(struct brcmf_cfg80211_info *cfg)
+ 			cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+ 			cfg->ps_nap.applied_dtim = 1;
+ 			cfg->ps_nap.idle_ticks = 0;
++			cfg->ps_nap.dtim_idle_ticks = 0;
+ 			cfg->ps_nap.armed = true;
+ 			mutex_unlock(&cfg->ps_nap.lock);
+ 		}
+@@ -11998,10 +12012,67 @@ static void brcmf_ps_nap_transient_bcn_ret_no_redundant_dtim_test(struct kunit *
+ 			(u32)BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+ }
+ 
++static void brcmf_ps_nap_keepalive_idle_threshold_test(struct kunit *test)
++{
++	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
++	unsigned int i;
++
++	/*
++	 * Background keepalive chatter or slow interactive traffic in the
++	 * 3-8 fps band engages the 10 ms pm2_sleep_ret deep nap, while
++	 * keeping DTIM=1 and default bcn_ret so interactive latency never
++	 * suffers DTIM skipping.
++	 */
++	for (i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
++		brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_IDLE_FPS);
++
++	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret,
++			(u32)BRCMF_PS_NAP_DEEP_TIMEOUT_MS);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_bcn_ret_ms,
++			(u32)BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.dtim_idle_ticks, 0U);
++
++	/*
++	 * Truly quiet links (<= BRCMF_PS_NAP_DTIM_IDLE_FPS for
++	 * BRCMF_PS_NAP_IDLE_TICKS consecutive samples) also enable DTIM skip
++	 * and short beacon return.
++	 */
++	for (i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
++		brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_DTIM_IDLE_FPS);
++
++	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret,
++			(u32)BRCMF_PS_NAP_DEEP_TIMEOUT_MS);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim,
++			(u8)BRCMF_PS_NAP_IDLE_DTIM);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_bcn_ret_ms,
++			(u32)BRCMF_PS_NAP_BCN_RET_MS);
++
++	/*
++	 * Slow SSH/interactive traffic (3-8 fps) immediately exits DTIM skip
++	 * while staying on the 10 ms pm2_sleep_ret.
++	 */
++	brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_DTIM_IDLE_FPS + 3);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.dtim_idle_ticks, 0U);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_bcn_ret_ms,
++			(u32)BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
++	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret,
++			(u32)BRCMF_PS_NAP_DEEP_TIMEOUT_MS);
++
++	/* Traffic above BRCMF_PS_NAP_IDLE_FPS leaves deep idle immediately. */
++	brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_IDLE_FPS + 2);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.idle_ticks, 0U);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.dtim_idle_ticks, 0U);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret, (u32)BRCMF_PS_NAP_TIMEOUT_MS);
++}
++
+ static struct kunit_case brcmf_ps_nap_cases[] = {
+ 	KUNIT_CASE(brcmf_ps_nap_bcn_ret_unsupported_no_poll_storm_test),
+ 	KUNIT_CASE(brcmf_ps_nap_supported_fw_unchanged_test),
+ 	KUNIT_CASE(brcmf_ps_nap_transient_bcn_ret_no_redundant_dtim_test),
++	KUNIT_CASE(brcmf_ps_nap_keepalive_idle_threshold_test),
+ 	{}
+ };
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+index 26e60a5c81..edc51a0181 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -398,6 +398,8 @@ struct brcmf_cfg80211_wowl {
+  * @applied_bcn_ret_ms: last pm2_bcn_sleep_ret value written to firmware.
+  * @applied_dtim: last bcn_li_dtim value written to firmware.
+  * @idle_ticks: consecutive quiet samples at or below BRCMF_PS_NAP_IDLE_FPS.
++ * @dtim_idle_ticks: consecutive quiet samples at or below
++ *	BRCMF_PS_NAP_DTIM_IDLE_FPS.
+  * @dtim_unsupported: firmware rejected bcn_li_bcn/bcn_li_dtim.
+  * @bcn_ret_unsupported: firmware rejected pm2_bcn_sleep_ret.
+  * @dtim_prd_valid: AP DTIM period was queried for the current association.
+@@ -414,6 +416,7 @@ struct brcmf_ps_nap {
+ 	u32 applied_bcn_ret_ms;
+ 	u8 applied_dtim;
+ 	u8 idle_ticks;
++	u8 dtim_idle_ticks;
+ 	bool dtim_unsupported;
+ 	bool bcn_ret_unsupported;
+ 	bool dtim_prd_valid;
+diff --git a/tools/asahi/brcmf-ps-nap-tests.py b/tools/asahi/brcmf-ps-nap-tests.py
+index ca92a24d98..3ecc5284df 100755
+--- a/tools/asahi/brcmf-ps-nap-tests.py
++++ b/tools/asahi/brcmf-ps-nap-tests.py
+@@ -110,8 +110,9 @@ struct net_device { struct net_device_stats stats; void *priv; struct wireless_d
+ struct brcmf_if { struct brcmf_pub *drvr; struct brcmf_cfg80211_vif *vif; struct net_device *ndev; int bsscfgidx; };
+ struct brcmf_ps_nap { struct delayed_work work; struct mutex lock; unsigned long frames;
+ 		      unsigned long stamp; u32 applied_ret_ms; u32 applied_bcn_ret_ms;
+-		      u8 applied_dtim; u8 idle_ticks; bool dtim_unsupported;
+-		      bool bcn_ret_unsupported; bool dtim_prd_valid; bool armed; bool up; };
++		      u8 applied_dtim; u8 idle_ticks; u8 dtim_idle_ticks;
++		      bool dtim_unsupported; bool bcn_ret_unsupported;
++		      bool dtim_prd_valid; bool armed; bool up; };
+ struct wiphy { struct brcmf_cfg80211_info *cfg; };
+ struct brcmf_cfg80211_wowl { bool active, lpas, nd_enabled; int pre_pmmode; };
+ struct brcmf_cfg80211_info { struct wiphy *wiphy; struct brcmf_pub *pub; bool pwr_save;
+@@ -576,7 +577,8 @@ def main():
+         'BRCMF_PS_MAX_TIMEOUT_MS', 'BRCMF_PS_NAP_TIMEOUT_MS',
+         'BRCMF_PS_NAP_BUSY_FPS', 'BRCMF_PS_NAP_BULK_FPS',
+         'BRCMF_PS_NAP_IDLE_TICKS', 'BRCMF_PS_NAP_IDLE_DTIM',
+-        'BRCMF_PS_NAP_IDLE_FPS', 'BRCMF_PS_NAP_BUSY_TIMEOUT_MS',
++        'BRCMF_PS_NAP_IDLE_FPS', 'BRCMF_PS_NAP_DTIM_IDLE_FPS',
++        'BRCMF_PS_NAP_BUSY_TIMEOUT_MS',
+         'BRCMF_PS_NAP_DEEP_TIMEOUT_MS', 'BRCMF_PS_NAP_BCN_RET_MS',
+         'BRCMF_PS_NAP_BCN_RET_DEFAULT_MS', 'BRCMF_PS_NAP_SAMPLE_MS'))
+     names = ['brcmf_ps_nap_set_dtim', 'brcmf_ps_nap_roamed', 'brcmf_ps_nap_start',

@@ -1,0 +1,70 @@
+diff --git a/kernel/sched/psi.c b/kernel/sched/psi.c
+index 53ab4039ac..d08156872e 100644
+--- a/kernel/sched/psi.c
++++ b/kernel/sched/psi.c
+@@ -136,7 +136,9 @@
+  * cost-wise, yet way more sensitive and accurate than periodic
+  * sampling of the aggregate task states would be.
+  */
++#include <linux/cpu.h>
+ #include <linux/sched/clock.h>
++#include <linux/sched/isolation.h>
+ #include <linux/workqueue.h>
+ #include <linux/psi.h>
+ #include "sched.h"
+@@ -1391,6 +1393,46 @@ int psi_show(struct seq_file *m, struct psi_group *group, enum psi_res res)
+ 	return 0;
+ }
+ 
++static void psi_rtpoll_set_affinity(struct task_struct *task)
++{
++	unsigned long min_cap = ULONG_MAX, max_cap = 0;
++	const struct cpumask *hk_mask;
++	cpumask_var_t mask;
++	int cpu;
++
++	if (!sched_asym_cpucap_active())
++		return;
++
++	if (!alloc_cpumask_var(&mask, GFP_KERNEL))
++		return;
++
++	cpumask_clear(mask);
++	hk_mask = housekeeping_cpumask(HK_TYPE_KTHREAD);
++
++	for_each_cpu_and(cpu, cpu_possible_mask, hk_mask) {
++		unsigned long cap = arch_scale_cpu_capacity(cpu);
++
++		if (!cap)
++			continue;
++		if (cap < min_cap)
++			min_cap = cap;
++		if (cap > max_cap)
++			max_cap = cap;
++	}
++
++	if (min_cap < max_cap) {
++		for_each_cpu_and(cpu, cpu_possible_mask, hk_mask) {
++			if (arch_scale_cpu_capacity(cpu) == min_cap)
++				cpumask_set_cpu(cpu, mask);
++		}
++	}
++
++	if (!cpumask_empty(mask))
++		kthread_affine_preferred(task, mask);
++
++	free_cpumask_var(mask);
++}
++
+ /*
+  * Create @group's rtpoll worker after psi_trigger_create() reported the need
+  * for one. kthread creation depends on the whole fork path and we don't want
+@@ -1406,6 +1448,8 @@ int psi_trigger_create_rtpoll_worker(struct psi_group *group)
+ 	if (IS_ERR(task))
+ 		return PTR_ERR(task);
+ 
++	psi_rtpoll_set_affinity(task);
++
+ 	scoped_guard(mutex, &group->rtpoll_trigger_lock) {
+ 		if (!rcu_access_pointer(group->rtpoll_task)) {
+ 			atomic_set(&group->rtpoll_wakeup, 0);

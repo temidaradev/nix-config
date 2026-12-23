@@ -1,0 +1,73 @@
+From 79cd371d3b077f46ad56f3b9fa4725385bdc9591 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:31:54 +0300
+Subject: [PATCH] drm/apple: allow idle power-off of T6040 external display
+ processors
+
+The firmware-27 external display idle path already handles T6040's
+external processors and their per-pipe power chains: dcp_ext_chain()
+maps a processor to its extN chain by endpoint, and the sleep stop and
+restart paths use the same chain words, DART lock and warm firmware
+restart.  dcp_t6041_ext_idle_supported() nevertheless rejected T6040
+because relink_ext is set, leaving both external processors and the HDMI
+DP PHY powered whenever no external display is attached.
+
+Admit T6040 external processors on their own non-fabric chain as T6041's
+are, so appledrm.t6041_ext_idle=1 powers them down after the idle delay
+and an HPD edge brings them back up.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/gpu/drm/apple/dcp.c                 | 12 +++++++-----
+ drivers/gpu/drm/apple/dcp_t6041_wake_test.c |  3 ++-
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
+index b6ac64e19..a48b187da 100644
+--- a/drivers/gpu/drm/apple/dcp.c
++++ b/drivers/gpu/drm/apple/dcp.c
+@@ -19654,13 +19654,15 @@ static bool dcp_t6041_ext_idle_supported(struct apple_dcp *dcp)
+ 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
+ 	struct dcp_t6041_chain *chain;
+ 
+-	if (!host || host->t6041_power.relink_ext || !dcp->hw.external_processor ||
+-	    dcp->hw.no_ext_idle || !dcp_desktop_external(dcp) ||
+-	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->v27_methods ||
+-	    !dcp->v27_methods[dcpep_unnamed_500].tag[0])
++	if (!host || !dcp->hw.external_processor || dcp->hw.no_ext_idle ||
++	    !dcp_desktop_external(dcp) || dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
++	    !dcp->v27_methods || !dcp->v27_methods[dcpep_unnamed_500].tag[0])
+ 		return false;
+ 
+-	/* Only an independent chain named by its DT phandle can idle alone. */
++	/*
++	 * Only an independent chain can idle alone: on T6041 the one named by its
++	 * DT phandle, on T6040 the one its endpoint maps to (dcp_ext_chain()).
++	 */
+ 	chain = dcp_ext_chain(host, dcp);
+ 	return chain && !chain->fabric;
+ }
+diff --git a/drivers/gpu/drm/apple/dcp_t6041_wake_test.c b/drivers/gpu/drm/apple/dcp_t6041_wake_test.c
+index 6409b5af7..26d902434 100644
+--- a/drivers/gpu/drm/apple/dcp_t6041_wake_test.c
++++ b/drivers/gpu/drm/apple/dcp_t6041_wake_test.c
+@@ -655,6 +655,7 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
+  * Verify T604x host-stop external DCP relinking and pipe-off helpers:
+  * - dcp_ext_relinks() follows relink_ext on T6040 and DT chain->dcp phandles on T6041.
+  * - dcp_ext_chain() maps DT phandles on T6041 and peer_endpoint 1..4 on T6040.
++ * - dcp_t6041_ext_idle_supported() admits a T6040 external DCP on its own chain.
+  * - dcp_external_pipe_off() applies to both desktop-26.6 and v27 desktop-external DCPs.
+  */
+ static void dcp_t6041_ext_relink_policy(struct kunit *test)
+@@ -712,7 +713,7 @@ static void dcp_t6041_ext_relink_policy(struct kunit *test)
+ 	ext->peer_endpoint = 0;
+ 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), NULL);
+ 	ext->peer_endpoint = 1;
+-	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_supported(ext));
++	KUNIT_EXPECT_TRUE(test, dcp_t6041_ext_idle_supported(ext));
+ 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[3]);
+ 	ext->peer_endpoint = 2;
+ 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[2]);
+-- 
+2.56.1
+

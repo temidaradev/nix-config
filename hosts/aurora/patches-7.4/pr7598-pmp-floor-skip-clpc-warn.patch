@@ -1,0 +1,87 @@
+diff --git a/drivers/pmdomain/apple/pmp-floor.c b/drivers/pmdomain/apple/pmp-floor.c
+index fe66ff146b..6d488812ac 100644
+--- a/drivers/pmdomain/apple/pmp-floor.c
++++ b/drivers/pmdomain/apple/pmp-floor.c
+@@ -924,8 +924,9 @@ static int pmp_floor_probe(struct apple_pmp_report *rep)
+ 	u64 on;
+ 
+ 	if (!of_property_present(dev->of_node, "apple,cpu-memory-floor")) {
+-		dev_warn_once(dev,
+-			      "DT missing apple,cpu-memory-floor; CPU memory floor disabled\n");
++		if (!rep->offsets->clpc_memory_floor)
++			dev_warn_once(dev,
++				      "DT missing apple,cpu-memory-floor; CPU memory floor disabled\n");
+ 		return 0;
+ 	}
+ 	/* A bad floor description costs the floor only, never the report. */
+diff --git a/drivers/pmdomain/apple/pmp-report.c b/drivers/pmdomain/apple/pmp-report.c
+index 2834596526..6564f45b50 100644
+--- a/drivers/pmdomain/apple/pmp-report.c
++++ b/drivers/pmdomain/apple/pmp-report.c
+@@ -94,6 +94,8 @@
+  * @floor_all_clients: a CPU memory floor is stored to every CPU client's
+  *	entry (the E and P clusters), and no request entry is ever read
+  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
++ * @clpc_memory_floor: CPU memory floors are managed by the CLPC/PMC driver,
++ *	so an absent apple,cpu-memory-floor property is expected
+  * @start_at_probe: with @starts_pmp, start the PMP once it is handed over,
+  *	without waiting for a consumer to ask for it
+  * @floor_through_sleep_entry: publish the CPU memory floor from .prepare to .suspend
+@@ -124,6 +126,7 @@ struct apple_pmp_report_offsets {
+ 	bool floor_ordered_slots;
+ 	bool floor_all_clients;
+ 	bool floor_confirm;
++	bool clpc_memory_floor;
+ 	bool start_at_probe;
+ 	bool floor_through_sleep_entry;
+ };
+@@ -2521,6 +2524,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8140 = {
+ 	.dvfs_count = 16,
+ 	.fast_die = PMP_FLOOR_READ(0x1c1),
+ 	.fast_die_lanes = 2,
++	.clpc_memory_floor = true,
+ };
+ 
+ /*
+@@ -2539,6 +2543,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
+ 	.fast_die_lanes = 3,
+ 	.running_any = true,
+ 	.defer_requests = true,
++	.clpc_memory_floor = true,
+ };
+ 
+ /*
+@@ -2561,6 +2566,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
+ 	.fast_die_wide = true,
+ 	.running_any = true,
+ 	.defer_requests = true,
++	.clpc_memory_floor = true,
+ };
+ 
+ /*
+@@ -2579,6 +2585,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8142 = {
+ 	.fast_die_wide = true,
+ 	.running_any = true,
+ 	.defer_requests = true,
++	.clpc_memory_floor = true,
+ };
+ 
+ static const struct of_device_id apple_pmp_report_of_match[] = {
+diff --git a/tools/asahi/pmp-floor-tests.py b/tools/asahi/pmp-floor-tests.py
+index 37ad367de3..7929399d5d 100755
+--- a/tools/asahi/pmp-floor-tests.py
++++ b/tools/asahi/pmp-floor-tests.py
+@@ -548,6 +548,13 @@ def static_checks():
+     # parameter, and the levels come from apple,cpu-memory-floor.
+     probe = block(floor, 'static int pmp_floor_probe(')
+     assert 'of_property_present(dev->of_node, "apple,cpu-memory-floor")' in probe
++    assert 'if (!rep->offsets->clpc_memory_floor)' in probe
++    for name in ('t8140', 't6041', 't8132', 't8142'):
++        m = re.search(rf'apple_pmp_offsets_{name} = \{{(.*?)\n\}};', src, re.S)
++        assert m and '.clpc_memory_floor = true,' in m.group(1), name
++    for name in ('t600x', 't602x', 't6030', 't6031', 't8112', 't8122', 'j613_25g83'):
++        m = re.search(rf'apple_pmp_offsets_{name} = \{{(.*?)\n\}};', src, re.S)
++        assert m and 'clpc_memory_floor' not in m.group(1), name
+     assert 'pmp_floor_word_of(cells, n, &on)' in probe
+     assert 'of_machine_is_compatible' not in floor and 'module_param' not in floor
+     assert 'j613_floor' not in src and 'floor_default' not in src

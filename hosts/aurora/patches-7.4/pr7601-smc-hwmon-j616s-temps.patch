@@ -1,0 +1,114 @@
+diff --git a/arch/arm64/boot/dts/apple/t6040-j616s.dts b/arch/arm64/boot/dts/apple/t6040-j616s.dts
+index 082ed9b77b..e9ff2623f9 100644
+--- a/arch/arm64/boot/dts/apple/t6040-j616s.dts
++++ b/arch/arm64/boot/dts/apple/t6040-j616s.dts
+@@ -168,4 +168,32 @@ &dcp {
+ 	apple,display-power = <&dcp_power>;
+ };
+ 
++/* Temperature sensors present in the J616s SMC key table but absent on J614s. */
++&smc_hwmon {
++	temperature-TDCR {
++		apple,key-id = "TDCR";
++		label = "SMC TDCR";
++	};
++
++	temperature-TDEC {
++		apple,key-id = "TDEC";
++		label = "SMC TDEC";
++	};
++
++	temperature-TF2S {
++		apple,key-id = "TF2S";
++		label = "SMC TF2S";
++	};
++
++	temperature-TPH3 {
++		apple,key-id = "TPH3";
++		label = "SMC TPH3";
++	};
++
++	temperature-TVm0 {
++		apple,key-id = "TVm0";
++		label = "SMC TVm0";
++	};
++};
++
+ #include "macbook-pro-16-lcd-camera-cutout.dtsi"
+diff --git a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+index 90207c6bc0..cfab0a0893 100644
+--- a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
++++ b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+@@ -416,12 +416,13 @@ mtp {
+ 
+ &smc_hwmon {
+ 	/*
+-	 * Every key here and in the zone sensors is a readable float in the
+-	 * J616s SMC key table (macOS 26.6.2); the J614s table has not been
+-	 * read. Keys that only read a placeholder (Tz1*, Ta0*) or a fixed
+-	 * limit (TVMx, TVmS, TVms, PHPB, PHPM) are left out. Tg*, Tp* and Te*
+-	 * labels follow GPU and CPU load tests; the others follow the SMC key
+-	 * groups. SBA1-3 are the cells of the 3S battery.
++	 * Every key here and in the zone sensors is a readable float verified
++	 * on both J616s and J614s; the five temperature keys present only on
++	 * J616s (TDCR, TDEC, TF2S, TPH3, TVm0) live in t6040-j616s.dts. Keys
++	 * that only read a placeholder (Tz1*, Ta0*) or a fixed limit (TVMx,
++	 * TVmS, TVms, PHPB, PHPM) are left out. Tg*, Tp* and Te* labels follow
++	 * GPU and CPU load tests; the others follow the SMC key groups. SBA1-3
++	 * are the cells of the 3S battery.
+ 	 */
+ 	temperature-TAOL {
+ 		apple,key-id = "TAOL";
+@@ -523,16 +524,6 @@ temperature-TDBP {
+ 		label = "SMC TDBP";
+ 	};
+ 
+-	temperature-TDCR {
+-		apple,key-id = "TDCR";
+-		label = "SMC TDCR";
+-	};
+-
+-	temperature-TDEC {
+-		apple,key-id = "TDEC";
+-		label = "SMC TDEC";
+-	};
+-
+ 	temperature-TDEL {
+ 		apple,key-id = "TDEL";
+ 		label = "SMC TDEL";
+@@ -563,11 +554,6 @@ temperature-TDeR {
+ 		label = "SMC TDeR";
+ 	};
+ 
+-	temperature-TF2S {
+-		apple,key-id = "TF2S";
+-		label = "SMC TF2S";
+-	};
+-
+ 	temperature-TH0a {
+ 		apple,key-id = "TH0a";
+ 		label = "SMC TH0a";
+@@ -668,11 +654,6 @@ temperature-TPDf {
+ 		label = "SMC TPDf";
+ 	};
+ 
+-	temperature-TPH3 {
+-		apple,key-id = "TPH3";
+-		label = "SMC TPH3";
+-	};
+-
+ 	temperature-TPMP {
+ 		apple,key-id = "TPMP";
+ 		label = "SMC TPMP";
+@@ -933,11 +914,6 @@ temperature-TVh1 {
+ 		label = "SMC TVh1";
+ 	};
+ 
+-	temperature-TVm0 {
+-		apple,key-id = "TVm0";
+-		label = "SMC TVm0";
+-	};
+-
+ 	temperature-TVxx {
+ 		apple,key-id = "TVxx";
+ 		label = "SMC TVxx";

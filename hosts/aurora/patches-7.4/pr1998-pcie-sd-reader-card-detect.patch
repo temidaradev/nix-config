@@ -1,0 +1,3757 @@
+diff --git a/Documentation/devicetree/bindings/gpio/apple,smc-gpio.yaml b/Documentation/devicetree/bindings/gpio/apple,smc-gpio.yaml
+index 3b093289cdce2..bd7f5e5fa5ddd 100644
+--- a/Documentation/devicetree/bindings/gpio/apple,smc-gpio.yaml
++++ b/Documentation/devicetree/bindings/gpio/apple,smc-gpio.yaml
+@@ -23,6 +23,14 @@ properties:
+   '#gpio-cells':
+     const: 2
+ 
++  interrupt-controller:
++    description:
++      The SMC reports the inputs it can watch as events; a node with this
++      property offers them as interrupts.
++
++  '#interrupt-cells':
++    const: 2
++
+   apple,output-templates:
+     $ref: /schemas/types.yaml#/definitions/uint32-array
+     minItems: 2
+@@ -48,4 +56,7 @@ required:
+   - gpio-controller
+   - '#gpio-cells'
+ 
++dependencies:
++  interrupt-controller: ['#interrupt-cells']
++
+ additionalProperties: false
+diff --git a/Documentation/devicetree/bindings/pci/apple,pcie.yaml b/Documentation/devicetree/bindings/pci/apple,pcie.yaml
+index 4467fc0818ed8..0753007d49f36 100644
+--- a/Documentation/devicetree/bindings/pci/apple,pcie.yaml
++++ b/Documentation/devicetree/bindings/pci/apple,pcie.yaml
+@@ -285,6 +285,13 @@ patternProperties:
+           the link again.
+         maxItems: 1
+ 
++      card-detect-gpios:
++        description:
++          The card detect of a card reader behind this port, wired to an input
++          that can interrupt while the reader itself is powered down, so the
++          port can be powered down while the slot is empty.
++        maxItems: 1
++
+       interrupt-controller: true
+ 
+       apple,link-trained-by-bootloader:
+diff --git a/arch/arm64/boot/dts/apple/t8132-j604.dts b/arch/arm64/boot/dts/apple/t8132-j604.dts
+index a6f0539bad973..f3054b1f72aff 100644
+--- a/arch/arm64/boot/dts/apple/t8132-j604.dts
++++ b/arch/arm64/boot/dts/apple/t8132-j604.dts
+@@ -441,9 +441,12 @@
+ 
+ /*
+  * The SD card reader, a GL9755 (ADT pci-bridge2/pcie-sdreader), powered by
+- * the SMC's gP19 (function-sd_pwr_en). Its stream is SID 1 on dart-apcie2
+- * (ADT pcie-sdreader iommu-parent mapper-apcie2, reg 1); the port runs
+- * ordinary RID-to-SID routing next to the managed radio port.
++ * the SMC's gP19 (function-sd_pwr_en). Its card detect is the SMC's gP09
++ * (ADT pcie-sdreader: interrupt-parent smc-pmu, interrupts <9>,
++ * card-detect-polarity 1), which reports a card while the reader is off.
++ * Its stream is SID 1 on dart-apcie2 (ADT pcie-sdreader iommu-parent
++ * mapper-apcie2, reg 1); the port runs ordinary RID-to-SID routing next
++ * to the managed radio port.
+  *
+  * Explicit status = "okay" is required on ps_apcie_gp and ps_apcie_sys_gp
+  * so t8132_pmgr_policy() does not inject status = "disabled" from the J713
+@@ -465,6 +468,7 @@
+ 
+ &port02 {
+ 	pwren-gpios = <&smc_gpio 0x19 GPIO_ACTIVE_HIGH>;
++	card-detect-gpios = <&smc_gpio 0x09 GPIO_ACTIVE_HIGH>;
+ 	status = "okay";
+ 
+ 	sdhci0: mmc@0,0 {
+@@ -475,6 +479,11 @@
+ 	};
+ };
+ 
++&smc_gpio {
++	interrupt-controller;
++	#interrupt-cells = <2>;
++};
++
+ &dart_apcie2 {
+ 	status = "okay";
+ };
+diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
+index c9090bc4d0171..ef8f15c992287 100644
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -1583,6 +1583,7 @@ config GPIO_LP87565
+ config GPIO_MACSMC
+ 	tristate "Apple Mac SMC GPIO"
+ 	depends on MFD_MACSMC
++	select GPIOLIB_IRQCHIP
+ 	help
+ 	  Support for GPIOs controlled by the SMC microcontroller on Apple Mac
+ 	  systems.
+diff --git a/drivers/gpio/gpio-macsmc.c b/drivers/gpio/gpio-macsmc.c
+index a543be94ec8ef..a583070bfa23a 100644
+--- a/drivers/gpio/gpio-macsmc.c
++++ b/drivers/gpio/gpio-macsmc.c
+@@ -4,7 +4,8 @@
+  * Copyright The Asahi Linux Contributors
+  *
+  * This driver implements basic SMC PMU GPIO support that can read inputs
+- * and write outputs. Mode changes and IRQ config are not yet implemented.
++ * and write outputs, and, for a node marked interrupt-controller, the SMC's
++ * input interrupts. Pin mode changes are not implemented.
+  */
+ 
+ #include <kunit/static_stub.h>
+@@ -12,9 +13,11 @@
+ #include <linux/device.h>
+ #include <linux/gpio/driver.h>
+ #include <linux/hex.h>
++#include <linux/irq.h>
+ #include <linux/mfd/core.h>
+ #include <linux/mfd/macsmc.h>
+ #include <linux/mutex.h>
++#include <linux/notifier.h>
+ #include <linux/of.h>
+ #include <linux/unaligned.h>
+ 
+@@ -124,6 +127,17 @@ struct macsmc_gpio {
+ 	DECLARE_BITMAP(output_level_known, MAX_GPIO);
+ 	DECLARE_BITMAP(output_level, MAX_GPIO);
+ 	struct mutex output_lock;
++
++	/* Input interrupts (macsmc_gpio_init_irq()); nb is set only with an irqchip */
++	struct notifier_block nb;
++	/* Serialises the irqchip bus lock: the mode / enable SMC writes of one line at a time */
++	struct mutex irq_lock;
++	DECLARE_BITMAP(irq_supported, MAX_GPIO);
++	DECLARE_BITMAP(irq_enable_want, MAX_GPIO);
++	DECLARE_BITMAP(irq_enable_hw, MAX_GPIO);
++	DECLARE_BITMAP(irq_enable_known, MAX_GPIO);
++	u8 irq_mode_want[MAX_GPIO];
++	u8 irq_mode_hw[MAX_GPIO];
+ };
+ 
+ static bool macsmc_gpio_is_pcio(struct macsmc_gpio *smcgp, unsigned int offset)
+@@ -451,6 +465,196 @@ struct macsmc_gpio_of_match_data {
+ 	smc_key base_key;
+ };
+ 
++/*
++ * Input interrupts. The SMC reports an input's configured level or edge as an
++ * event of type SMC_EV_GPIO with the line number in bits 15:8, and holds the
++ * next one for that line until it is acknowledged with CMD_IRQ_ACK. Mode and
++ * enable are SMC writes, which sleep: the irqchip callbacks only record what is
++ * wanted, and macsmc_gpio_irq_bus_sync_unlock() writes what changed. Events
++ * arrive on the SMC's notifier chain in process context, so the lines are
++ * nested (threaded) interrupts. The layout follows the Asahi Linux driver's
++ * earlier interrupt support.
++ */
++#define SMC_EV_GPIO		0x7202
++#define IRQ_MODE_UNSET		0xff
++
++static int macsmc_gpio_event(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct macsmc_gpio *smcgp = container_of(nb, struct macsmc_gpio, nb);
++	unsigned int offset = (event >> 8) & 0xff;
++	smc_key key;
++	int irq;
++
++	if ((event >> 16) != SMC_EV_GPIO)
++		return NOTIFY_DONE;
++	if (smcgp->base_key != (smc_key)_SMC_KEY("gP\0\0"))
++		return NOTIFY_DONE;
++	if (offset >= MAX_GPIO) {
++		dev_err_ratelimited(smcgp->dev, "GPIO event for line %u out of range\n", offset);
++		return NOTIFY_BAD;
++	}
++
++	irq = irq_find_mapping(smcgp->gc.irq.domain, offset);
++	if (irq)
++		handle_nested_irq(irq);
++
++	key = macsmc_gpio_key(smcgp->base_key, offset);
++	if (apple_smc_write_u32(smcgp->smc, key, CMD_IRQ_ACK | 1) < 0)
++		dev_err_ratelimited(smcgp->dev, "GPIO IRQ ack failed for %p4ch\n", &key);
++
++	return NOTIFY_OK;
++}
++
++static void macsmc_gpio_irq_mask(struct irq_data *d)
++{
++	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
++	struct macsmc_gpio *smcgp = gpiochip_get_data(gc);
++	irq_hw_number_t hwirq = irqd_to_hwirq(d);
++
++	clear_bit(hwirq, smcgp->irq_enable_want);
++	gpiochip_disable_irq(gc, hwirq);
++}
++
++static void macsmc_gpio_irq_unmask(struct irq_data *d)
++{
++	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
++	struct macsmc_gpio *smcgp = gpiochip_get_data(gc);
++	irq_hw_number_t hwirq = irqd_to_hwirq(d);
++
++	gpiochip_enable_irq(gc, hwirq);
++	set_bit(hwirq, smcgp->irq_enable_want);
++}
++
++static int macsmc_gpio_irq_set_type(struct irq_data *d, unsigned int type)
++{
++	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
++	struct macsmc_gpio *smcgp = gpiochip_get_data(gc);
++	irq_hw_number_t hwirq = irqd_to_hwirq(d);
++	u8 mode;
++
++	if (!test_bit(hwirq, smcgp->irq_supported))
++		return -EINVAL;
++
++	switch (type & IRQ_TYPE_SENSE_MASK) {
++	case IRQ_TYPE_LEVEL_HIGH:
++		mode = IRQ_MODE_HIGH;
++		break;
++	case IRQ_TYPE_LEVEL_LOW:
++		mode = IRQ_MODE_LOW;
++		break;
++	case IRQ_TYPE_EDGE_RISING:
++		mode = IRQ_MODE_RISING;
++		break;
++	case IRQ_TYPE_EDGE_FALLING:
++		mode = IRQ_MODE_FALLING;
++		break;
++	case IRQ_TYPE_EDGE_BOTH:
++		mode = IRQ_MODE_BOTH;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	smcgp->irq_mode_want[hwirq] = mode;
++	return 0;
++}
++
++static void macsmc_gpio_irq_bus_lock(struct irq_data *d)
++{
++	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
++	struct macsmc_gpio *smcgp = gpiochip_get_data(gc);
++
++	mutex_lock(&smcgp->irq_lock);
++}
++
++/* Write the mode, then the enable, each only when it differs from what the SMC was last given. */
++static void macsmc_gpio_irq_bus_sync_unlock(struct irq_data *d)
++{
++	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
++	struct macsmc_gpio *smcgp = gpiochip_get_data(gc);
++	irq_hw_number_t hwirq = irqd_to_hwirq(d);
++	smc_key key = macsmc_gpio_key(smcgp->base_key, hwirq);
++	u8 mode = smcgp->irq_mode_want[hwirq];
++	bool enable = test_bit(hwirq, smcgp->irq_enable_want);
++
++	if (mode != IRQ_MODE_UNSET && mode != smcgp->irq_mode_hw[hwirq]) {
++		if (apple_smc_write_u32(smcgp->smc, key, CMD_IRQ_MODE | mode) < 0)
++			dev_err(smcgp->dev, "GPIO IRQ mode %u failed for %p4ch\n", mode, &key);
++		else
++			smcgp->irq_mode_hw[hwirq] = mode;
++	}
++
++	if (!test_bit(hwirq, smcgp->irq_enable_known) ||
++	    test_bit(hwirq, smcgp->irq_enable_hw) != enable) {
++		if (apple_smc_write_u32(smcgp->smc, key, CMD_IRQ_ENABLE | enable) < 0) {
++			dev_err(smcgp->dev, "GPIO IRQ %s failed for %p4ch\n",
++				enable ? "enable" : "disable", &key);
++		} else {
++			assign_bit(hwirq, smcgp->irq_enable_hw, enable);
++			set_bit(hwirq, smcgp->irq_enable_known);
++		}
++	}
++
++	mutex_unlock(&smcgp->irq_lock);
++}
++
++static const struct irq_chip macsmc_gpio_irqchip = {
++	.name = "macsmc-pmu-gpio",
++	.irq_mask = macsmc_gpio_irq_mask,
++	.irq_unmask = macsmc_gpio_irq_unmask,
++	.irq_set_type = macsmc_gpio_irq_set_type,
++	.irq_bus_lock = macsmc_gpio_irq_bus_lock,
++	.irq_bus_sync_unlock = macsmc_gpio_irq_bus_sync_unlock,
++	.flags = IRQCHIP_SET_TYPE_MASKED | IRQCHIP_MASK_ON_SUSPEND | IRQCHIP_IMMUTABLE,
++	GPIOCHIP_IRQ_RESOURCE_HELPERS,
++};
++
++static void macsmc_gpio_irq_valid_mask(struct gpio_chip *gc, unsigned long *valid_mask,
++				       unsigned int ngpios)
++{
++	struct macsmc_gpio *smcgp = gpiochip_get_data(gc);
++
++	bitmap_copy(valid_mask, smcgp->irq_supported, min_t(unsigned int, ngpios, MAX_GPIO));
++}
++
++/* An input whose IRQ mode reads back is one the SMC can report. */
++static int macsmc_gpio_init_irq(struct macsmc_gpio *smcgp)
++{
++	struct gpio_irq_chip *girq = &smcgp->gc.irq;
++	unsigned int i;
++	u32 val;
++
++	if (!of_property_read_bool(smcgp->dev->of_node, "interrupt-controller") ||
++	    smcgp->base_key != (smc_key)_SMC_KEY("gP\0\0"))
++		return 0;
++
++	mutex_init(&smcgp->irq_lock);
++	for (i = 0; i < MAX_GPIO; i++) {
++		smcgp->irq_mode_want[i] = IRQ_MODE_UNSET;
++		smcgp->irq_mode_hw[i] = IRQ_MODE_UNSET;
++		if (!apple_smc_rw_u32(smcgp->smc, macsmc_gpio_key(smcgp->base_key, i),
++				      CMD_IRQ_MODE, &val))
++			set_bit(i, smcgp->irq_supported);
++	}
++	dev_info(smcgp->dev, "%u GPIO lines can interrupt\n",
++		 bitmap_weight(smcgp->irq_supported, MAX_GPIO));
++
++	gpio_irq_chip_set_chip(girq, &macsmc_gpio_irqchip);
++	girq->handler = handle_simple_irq;
++	girq->default_type = IRQ_TYPE_NONE;
++	girq->threaded = true;
++	girq->init_valid_mask = macsmc_gpio_irq_valid_mask;
++	smcgp->nb.notifier_call = macsmc_gpio_event;
++	return 0;
++}
++
++static void macsmc_gpio_unregister_nb(void *data)
++{
++	struct macsmc_gpio *smcgp = data;
++
++	blocking_notifier_chain_unregister(&smcgp->smc->event_handlers, &smcgp->nb);
++}
++
+ static int macsmc_gpio_parse_templates(struct macsmc_gpio *smcgp)
+ {
+ 	struct device *dev = smcgp->dev;
+@@ -657,12 +861,23 @@ static int macsmc_gpio_probe(struct platform_device *pdev)
+ 	smcgp->gc.base = -1;
+ 	smcgp->gc.parent = &pdev->dev;
+ 
++	ret = macsmc_gpio_init_irq(smcgp);
++	if (ret)
++		return ret;
++
+ 	ret = devm_gpiochip_add_data(&pdev->dev, &smcgp->gc, smcgp);
+ 	if (ret)
+ 		return ret;
+ 
+ 	device_enable_async_suspend(&pdev->dev);
+-	return 0;
++	if (!smcgp->nb.notifier_call)
++		return 0;
++
++	/* Events reach the lines only once their domain exists. */
++	ret = blocking_notifier_chain_register(&smc->event_handlers, &smcgp->nb);
++	if (ret)
++		return ret;
++	return devm_add_action_or_reset(&pdev->dev, macsmc_gpio_unregister_nb, smcgp);
+ }
+ 
+ static const struct macsmc_gpio_of_match_data macsmc_gpio_up_data = {
+diff --git a/drivers/iommu/apple-dart.c b/drivers/iommu/apple-dart.c
+index 1975d8e12f32c..cd80b8cb81b51 100644
+--- a/drivers/iommu/apple-dart.c
++++ b/drivers/iommu/apple-dart.c
+@@ -462,6 +462,12 @@ struct apple_dart {
+ 	/* J613 MTP keeps issuing DMA in the boot loader identity domain. */
+ 	bool live_mtp;
+ 	bool live_mtp_sleep;
++	/*
++	 * Set by apple_dart_retain_reset_hold() when a PCIe host fails to restore
++	 * a powered-down port during unbind/unload: keeps the DART active and
++	 * intentionally refuses suspend with -EBUSY until the link recovers.
++	 */
++	bool port_reset_held;
+ 	u32 four_level : 1;
+ 	u32 locked : 1;
+ 	u32 tunneled : 1;
+@@ -9172,7 +9178,8 @@ static void apple_dart_remove(struct platform_device *pdev)
+ 	if (!dart->locked && !dart->retained_mtp &&
+ 	    !dart->retained_mtp_translated && !dart->retained_mtp_narrow &&
+ 	    !dart->live_mtp &&
+-	    !READ_ONCE(dart->commands_gated) && !READ_ONCE(dart->pmp_wake_gated)) {
++	    !READ_ONCE(dart->commands_gated) && !READ_ONCE(dart->pmp_wake_gated) &&
++	    !READ_ONCE(dart->port_reset_held)) {
+ 		if (pm_runtime_resume_and_get(&pdev->dev) >= 0) {
+ 			apple_dart_hw_reset(dart);
+ 			pm_runtime_put_sync(&pdev->dev);
+@@ -9188,7 +9195,7 @@ static void apple_dart_remove(struct platform_device *pdev)
+ 	iommu_device_unregister(&dart->iommu);
+ 	iommu_device_sysfs_remove(&dart->iommu);
+ 
+-	if (!dart->live_mtp)
++	if (!dart->live_mtp && !READ_ONCE(dart->port_reset_held))
+ 		clk_bulk_disable_unprepare(dart->num_clks, dart->clks);
+ }
+ 
+@@ -9723,6 +9730,8 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
+ 	/* Runtime PM may not stop the live MTP; system sleep uses its own callbacks. */
+ 	if (dart->live_mtp)
+ 		return -EBUSY;
++	if (READ_ONCE(dart->port_reset_held))
++		return -EBUSY;
+ 	if (READ_ONCE(dart->sleep_passthrough_failed) && pm_suspend_via_firmware())
+ 		return -EIO;
+ 	/* Native owners restore after host clocks and before their requesters. */
+@@ -10568,6 +10577,84 @@ int apple_dart_set_pmp_sleep(struct device_node *np)
+ }
+ EXPORT_SYMBOL_GPL(apple_dart_set_pmp_sleep);
+ 
++/*
++ * Hand-off for a PCIe host that failed to bring a powered-down port out of
++ * reset during unbind/unload. While the port stays in reset, reading this
++ * DART's stream registers in suspend or remove can trigger an SError.
++ * Retaining the hold pins the device, runtime PM, and apple-dart module and
++ * sets dart->port_reset_held so runtime suspend and system sleep refuse with
++ * -EBUSY (and remove skips hardware reset and clock disable) until a later
++ * link recovery or reprobe calls apple_dart_release_reset_hold().
++ */
++static DEFINE_MUTEX(apple_dart_port_reset_lock);
++
++int apple_dart_retain_reset_hold(struct device *dev)
++{
++	struct apple_dart *dart;
++	int ret;
++
++	if (!dev)
++		return -EINVAL;
++
++	mutex_lock(&apple_dart_port_reset_lock);
++	if (dev->driver != &apple_dart_driver.driver) {
++		mutex_unlock(&apple_dart_port_reset_lock);
++		return -ENODEV;
++	}
++	dart = dev_get_drvdata(dev);
++	if (!dart) {
++		mutex_unlock(&apple_dart_port_reset_lock);
++		return -ENODEV;
++	}
++	if (dart->port_reset_held) {
++		mutex_unlock(&apple_dart_port_reset_lock);
++		return 0;
++	}
++	if (!try_module_get(THIS_MODULE)) {
++		mutex_unlock(&apple_dart_port_reset_lock);
++		return -ENODEV;
++	}
++	get_device(dev);
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0) {
++		put_device(dev);
++		module_put(THIS_MODULE);
++		mutex_unlock(&apple_dart_port_reset_lock);
++		return ret;
++	}
++	WRITE_ONCE(dart->port_reset_held, true);
++	dev_warn(dev, "retaining active hold: PCIe port still in reset; sleep blocked until reprobe\n");
++	mutex_unlock(&apple_dart_port_reset_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(apple_dart_retain_reset_hold);
++
++void apple_dart_release_reset_hold(struct device *dev)
++{
++	struct apple_dart *dart;
++	bool release = false;
++
++	if (!dev)
++		return;
++
++	mutex_lock(&apple_dart_port_reset_lock);
++	if (dev->driver == &apple_dart_driver.driver) {
++		dart = dev_get_drvdata(dev);
++		if (dart && dart->port_reset_held) {
++			WRITE_ONCE(dart->port_reset_held, false);
++			release = true;
++		}
++	}
++	mutex_unlock(&apple_dart_port_reset_lock);
++
++	if (release) {
++		pm_runtime_put(dev);
++		put_device(dev);
++		module_put(THIS_MODULE);
++	}
++}
++EXPORT_SYMBOL_GPL(apple_dart_release_reset_hold);
++
+ /*
+  * A firmware-driven sleep takes the DARTs in the noirq phase, which every device finishes
+  * before any early resume: coprocessors such as the PMP and SIO restart their firmware in
+@@ -10585,6 +10672,10 @@ static int apple_dart_system_suspend(struct device *dev)
+ 		dev_err(dev, "refusing sleep after failed narrowed translation restore\n");
+ 		return -EIO;
+ 	}
++	if (READ_ONCE(dart->port_reset_held)) {
++		dev_err(dev, "refusing suspend: PCIe port still held in reset after failed restore\n");
++		return -EBUSY;
++	}
+ 	if (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))
+ 		return 0;
+ 	/*
+@@ -10638,6 +10729,10 @@ static __maybe_unused int apple_dart_sys_suspend_noirq(struct device *dev)
+ {
+ 	struct apple_dart *dart = dev_get_drvdata(dev);
+ 
++	if (READ_ONCE(dart->port_reset_held)) {
++		dev_err(dev, "refusing suspend: PCIe port still held in reset after failed restore\n");
++		return -EBUSY;
++	}
+ 	if (READ_ONCE(dart->m5_sleep_owner) || READ_ONCE(dart->display_dark)) {
+ 		dart->v27_noirq_skip = true;
+ 		return 0;
+diff --git a/drivers/pci/controller/pcie-apple-radio.c b/drivers/pci/controller/pcie-apple-radio.c
+index a59db172e658d..c8276058846fa 100644
+--- a/drivers/pci/controller/pcie-apple-radio.c
++++ b/drivers/pci/controller/pcie-apple-radio.c
+@@ -857,7 +857,14 @@ static void apple_radio_ports_save(struct apple_radio_sleep *s)
+ 		struct apple_pcie_port *port = o->port;
+ 		int idx;
+ 
++		if (port->sd_off) {
++			o->up = false;
++			continue;
++		}
+ 		o->up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
++		if (port->card_detect && o->up && !READ_ONCE(port->link_failed) &&
++		    apple_pcie_sd_uses_t8132_restore(s->pcie, port))
++			apple_pcie_t8132_save_port(port);
+ 		port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
+ 		for_each_set_bit(idx, port->sid_map, port->sid_map_sz)
+ 			port->saved_rid2sid[idx] =
+diff --git a/drivers/pci/controller/pcie-apple.c b/drivers/pci/controller/pcie-apple.c
+index 60c974210c388..248d87cfbe8ae 100644
+--- a/drivers/pci/controller/pcie-apple.c
++++ b/drivers/pci/controller/pcie-apple.c
+@@ -44,6 +44,7 @@
+ #include <linux/ratelimit.h>
+ #include <linux/rcupdate.h>
+ #include <linux/reset.h>
++#include <linux/slab.h>
+ #include <linux/soc/apple/dart.h>
+ #include <linux/soc/apple/dart-cio.h>
+ #include <linux/soc/apple/dart-sleep.h>
+@@ -52,6 +53,8 @@
+ #include <linux/soc/apple/tunable.h>
+ #include <linux/suspend.h>
+ #include <linux/blkdev.h>
++#include <linux/workqueue.h>
++#include <linux/interrupt.h>
+ 
+ #include "../pci.h"
+ #include "pci-host-common.h"
+@@ -76,6 +79,20 @@ static bool s2idle_keep_link = true;
+ module_param(s2idle_keep_link, bool, 0644);
+ MODULE_PARM_DESC(s2idle_keep_link, "Keep tunneled links up through suspend-to-idle");
+ 
++/* The card reader ports whose slot can power them down (apple_pcie_sd_init()). */
++static LIST_HEAD(apple_pcie_sd_ports);
++static DEFINE_MUTEX(apple_pcie_sd_lock);
++/* Under apple_pcie_sd_lock: from the sleep notifier's PREPARE to its POST. */
++static bool apple_pcie_sd_sleeping;
++/* Under apple_pcie_sd_lock: ports currently being restored/stopped in apple_pcie_sd_stop(). */
++static unsigned int apple_pcie_sd_stopping;
++/*
++ * Serialises the sleep notifier's registration. The notifier takes apple_pcie_sd_lock with the
++ * notifier chain held, so the chain is never entered with apple_pcie_sd_lock held.
++ */
++static DEFINE_MUTEX(apple_pcie_sd_nb_lock);
++static bool apple_pcie_sd_pm_nb_registered;
++
+ /* Lets the NHI take a tunneled PCIe-C port through a deep sleep. */
+ static bool cio_s2r = true;
+ module_param(cio_s2r, bool, 0400);
+@@ -875,8 +892,33 @@ struct apple_pcie_port {
+ 	u32			saved_link_mode;
+ 	u32			saved_link_width;
+ 	u32			saved_lnkcap;
++
++	/* A card reader port with a card-detect line (apple_pcie_sd_init()) */
++	struct gpio_desc	*card_detect;
++	int			sd_irq;		/* card detect, enabled once the bus is scanned */
++	bool			sd_started;	/* apple_pcie_sd_start() has run */
++	bool			sd_asleep;	/* card detect off across a system sleep */
++	struct delayed_work	sd_work;
++	struct list_head	sd_entry;
++	bool			sd_off;		/* powered down for an empty slot */
++	bool			sd_lost_power;	/* APCIe lost power while sd_off */
++	unsigned int		sd_retries;	/* bounded power-up retries with card present */
++	struct pci_dev		*sd_rp_held;	/* its root port, kept active while it is down */
++	struct pci_saved_state	*sd_rp_state;	/* root port config saved before sd_off */
++	u8			sd_rp_pm_cap;	/* root port PM cap offset saved across sd_off */
++	u8			sd_rp_pme_support; /* root port PME mask saved across sd_off */
++	bool			sd_rp_bridge_d3;   /* root port bridge_d3 saved across sd_off */
++	bool			sd_rp_pm_saved;	   /* root port PM fields masked while sd_off */
++	struct device		*sd_dart;	/* its DART, kept active while it is down */
+ };
+ 
++static int apple_pcie_t8132_port_alloc_sleep(struct platform_device *pdev,
++					     struct apple_pcie_port *port);
++static void apple_pcie_t8132_save_port(struct apple_pcie_port *port);
++static int apple_pcie_t8132_port_clock(struct apple_pcie_port *port);
++static void apple_pcie_t8132_port_limits(struct apple_pcie_port *port);
++static void apple_pcie_t8132_port_routes(struct apple_pcie_port *port);
++
+ static bool apple_radio_writer_closed(struct apple_pcie *pcie);
+ static bool apple_radio_config_allowed(struct apple_pcie *pcie);
+ static void __noreturn apple_radio_terminal(void);
+@@ -3673,6 +3715,766 @@ static bool apple_pcie_port_is_managed(struct apple_pcie_port *port)
+ 	return managed;
+ }
+ 
++/*
++ * A card reader port powered down while its slot is empty. On the J604 macOS keeps the SD
++ * reader's link off with no card in: its root port and endpoint read all ones, and the Apple
++ * device tree routes the slot's card detect to an SMC input, so the card is seen while the
++ * reader itself has no power. An empty slot takes the reader off the bus, saves and gates its
++ * DART, masks root-port PM fields so sleep/resume never touches an inaccessible PMCSR, saves
++ * root-port config and T8132 port state, holds the endpoint in reset and cuts its rail. Across
++ * system suspend an empty port stays powered down; on card insertion it restores port clocks,
++ * limits and routes if APCIe lost power, brings the rail back, resets the endpoint, trains the
++ * link, resumes its DART, restores root-port PM/config and rescans only its subordinate bus.
++ */
++#define APPLE_PCIE_SD_DEBOUNCE_MS	200
++#define APPLE_PCIE_SD_POWER_UP_RETRIES	3
++#define APPLE_PCIE_SD_RETRY_BASE_MS	500
++
++static void apple_pcie_sd_pm_nb_sync_locked(void);
++
++static struct device *apple_pcie_sd_find_dart(struct apple_pcie *pcie, struct pci_dev *rp)
++{
++	struct of_phandle_args args = {};
++	struct platform_device *pdev;
++	int ret;
++
++	if (!rp || !rp->subordinate)
++		return ERR_PTR(-ENODEV);
++	ret = of_map_iommu_id(pcie->dev->of_node, PCI_DEVID(rp->subordinate->number, 0), &args);
++	if (ret)
++		return ERR_PTR(ret);
++	/* No iommu-map: the port's endpoint is not behind a DART, so there is none to hold. */
++	if (!args.np)
++		return NULL;
++	pdev = of_find_device_by_node(args.np);
++	of_node_put(args.np);
++	if (!pdev)
++		return ERR_PTR(-ENODEV);
++	return &pdev->dev;
++}
++
++static void apple_pcie_sd_retain_dart(struct apple_pcie_port *port)
++{
++	struct device *dart = port->sd_dart;
++	int ret;
++
++	if (!dart)
++		return;
++	port->sd_dart = NULL;
++	/*
++	 * Hand ownership to apple-dart before dropping our own reference so the DART stays
++	 * active and rejects system sleep even across final pcie-apple module unload.
++	 */
++	ret = apple_dart_retain_reset_hold(dart);
++	if (ret)
++		dev_warn(port->pcie->dev,
++			 "port %pOF: could not retain DART reset hold (%d)\n",
++			 port->np, ret);
++	pm_runtime_put(dart);
++	put_device(dart);
++}
++
++/*
++ * Once the port is stopped and its endpoint held in reset, a read of the port's DART registers
++ * can end in a synchronous external abort and an SError: on the J604 the boot stopped there,
++ * with dart-apcie2's TCR read from apple_dart_save_state(). Removing the endpoint drops the
++ * DART's last runtime PM reference, and its runtime suspend, which saves those registers, runs
++ * later from the PM workqueue, so it can land after the port is stopped. Hold the DART active
++ * from before the endpoint goes until the reader is back: nothing reads it while it is down.
++ */
++static int apple_pcie_sd_hold_dart(struct apple_pcie *pcie, struct apple_pcie_port *port,
++				   struct pci_dev *rp)
++{
++	struct device *dart;
++	int ret;
++
++	if (port->sd_dart)
++		return 0;
++	dart = apple_pcie_sd_find_dart(pcie, rp);
++	if (IS_ERR(dart))
++		return PTR_ERR(dart);
++	if (!dart)
++		return 0;
++	ret = pm_runtime_resume_and_get(dart);
++	if (ret < 0) {
++		put_device(dart);
++		return ret;
++	}
++	port->sd_dart = dart;
++	return 0;
++}
++
++/* With pcie->lock held: the port's link stopped, its endpoint in reset and its rail off. */
++static void apple_pcie_sd_port_off(struct apple_pcie *pcie, struct apple_pcie_port *port)
++{
++	WRITE_ONCE(port->link_failed, true);
++	apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
++	rmw_clear(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
++	gpiod_direction_output(port->perst, 1);
++	if (port->pwren_gpio)
++		gpiod_set_value_cansleep(port->pwren_gpio, 0);
++	port->sd_off = true;
++}
++
++static void apple_pcie_sd_restore_rp_pm(struct apple_pcie_port *port, struct pci_dev *rp)
++{
++	if (!port->sd_rp_pm_saved)
++		return;
++	rp->pm_cap = port->sd_rp_pm_cap;
++	rp->pme_support = port->sd_rp_pme_support;
++	rp->bridge_d3 = port->sd_rp_bridge_d3;
++	port->sd_rp_pm_saved = false;
++}
++
++static bool apple_pcie_sd_uses_t8132_restore(struct apple_pcie *pcie,
++					     struct apple_pcie_port *port)
++{
++	return pcie->t8132_sleep ||
++	       (pcie->radio && pcie->hw->t8132_sleep && port->phy);
++}
++
++static void apple_pcie_sd_release_rp(struct apple_pcie_port *port);
++
++static void apple_pcie_sd_power_down(struct apple_pcie *pcie, struct apple_pcie_port *port)
++{
++	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
++	bool link_was_failed = READ_ONCE(port->link_failed);
++	struct pci_dev *rp, *dev, *tmp;
++	int ret;
++
++	pci_lock_rescan_remove();
++	rp = bridge->bus ? pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0)) : NULL;
++	if (!rp) {
++		pci_unlock_rescan_remove();
++		dev_warn(pcie->dev, "port %pOF: root port missing, reader stays powered\n",
++			 port->np);
++		return;
++	}
++	/*
++	 * With the endpoint off the root port's config space reads all ones, as on macOS, so the
++	 * PCI core must not move it between D-states until the reader is back: a childless port
++	 * runtime-suspends, and its D0 -> D3hot (and a config read's D3cold -> D0) then fail as
++	 * "device inaccessible". Keep it active, from while it still answers.
++	 */
++	if (!port->sd_rp_held) {
++		ret = pm_runtime_resume_and_get(&rp->dev);
++		if (ret < 0) {
++			pci_dev_put(rp);
++			pci_unlock_rescan_remove();
++			dev_warn(pcie->dev,
++				 "port %pOF: could not hold root port (%d), reader stays powered\n",
++				 port->np, ret);
++			return;
++		}
++		port->sd_rp_held = pci_dev_get(rp);
++	}
++	/* The port's reset takes the root port's config too: kept across sleeps for power-up. */
++	ret = pci_save_state(port->sd_rp_held);
++	if (ret) {
++		apple_pcie_sd_release_rp(port);
++		pci_dev_put(rp);
++		pci_unlock_rescan_remove();
++		dev_warn(pcie->dev,
++			 "port %pOF: could not save root port state (%d), reader stays powered\n",
++			 port->np, ret);
++		return;
++	}
++	kfree(port->sd_rp_state);
++	port->sd_rp_state = pci_store_saved_state(port->sd_rp_held);
++	if (!port->sd_rp_state) {
++		apple_pcie_sd_release_rp(port);
++		pci_dev_put(rp);
++		pci_unlock_rescan_remove();
++		dev_warn(pcie->dev,
++			 "port %pOF: could not store root port state, reader stays powered\n",
++			 port->np);
++		return;
++	}
++	ret = apple_pcie_sd_hold_dart(pcie, port, rp);
++	if (ret) {
++		/* No power-down without the DART held: the next card event tries again. */
++		apple_pcie_sd_release_rp(port);
++		pci_dev_put(rp);
++		pci_unlock_rescan_remove();
++		dev_warn(pcie->dev, "port %pOF: could not hold its DART (%d), reader stays powered\n",
++			 port->np, ret);
++		return;
++	}
++	if (rp->subordinate)
++		list_for_each_entry_safe_reverse(dev, tmp, &rp->subordinate->devices, bus_list)
++			pci_stop_and_remove_bus_device(dev);
++	/*
++	 * While the empty reader is powered down its root port's config space reads
++	 * all ones, so prevent PCI core sleep transitions from touching PMCSR or
++	 * marking the root port D3cold. Restore these fields before config restore
++	 * and bus rescan when the reader comes back.
++	 */
++	if (!port->sd_rp_pm_saved) {
++		port->sd_rp_pm_cap = rp->pm_cap;
++		port->sd_rp_pme_support = rp->pme_support;
++		port->sd_rp_bridge_d3 = rp->bridge_d3;
++		rp->pm_cap = 0;
++		rp->pme_support = 0;
++		rp->bridge_d3 = false;
++		port->sd_rp_pm_saved = true;
++	}
++	/*
++	 * Save and gate the port's DART while PERST is still deasserted so neither
++	 * runtime PM nor system suspend reads its registers while the port is down.
++	 * If link_failed is already set (for example after a failed deep-sleep
++	 * restore), preserve any earlier saved DART/T8132 state and sd_lost_power
++	 * instead of snapshotting an unrestored port.
++	 */
++	if (port->sd_dart) {
++		if (!link_was_failed)
++			apple_dart_state_save(port->sd_dart);
++		apple_dart_quiesce_commands(port->sd_dart);
++	}
++
++	mutex_lock(&pcie->lock);
++	if (!link_was_failed && apple_pcie_sd_uses_t8132_restore(pcie, port))
++		apple_pcie_t8132_save_port(port);
++	apple_pcie_sd_port_off(pcie, port);
++	if (!link_was_failed)
++		port->sd_lost_power = false;
++	mutex_unlock(&pcie->lock);
++
++	pci_dev_put(rp);
++	pci_unlock_rescan_remove();
++	dev_info(pcie->dev, "port %pOF: slot empty, reader powered down\n", port->np);
++}
++
++/* The reader is back (or the port goes away): its root port's runtime PM is the core's again. */
++static void apple_pcie_sd_release_rp(struct apple_pcie_port *port)
++{
++	struct pci_dev *rp = port->sd_rp_held;
++	struct device *dart = port->sd_dart;
++
++	kfree(port->sd_rp_state);
++	port->sd_rp_state = NULL;
++	/* After the rescan: the reader's own streams hold the DART again. */
++	port->sd_dart = NULL;
++	if (dart) {
++		pm_runtime_put(dart);
++		put_device(dart);
++	}
++	if (!rp)
++		return;
++	apple_pcie_sd_restore_rp_pm(port, rp);
++	port->sd_rp_held = NULL;
++	pm_runtime_put(&rp->dev);
++	pci_dev_put(rp);
++}
++
++static int apple_pcie_sd_resume_dart(struct device *dart)
++{
++	int ret;
++
++	ret = apple_dart_host_resume(dart);
++	if (ret == -EINVAL) {
++		ret = apple_dart_resume_commands(dart);
++		if (!ret)
++			ret = apple_dart_state_restore(dart);
++	}
++	if (ret)
++		apple_dart_quiesce_commands(dart);
++	return ret;
++}
++
++static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_port *port)
++{
++	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
++	bool t8132_restore = apple_pcie_sd_uses_t8132_restore(pcie, port);
++	bool restored_t8132;
++	struct pci_dev *rp;
++	u16 lnksta = 0;
++	int attempt, ret;
++	u32 stat;
++
++	mutex_lock(&pcie->lock);
++	restored_t8132 = port->sd_lost_power && t8132_restore;
++	if (restored_t8132) {
++		ret = apple_pcie_t8132_port_clock(port);
++		if (ret)
++			goto off;
++		apple_pcie_t8132_port_routes(port);
++	}
++	if (port->pwren_gpio) {
++		ret = gpiod_set_value_cansleep(port->pwren_gpio, 1);
++		if (ret)
++			goto off;
++		msleep(pcie->hw->pwren_on_ms ?: 100);
++	}
++	/*
++	 * As probe does: the endpoint reset, then training with its endpoint-reset retries.
++	 * PORT_PERST_OFF resets the root-port DBI core, so apply the T8132 RC tunables and
++	 * link limits after each reset once PORT_STATUS_READY is set.
++	 */
++	ret = apple_pcie_port_reset_endpoint(pcie, port);
++	for (attempt = 0; !ret; attempt++) {
++		if (t8132_restore)
++			apple_pcie_t8132_port_limits(port);
++		apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
++		ret = readl_relaxed_poll_timeout(port->base + PORT_LINKSTS, stat,
++						 stat & PORT_LINKSTS_UP, 1000,
++						 link_up_timeout * USEC_PER_MSEC);
++		if (!ret || attempt == LINK_RESET_RETRIES)
++			break;
++		ret = apple_pcie_port_reset_endpoint(pcie, port);
++	}
++	if (ret)
++		goto off;
++
++	/* The link-up event of the training is not one to report. */
++	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
++	mutex_unlock(&pcie->lock);
++
++	/*
++	 * Restore the port's DART before publishing the port as up or rescanning
++	 * the endpoint. If DART restore fails (for example a TLB timeout), re-gate
++	 * the DART, park the port again preserving sd_off / sd_lost_power and all
++	 * holds, and return the error so apple_pcie_sd_work() retries with backoff.
++	 */
++	if (port->sd_dart) {
++		ret = apple_pcie_sd_resume_dart(port->sd_dart);
++		if (ret) {
++			mutex_lock(&pcie->lock);
++			apple_pcie_sd_port_off(pcie, port);
++			mutex_unlock(&pcie->lock);
++			dev_err(pcie->dev,
++				"port %pOF: reader DART restore failed (%d); keeping reader off\n",
++				port->np, ret);
++			return ret;
++		}
++	}
++
++	mutex_lock(&pcie->lock);
++	WRITE_ONCE(port->link_failed, false);
++	port->sd_off = false;
++	port->sd_lost_power = false;
++	if (restored_t8132)
++		apple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);
++	apple_pcie_port_enable_irq(port);
++	if (pcie->t8132_sleep)
++		apple_sleep_apcie_port_up(port->idx);
++	rp = bridge->bus ? pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0)) : NULL;
++	if (rp)
++		pcie_capability_read_word(rp, PCI_EXP_LNKSTA, &lnksta);
++	pci_dev_put(rp);
++	dev_info(pcie->dev, "port %pOF: card in, reader up: gen %u x%u, %d endpoint resets\n",
++		 port->np, (u32)FIELD_GET(PCI_EXP_LNKSTA_CLS, lnksta),
++		 (u32)FIELD_GET(PCI_EXP_LNKSTA_NLW, lnksta), attempt);
++	mutex_unlock(&pcie->lock);
++
++	pci_lock_rescan_remove();
++	/*
++	 * The root port comes back at its reset values: bus numbers 0, no window, memory
++	 * decoding off. The PCI core renumbers the bus but sets no window up for a bridge it
++	 * has enabled, so every read of the reader's BAR came back all ones. As the radio's
++	 * Neo path does before its link, the state saved at the power-down goes back first.
++	 */
++	if (port->sd_rp_held) {
++		apple_pcie_sd_restore_rp_pm(port, port->sd_rp_held);
++		if (port->sd_rp_held->current_state != PCI_D0)
++			pci_set_power_state(port->sd_rp_held, PCI_D0);
++		if (port->sd_rp_state)
++			pci_load_and_free_saved_state(port->sd_rp_held, &port->sd_rp_state);
++		pci_restore_state(port->sd_rp_held);
++	}
++	if (port->sd_rp_held && port->sd_rp_held->subordinate)
++		pci_rescan_bus(port->sd_rp_held->subordinate);
++	else if (bridge->bus)
++		pci_rescan_bus(bridge->bus);
++	pci_unlock_rescan_remove();
++	if (port->sd_dart)
++		apple_dart_release_reset_hold(port->sd_dart);
++	apple_pcie_sd_release_rp(port);
++	return 0;
++
++off:
++	/* As the power-down leaves it: no rail, endpoint in reset, as sd_off says. */
++	apple_pcie_sd_port_off(pcie, port);
++	mutex_unlock(&pcie->lock);
++	/* Still off: apple_pcie_sd_work() retries with backoff while a card is present. */
++	dev_err(pcie->dev, "port %pOF: reader did not come up: %d\n", port->np, ret);
++	return ret;
++}
++
++static void apple_pcie_sd_work(struct work_struct *work)
++{
++	struct apple_pcie_port *port = container_of(to_delayed_work(work), struct apple_pcie_port,
++						    sd_work);
++	int present = gpiod_get_value_cansleep(port->card_detect);
++	bool off, link_down;
++	int ret;
++
++	if (present < 0)
++		return;
++	off = !present;
++	if (off) {
++		WRITE_ONCE(port->sd_retries, 0);
++		if (!port->sd_off)
++			apple_pcie_sd_power_down(port->pcie, port);
++		return;
++	}
++
++	link_down = READ_ONCE(port->link_failed) ||
++		    (port->base &&
++		     !(apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP));
++	if (!port->sd_off && !link_down) {
++		WRITE_ONCE(port->sd_retries, 0);
++		return;
++	}
++
++	/*
++	 * If probe or sleep resume left the link down with a card in, the root port is
++	 * still active on the bus: park it first so its root port and DART are held and
++	 * any attached endpoint is unbound before apple_pcie_sd_power_up() resets it.
++	 */
++	if (!port->sd_off) {
++		apple_pcie_sd_power_down(port->pcie, port);
++		if (!port->sd_off)
++			return;
++	}
++
++	ret = apple_pcie_sd_power_up(port->pcie, port);
++	if (!ret) {
++		WRITE_ONCE(port->sd_retries, 0);
++		return;
++	}
++
++	if (port->sd_retries < APPLE_PCIE_SD_POWER_UP_RETRIES) {
++		unsigned int delay_ms = APPLE_PCIE_SD_RETRY_BASE_MS << port->sd_retries;
++
++		port->sd_retries++;
++		dev_warn(port->pcie->dev,
++			 "port %pOF: retrying reader power-up (%u/%u) in %u ms\n",
++			 port->np, port->sd_retries, APPLE_PCIE_SD_POWER_UP_RETRIES, delay_ms);
++		queue_delayed_work(system_freezable_wq, &port->sd_work,
++				   msecs_to_jiffies(delay_ms));
++	} else {
++		dev_err(port->pcie->dev,
++			"port %pOF: reader power-up failed after %u retries; waiting for next card event\n",
++			port->np, port->sd_retries);
++	}
++}
++
++static irqreturn_t apple_pcie_sd_cd_irq(int irq, void *data)
++{
++	struct apple_pcie_port *port = data;
++
++	WRITE_ONCE(port->sd_retries, 0);
++	mod_delayed_work(system_freezable_wq, &port->sd_work,
++			 msecs_to_jiffies(APPLE_PCIE_SD_DEBOUNCE_MS));
++	return IRQ_HANDLED;
++}
++
++/*
++ * While a card reader port is powered down for an empty slot, its DART is
++ * already saved and command-gated, its root-port PM fields are masked, and its
++ * T8132 port state is saved before power-down. Keep it powered down across
++ * system suspend (avoiding waking or rescanning the empty slot, which can
++ * disturb sibling functions or fail sleep) and check the slot on resume for a
++ * card inserted while asleep. Only hibernation brings an off port back up
++ * before snapshotting.
++ *
++ * The prepare notifiers run before the freezable workqueues freeze, so a card
++ * edge could queue the port's work again and run it beside prepare. The
++ * card-detect interrupt, its only other source, is off from before the work is
++ * cancelled until the sleep is over.
++ */
++static int apple_pcie_sd_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct apple_pcie_port *port;
++	int ret = 0;
++
++	switch (action) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++		mutex_lock(&apple_pcie_sd_lock);
++		if (apple_pcie_sd_stopping) {
++			mutex_unlock(&apple_pcie_sd_lock);
++			return notifier_from_errno(-EBUSY);
++		}
++		apple_pcie_sd_sleeping = true;
++		list_for_each_entry(port, &apple_pcie_sd_ports, sd_entry) {
++			if (port->sd_started && !port->sd_asleep) {
++				disable_irq(port->sd_irq);
++				port->sd_asleep = true;
++			}
++			cancel_delayed_work_sync(&port->sd_work);
++			if (action == PM_HIBERNATION_PREPARE && port->sd_off) {
++				ret = apple_pcie_sd_power_up(port->pcie, port);
++				if (ret)
++					break;
++			}
++		}
++		if (ret) {
++			unsigned long delay = msecs_to_jiffies(APPLE_PCIE_SD_DEBOUNCE_MS);
++
++			apple_pcie_sd_sleeping = false;
++			list_for_each_entry(port, &apple_pcie_sd_ports, sd_entry) {
++				if (!port->sd_asleep)
++					continue;
++				port->sd_asleep = false;
++				if (!port->sd_started)
++					continue;
++				WRITE_ONCE(port->sd_retries, 0);
++				enable_irq(port->sd_irq);
++				mod_delayed_work(system_freezable_wq, &port->sd_work, delay);
++			}
++		}
++		mutex_unlock(&apple_pcie_sd_lock);
++		return notifier_from_errno(ret);
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++		mutex_lock(&apple_pcie_sd_lock);
++		apple_pcie_sd_sleeping = false;
++		list_for_each_entry(port, &apple_pcie_sd_ports, sd_entry) {
++			if (!port->sd_started)
++				continue;
++			if (port->sd_asleep) {
++				port->sd_asleep = false;
++				enable_irq(port->sd_irq);
++			}
++			WRITE_ONCE(port->sd_retries, 0);
++			mod_delayed_work(system_freezable_wq, &port->sd_work,
++					 msecs_to_jiffies(APPLE_PCIE_SD_DEBOUNCE_MS));
++		}
++		mutex_unlock(&apple_pcie_sd_lock);
++		break;
++	}
++	return NOTIFY_OK;
++}
++
++static struct notifier_block apple_pcie_sd_pm_nb = {
++	.notifier_call = apple_pcie_sd_pm_notify,
++};
++
++/* Under apple_pcie_sd_nb_lock: keep the sleep notifier armed while any port needs it. */
++static void apple_pcie_sd_pm_nb_sync_locked(void)
++{
++	bool need;
++
++	mutex_lock(&apple_pcie_sd_lock);
++	need = !list_empty(&apple_pcie_sd_ports) || apple_pcie_sd_stopping;
++	mutex_unlock(&apple_pcie_sd_lock);
++
++	if (need && !apple_pcie_sd_pm_nb_registered) {
++		if (!register_pm_notifier(&apple_pcie_sd_pm_nb))
++			apple_pcie_sd_pm_nb_registered = true;
++	} else if (!need && apple_pcie_sd_pm_nb_registered) {
++		unregister_pm_notifier(&apple_pcie_sd_pm_nb);
++		apple_pcie_sd_pm_nb_registered = false;
++		mutex_lock(&apple_pcie_sd_lock);
++		if (list_empty(&apple_pcie_sd_ports))
++			apple_pcie_sd_sleeping = false;
++		mutex_unlock(&apple_pcie_sd_lock);
++	}
++}
++
++static void apple_pcie_sd_list(struct apple_pcie_port *port)
++{
++	mutex_lock(&apple_pcie_sd_nb_lock);
++	mutex_lock(&apple_pcie_sd_lock);
++	list_add_tail(&port->sd_entry, &apple_pcie_sd_ports);
++	mutex_unlock(&apple_pcie_sd_lock);
++	apple_pcie_sd_pm_nb_sync_locked();
++	mutex_unlock(&apple_pcie_sd_nb_lock);
++}
++
++/* Off the sleep notifier's list; a second call does nothing. */
++static void apple_pcie_sd_unlist(struct apple_pcie_port *port)
++{
++	mutex_lock(&apple_pcie_sd_nb_lock);
++	mutex_lock(&apple_pcie_sd_lock);
++	if (!list_empty(&port->sd_entry))
++		list_del_init(&port->sd_entry);
++	mutex_unlock(&apple_pcie_sd_lock);
++	apple_pcie_sd_pm_nb_sync_locked();
++	mutex_unlock(&apple_pcie_sd_nb_lock);
++}
++
++static void apple_pcie_sd_stop_begin(struct apple_pcie_port *port)
++{
++	mutex_lock(&apple_pcie_sd_nb_lock);
++	mutex_lock(&apple_pcie_sd_lock);
++	if (!list_empty(&port->sd_entry))
++		list_del_init(&port->sd_entry);
++	apple_pcie_sd_stopping++;
++	mutex_unlock(&apple_pcie_sd_lock);
++	apple_pcie_sd_pm_nb_sync_locked();
++	mutex_unlock(&apple_pcie_sd_nb_lock);
++}
++
++static void apple_pcie_sd_stop_end(void)
++{
++	mutex_lock(&apple_pcie_sd_nb_lock);
++	mutex_lock(&apple_pcie_sd_lock);
++	apple_pcie_sd_stopping--;
++	mutex_unlock(&apple_pcie_sd_lock);
++	apple_pcie_sd_pm_nb_sync_locked();
++	mutex_unlock(&apple_pcie_sd_nb_lock);
++}
++
++/*
++ * Registered before the card-detect interrupt, so devres frees the interrupt first: once the
++ * work is cancelled here nothing can queue it again. After .remove there is nothing left to put
++ * back (apple_pcie_sd_stop() did it); this covers a probe that fails after the port is set up.
++ */
++static void apple_pcie_sd_remove(void *data)
++{
++	struct apple_pcie_port *port = data;
++
++	apple_pcie_sd_unlist(port);
++	cancel_delayed_work_sync(&port->sd_work);
++	apple_pcie_sd_release_rp(port);
++}
++
++/*
++ * A port node with card-detect-gpios gets the card-detect interrupt. Without the line, or without
++ * an interrupt for it, the port stays as it is: the feature is absent, the port is not affected.
++ * apple_pcie_probe_port() has already deferred the probe while the line's provider is missing.
++ * The interrupt stays off until apple_pcie_sd_start(): nothing is decided before the bus scan.
++ */
++static void apple_pcie_sd_init(struct apple_pcie *pcie, struct apple_pcie_port *port)
++{
++	struct gpio_desc *cd;
++	int irq, ret;
++
++	if (!port->perst || !of_property_present(port->np, "card-detect-gpios"))
++		return;
++	cd = devm_fwnode_gpiod_get(pcie->dev, of_fwnode_handle(port->np), "card-detect",
++				   GPIOD_IN, "SD card detect");
++	irq = IS_ERR(cd) ? PTR_ERR(cd) : gpiod_to_irq(cd);
++	if (irq == -EPROBE_DEFER) {
++		dev_warn(pcie->dev, "port %pOF: card-detect provider gone since probe, reader stays powered\n",
++			 port->np);
++		return;
++	}
++	if (irq < 0) {
++		dev_info(pcie->dev, "port %pOF: no card-detect interrupt (%d), reader stays powered\n",
++			 port->np, irq);
++		return;
++	}
++
++	port->card_detect = cd;
++	port->sd_irq = irq;
++	if (pcie->hw->t8132_sleep && port->phy) {
++		ret = apple_pcie_t8132_port_alloc_sleep(to_platform_device(pcie->dev), port);
++		if (ret) {
++			dev_warn(pcie->dev,
++				 "port %pOF: sleep-save setup failed (%d), reader stays powered\n",
++				 port->np, ret);
++			port->card_detect = NULL;
++			return;
++		}
++	}
++	INIT_DELAYED_WORK(&port->sd_work, apple_pcie_sd_work);
++	INIT_LIST_HEAD(&port->sd_entry);
++	apple_pcie_sd_list(port);
++	if (devm_add_action_or_reset(pcie->dev, apple_pcie_sd_remove, port)) {
++		port->card_detect = NULL;
++		return;
++	}
++
++	ret = devm_request_threaded_irq(pcie->dev, irq, NULL, apple_pcie_sd_cd_irq,
++					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT |
++					IRQF_NO_AUTOEN, "apple-pcie-sd-cd", port);
++	if (ret) {
++		dev_info(pcie->dev, "port %pOF: card-detect interrupt refused (%d), reader stays powered\n",
++			 port->np, ret);
++		devm_release_action(pcie->dev, apple_pcie_sd_remove, port);
++		port->card_detect = NULL;
++	}
++}
++
++/*
++ * The first look at the slot, from probe once the bus scan has enumerated the reader: the slot
++ * is read now, and from here on every card-detect edge is acted on. Under the sleep notifier's
++ * lock, so a PREPARE sees the port either not started or started with its interrupt on. Inside
++ * a system sleep the interrupt stays off and the notifier's POST turns it on and reads the slot.
++ */
++static void apple_pcie_sd_start(struct apple_pcie *pcie)
++{
++	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
++	struct apple_pcie_port *port;
++
++	pci_lock_rescan_remove();
++	list_for_each_entry(port, &pcie->ports, entry) {
++		struct pci_dev *rp;
++		struct device *dart;
++
++		if (!port->base || READ_ONCE(port->link_failed) ||
++		    !(apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP))
++			continue;
++		rp = bridge->bus ? pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0)) : NULL;
++		if (!rp)
++			continue;
++		dart = apple_pcie_sd_find_dart(pcie, rp);
++		pci_dev_put(rp);
++		if (!IS_ERR_OR_NULL(dart)) {
++			apple_dart_release_reset_hold(dart);
++			put_device(dart);
++		}
++	}
++	pci_unlock_rescan_remove();
++
++	mutex_lock(&apple_pcie_sd_lock);
++	list_for_each_entry(port, &pcie->ports, entry) {
++		if (!port->card_detect || port->sd_started)
++			continue;
++		port->sd_started = true;
++		if (apple_pcie_sd_sleeping) {
++			port->sd_asleep = true;
++			continue;
++		}
++		enable_irq(port->sd_irq);
++		mod_delayed_work(system_freezable_wq, &port->sd_work, 0);
++	}
++	mutex_unlock(&apple_pcie_sd_lock);
++}
++
++/*
++ * From .remove, before the root bus goes: no card-detect edge, sleep notifier or queued work may
++ * reach the bus after this. A port down for an empty slot is then powered up, as before a system
++ * sleep, so its root port and DART go back to runtime PM while the port is up and the root port
++ * is still on the bus. A DART that saves its state against a port in reset is the SError
++ * apple_pcie_sd_hold_dart() is there to prevent.
++ */
++static void apple_pcie_sd_stop(struct apple_pcie *pcie)
++{
++	struct apple_pcie_port *port;
++
++	list_for_each_entry(port, &pcie->ports, entry) {
++		if (!port->card_detect)
++			continue;
++		/*
++		 * Off the notifier's list first, so only this code owns the interrupt, while
++		 * keeping the notifier armed until restore finishes or its DART hold is retained.
++		 */
++		apple_pcie_sd_stop_begin(port);
++		if (port->sd_started && !port->sd_asleep)
++			disable_irq(port->sd_irq);
++		port->sd_started = false;
++		port->sd_asleep = false;
++		cancel_delayed_work_sync(&port->sd_work);
++		WRITE_ONCE(port->sd_retries, 0);
++		if (port->sd_off && apple_pcie_sd_power_up(pcie, port)) {
++			/*
++			 * Still in reset: retain ownership of the DART hold so the DART stays
++			 * active and system sleep stays blocked while the port is down, and a
++			 * later reprobe or hold can balance or reclaim it.
++			 */
++			dev_warn(pcie->dev, "port %pOF: reader stays down, its DART stays active\n",
++				 port->np);
++			apple_pcie_sd_retain_dart(port);
++		}
++		apple_pcie_sd_release_rp(port);
++		apple_pcie_sd_stop_end();
++	}
++}
++
+ static void apple_pcie_t6030_unlink_port_dart(void *data)
+ {
+ 	struct apple_pcie_port *port = data;
+@@ -4152,6 +4954,7 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
+ 			apple_pcie_port_readl(port, PORT_LINKSTS),
+ 			pcie->piodma_supplier ? "waits for the bootstrap" : "blocked");
+ 
++	apple_pcie_sd_init(pcie, port);
+ 	return 0;
+ 
+ err_teardown:
+@@ -5205,6 +6008,24 @@ static int apple_pcie_probe_port(struct device_node *np)
+ 		gpiod_put(gd);
+ 	}
+ 
++	/*
++	 * A card reader's card detect: wait for its provider and the provider's interrupts, so
++	 * whether the port can power down does not depend on probe order. Any other error leaves
++	 * the port powered (apple_pcie_sd_init()).
++	 */
++	gd = fwnode_gpiod_get_index(of_fwnode_handle(np), "card-detect", 0,
++				    GPIOD_ASIS, "SD card detect");
++	if (IS_ERR(gd)) {
++		if (PTR_ERR(gd) == -EPROBE_DEFER)
++			return -EPROBE_DEFER;
++	} else {
++		int irq = gpiod_to_irq(gd);
++
++		gpiod_put(gd);
++		if (irq == -EPROBE_DEFER)
++			return irq;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -6240,18 +7061,50 @@ static int apple_pcie_t8132_get_dart(struct apple_pcie_port *port)
+ 	return ret;
+ }
+ 
+-/* What one port's recovery needs. Nothing outside the port's own data changes yet. */
+-static int apple_pcie_t8132_port_prepare(struct platform_device *pdev,
+-					 struct apple_pcie_port *port)
++static int apple_pcie_t8132_port_alloc_sleep(struct platform_device *pdev,
++					     struct apple_pcie_port *port)
+ {
+ 	static const char *const tables[] = {
+ 		"apple,tunable-port", "apple,tunable-rc",
+ 		"apple,tunable-rc-gen3", "apple,tunable-rc-gen4",
+ 	};
++	struct device *dev = &pdev->dev;
++	char name[16];
++
++	if (!port->saved_msimap) {
++		port->saved_msimap = devm_kcalloc(dev, port->pcie->nvecs,
++						  sizeof(*port->saved_msimap),
++						  GFP_KERNEL);
++		if (!port->saved_msimap)
++			return -ENOMEM;
++	}
++
++	snprintf(name, sizeof(name), "port%d", port->idx);
++	for (unsigned int i = 0; i < ARRAY_SIZE(tables); i++) {
++		struct apple_tunable *table;
++		struct resource *res;
++
++		/* The loader's, from the ADT's entry for this very port. */
++		if (port->sleep_tables[i] || !of_property_present(port->np, tables[i]))
++			continue;
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, i ? "config" : name);
++		if (!res)
++			return -ENODEV;
++		table = devm_apple_tunable_parse(dev, port->np, tables[i], res);
++		if (IS_ERR(table))
++			return PTR_ERR(table);
++		port->sleep_tables[i] = table;
++	}
++	return 0;
++}
++
++/* What one port's recovery needs. Nothing outside the port's own data changes yet. */
++static int apple_pcie_t8132_port_prepare(struct platform_device *pdev,
++					 struct apple_pcie_port *port)
++{
+ 	struct fwnode_handle *fwnode = of_fwnode_handle(port->np);
+ 	struct device *dev = &pdev->dev;
+ 	struct gpio_desc *gpio;
+-	char name[16];
+ 
+ 	if (!port->phy)
+ 		return -ENODEV;
+@@ -6275,28 +7128,7 @@ static int apple_pcie_t8132_port_prepare(struct platform_device *pdev,
+ 		return -EINVAL;
+ 	port->sleep_clkreq = gpio;
+ 
+-	port->saved_msimap = devm_kcalloc(dev, port->pcie->nvecs, sizeof(*port->saved_msimap),
+-					  GFP_KERNEL);
+-	if (!port->saved_msimap)
+-		return -ENOMEM;
+-
+-	snprintf(name, sizeof(name), "port%d", port->idx);
+-	for (unsigned int i = 0; i < ARRAY_SIZE(tables); i++) {
+-		struct apple_tunable *table;
+-		struct resource *res;
+-
+-		/* The loader's, from the ADT's entry for this very port. */
+-		if (!of_property_present(port->np, tables[i]))
+-			continue;
+-		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, i ? "config" : name);
+-		if (!res)
+-			return -ENODEV;
+-		table = devm_apple_tunable_parse(dev, port->np, tables[i], res);
+-		if (IS_ERR(table))
+-			return PTR_ERR(table);
+-		port->sleep_tables[i] = table;
+-	}
+-	return 0;
++	return apple_pcie_t8132_port_alloc_sleep(pdev, port);
+ }
+ 
+ static void apple_pcie_t8132_disown(void *data)
+@@ -6357,36 +7189,44 @@ static void __iomem *apple_pcie_t8132_dbi(struct apple_pcie_port *port)
+ 	return port->pcie->cfg->win + PCIE_ECAM_OFFSET(0, PCI_DEVFN(port->idx, 0), 0);
+ }
+ 
++static void apple_pcie_t8132_save_port(struct apple_pcie_port *port)
++{
++	struct apple_pcie *pcie = port->pcie;
++	void __iomem *dbi = apple_pcie_t8132_dbi(port);
++	int i;
++
++	port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
++	port->saved_appclk = apple_pcie_port_readl(port, PORT_APPCLK);
++	port->saved_msicfg = apple_pcie_port_readl(port, PORT_MSICFG);
++	port->saved_msibase = apple_pcie_port_readl(port, PORT_MSIBASE);
++	port->saved_msiaddr = apple_pcie_port_readl(port, pcie->hw->port_msiaddr);
++	port->saved_msiaddr_hi = apple_pcie_port_readl(port, pcie->hw->port_msiaddr_hi);
++	for (i = 0; i < port->sid_map_sz; i++)
++		port->saved_rid2sid[i] =
++			apple_pcie_port_readl(port, port_rid2sid_offset(port, i));
++	if (port->saved_msimap) {
++		for (i = 0; i < pcie->nvecs; i++)
++			port->saved_msimap[i] =
++				apple_pcie_port_readl(port, pcie->hw->port_msimap + 4 * i);
++	}
++	/* The loader's limits for the link */
++	port->saved_link_mode = FIELD_GET(NEO_DBI_PORT_LINK_MODE,
++					  readl(dbi + NEO_DBI_PORT_LINK_CONTROL));
++	port->saved_link_width = FIELD_GET(NEO_DBI_LINK_WIDTH,
++					   readl(dbi + NEO_DBI_WIDTH_SPEED_CONTROL));
++	port->saved_lnkcap = readl(dbi + NEO_DBI_CAP_LNKCAP);
++}
++
+ static int apple_pcie_t8132_suspend_noirq(struct apple_pcie *pcie)
+ {
+ 	struct apple_pcie_port *port;
+-	int i;
+ 
+ 	list_for_each_entry(port, &pcie->ports, entry) {
+-		void __iomem *dbi = apple_pcie_t8132_dbi(port);
+-
+-		/* Lost in an earlier sleep, its registers with it: what was saved then stays. */
+-		if (READ_ONCE(port->link_failed))
++		/* Lost in an earlier sleep or off for an empty slot: keep what was saved. */
++		if (port->sd_off || READ_ONCE(port->link_failed))
+ 			continue;
+ 		apple_pcie_port_disable_irq(port);
+-		port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
+-		port->saved_appclk = apple_pcie_port_readl(port, PORT_APPCLK);
+-		port->saved_msicfg = apple_pcie_port_readl(port, PORT_MSICFG);
+-		port->saved_msibase = apple_pcie_port_readl(port, PORT_MSIBASE);
+-		port->saved_msiaddr = apple_pcie_port_readl(port, pcie->hw->port_msiaddr);
+-		port->saved_msiaddr_hi = apple_pcie_port_readl(port, pcie->hw->port_msiaddr_hi);
+-		for (i = 0; i < port->sid_map_sz; i++)
+-			port->saved_rid2sid[i] =
+-				apple_pcie_port_readl(port, port_rid2sid_offset(port, i));
+-		for (i = 0; i < pcie->nvecs; i++)
+-			port->saved_msimap[i] =
+-				apple_pcie_port_readl(port, pcie->hw->port_msimap + 4 * i);
+-		/* The loader's limits for the link */
+-		port->saved_link_mode = FIELD_GET(NEO_DBI_PORT_LINK_MODE,
+-						  readl(dbi + NEO_DBI_PORT_LINK_CONTROL));
+-		port->saved_link_width = FIELD_GET(NEO_DBI_LINK_WIDTH,
+-						   readl(dbi + NEO_DBI_WIDTH_SPEED_CONTROL));
+-		port->saved_lnkcap = readl(dbi + NEO_DBI_CAP_LNKCAP);
++		apple_pcie_t8132_save_port(port);
+ 	}
+ 
+ 	pcie->t8132_sleep_down = true;
+@@ -6476,9 +7316,11 @@ static void apple_pcie_t8132_port_routes(struct apple_pcie_port *port)
+ 	apple_pcie_port_writel(port, port->saved_msicfg & ~PORT_MSICFG_EN, PORT_MSICFG);
+ 	for (i = 0; i < port->sid_map_sz; i++)
+ 		apple_pcie_rid2sid_write(port, i, port->saved_rid2sid[i]);
+-	for (i = 0; i < pcie->nvecs; i++)
+-		apple_pcie_port_writel(port, port->saved_msimap[i],
+-				       pcie->hw->port_msimap + 4 * i);
++	if (port->saved_msimap) {
++		for (i = 0; i < pcie->nvecs; i++)
++			apple_pcie_port_writel(port, port->saved_msimap[i],
++					       pcie->hw->port_msimap + 4 * i);
++	}
+ 	apple_pcie_port_writel(port, port->saved_msibase, PORT_MSIBASE);
+ 	apple_pcie_port_writel(port, port->saved_msiaddr, pcie->hw->port_msiaddr);
+ 	apple_pcie_port_writel(port, port->saved_msiaddr_hi, pcie->hw->port_msiaddr_hi);
+@@ -6572,10 +7414,16 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
+ 	}
+ 
+ 	list_for_each_entry(port, &pcie->ports, entry) {
++		if (port->sd_off) {
++			if (pm_resume_via_firmware() || s2idle_lowered)
++				port->sd_lost_power = true;
++			continue;
++		}
+ 		if (READ_ONCE(port->link_failed))
+ 			continue;
+ 		ret = apple_pcie_t8132_port_restore_begin(port);
+ 		if (ret) {
++			port->sd_lost_power = true;
+ 			apple_pcie_t8132_port_failed(port, ret, true);
+ 			continue;
+ 		}
+@@ -7855,6 +8703,7 @@ static int apple_pcie_probe(struct platform_device *pdev)
+ 				ret);
+ 		else
+ 			apple_pcie_neo_sleep_probe(pdev, pcie);
++		apple_pcie_sd_start(pcie);
+ 		return 0;
+ 	}
+ 
+@@ -7867,6 +8716,7 @@ static int apple_pcie_probe(struct platform_device *pdev)
+ 	apple_pcie_t8132_sleep_probe(pdev, pcie);
+ 
+ 	apple_radio_register(pdev, pcie);
++	apple_pcie_sd_start(pcie);
+ 	return 0;
+ }
+ 
+@@ -8580,6 +9430,9 @@ static void apple_pcie_remove(struct platform_device *pdev)
+ 	struct pci_host_bridge *bridge = platform_get_drvdata(pdev);
+ 	struct apple_pcie *pcie = pci_host_bridge_priv(bridge);
+ 
++	/* A card reader port's work takes the rescan lock: quiesced before it is held. */
++	apple_pcie_sd_stop(pcie);
++
+ 	/*
+ 	 * A USB4 cable pull is a surprise removal: the remote hierarchy is
+ 	 * already unreachable by the time ACIO depopulates PCIe-C.  Mark it
+@@ -9619,8 +10472,15 @@ static int apple_pcie_resume_noirq(struct device *dev)
+ 		dev_err(dev, "PCIe-C not back after deep sleep: %d\n", ret);
+ 		return ret;
+ 	}
+-	if (pcie->managed_sids)
+-		return apple_radio_resume_noirq(pcie);
++	if (pcie->managed_sids) {
++		ret = apple_radio_resume_noirq(pcie);
++		if (!ret && (pm_resume_via_firmware() || apple_sleep_s2idle_apcie_lowered())) {
++			list_for_each_entry(port, &pcie->ports, entry)
++				if (port->sd_off || READ_ONCE(port->link_failed))
++					port->sd_lost_power = true;
++		}
++		return ret;
++	}
+ 	if (pcie->neo_sleep_armed)
+ 		return apple_pcie_neo_resume_noirq(pcie);
+ 	if (pcie->t8132_sleep_down)
+diff --git a/include/linux/soc/apple/dart.h b/include/linux/soc/apple/dart.h
+index 267655248918f..304ea22b13c39 100644
+--- a/include/linux/soc/apple/dart.h
++++ b/include/linux/soc/apple/dart.h
+@@ -201,6 +201,12 @@ bool apple_dart_is_host_resumed(struct device *dev);
+ int apple_dart_host_resume(struct device *dev);
+ /* The same after a sleep entry that stopped its streams: always the whole reset and restore. */
+ int apple_dart_host_restart(struct device *dev);
++/*
++ * Retain an active runtime PM hold and block suspend on a DART whose PCIe port
++ * stayed in reset after a failed restore during host removal.
++ */
++int apple_dart_retain_reset_hold(struct device *dev);
++void apple_dart_release_reset_hold(struct device *dev);
+ #else
+ static inline int apple_dart_quiesce_commands(struct device *dev) { return 0; }
+ static inline int apple_dart_resume_commands(struct device *dev) { return 0; }
+@@ -217,6 +223,8 @@ static inline void apple_dart_clear_host_resumes(struct device *dev) {}
+ static inline bool apple_dart_is_host_resumed(struct device *dev) { return false; }
+ static inline int apple_dart_host_resume(struct device *dev) { return -EOPNOTSUPP; }
+ static inline int apple_dart_host_restart(struct device *dev) { return -EOPNOTSUPP; }
++static inline int apple_dart_retain_reset_hold(struct device *dev) { return -EOPNOTSUPP; }
++static inline void apple_dart_release_reset_hold(struct device *dev) {}
+ #endif
+ 
+ #if IS_REACHABLE(CONFIG_APPLE_DART)
+diff --git a/tools/asahi/cio-pcie-tunnel-lock-order-tests.py b/tools/asahi/cio-pcie-tunnel-lock-order-tests.py
+index 3bdc080cfcb29..49cfd2988e533 100755
+--- a/tools/asahi/cio-pcie-tunnel-lock-order-tests.py
++++ b/tools/asahi/cio-pcie-tunnel-lock-order-tests.py
+@@ -633,6 +633,12 @@ def define(source, name):
+ }
+ 
+ static void cancel_work_sync(int *work) { }
++static void apple_pcie_sd_stop(struct apple_pcie *pcie)
++{
++	might_sleep();
++	CHECK(pcie == pci_host_bridge_priv(drvdata));
++	CHECK(!rescan_lock.m.held);
++}
+ static void apple_pcie_hib_free_l1ss(struct apple_pcie *pcie) { CHECK(rescan_lock.m.held); }
+ 
+ static void stop_subtree(struct pci_dev *pdev)
+diff --git a/tools/asahi/j613-mtp-s2idle-tests.py b/tools/asahi/j613-mtp-s2idle-tests.py
+index bd3d9a39b4ec9..e6f03f662c393 100644
+--- a/tools/asahi/j613-mtp-s2idle-tests.py
++++ b/tools/asahi/j613-mtp-s2idle-tests.py
+@@ -26,7 +26,7 @@ def fn(s,n):
+ static int pm_suspend_target_state=1;
+ struct device {void *data,*of_node;bool awake;};
+ struct hw {unsigned tcr_bypass;};
+-struct apple_dart {bool live_mtp,live_mtp_sleep,sleep_passthrough_failed,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending,restore_resume_pending;struct hw *hw;unsigned tcr;};
++struct apple_dart {bool live_mtp,live_mtp_sleep,sleep_passthrough_failed,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending,restore_resume_pending,port_reset_held;struct hw *hw;unsigned tcr;};
+ struct apple_rtkit_helper {bool adopted;void *rtk;unsigned char *asc_base;};
+ static void *dev_get_drvdata(struct device *d){return d->data;}
+ static unsigned apple_dart_readl(struct apple_dart *d,unsigned sid){assert(sid==1);return d->tcr;}
+diff --git a/tools/asahi/macsmc-gpio-irq-tests.py b/tools/asahi/macsmc-gpio-irq-tests.py
+new file mode 100644
+index 0000000000000..ebeb6ee4668b7
+--- /dev/null
++++ b/tools/asahi/macsmc-gpio-irq-tests.py
+@@ -0,0 +1,228 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only OR MIT
++"""Run the SMC GPIO interrupt path of drivers/gpio/gpio-macsmc.c on the host.
++
++The event handler, the irqchip callbacks and the key helper are cut out of the
++driver and built against a fixture that records every SMC write and every
++nested interrupt. The cases pin that:
++  - only SMC_EV_GPIO events are handled; the line comes from bits 15:8, an out
++    of range line is refused, and every handled event is acknowledged on its
++    own key (gPxx, CMD_IRQ_ACK | 1), mapped or not;
++  - each IRQ type maps to the SMC's mode, an unsupported line refuses a type;
++  - the bus unlock writes the mode, then the enable, each only when it differs
++    from what the SMC was last given; a failed write is retried at the next
++    unlock; the first unlock always states the enable.
++
++--mutation NAME rebuilds with one known defect, and the run must then fail:
++  no-ack       the event is never acknowledged
++  stale-mode   the mode bookkeeping of the earlier Asahi version (written every time)
++  any-event    the event type is not checked
++"""
++
++import argparse
++import re
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++DRIVER = ROOT / "drivers/gpio/gpio-macsmc.c"
++FUNCS = ["macsmc_gpio_key", "macsmc_gpio_event", "macsmc_gpio_irq_mask", "macsmc_gpio_irq_unmask",
++         "macsmc_gpio_irq_set_type", "macsmc_gpio_irq_bus_lock", "macsmc_gpio_irq_bus_sync_unlock"]
++MUTATIONS = {
++    "no-ack": ("\tkey = macsmc_gpio_key(smcgp->base_key, offset);\n\tif (apple_smc_write_u32(smcgp->smc, key, CMD_IRQ_ACK | 1) < 0)",
++               "\tkey = macsmc_gpio_key(smcgp->base_key, offset);\n\tif ((void)key, 0)"),
++    "stale-mode": ("\t\telse\n\t\t\tsmcgp->irq_mode_hw[hwirq] = mode;\n",
++                   "\t\telse\n\t\t\tmode = smcgp->irq_mode_hw[hwirq];\n"),
++    "any-event": ("\tif ((event >> 16) != SMC_EV_GPIO)\n\t\treturn NOTIFY_DONE;\n", ""),
++}
++
++FIXTURE = r"""
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++typedef uint8_t u8; typedef uint32_t u32; typedef uint32_t smc_key; typedef unsigned long irq_hw_number_t;
++#define MAX_GPIO 64
++#define BITS_PER_LONG (8 * sizeof(long))
++#define DECLARE_BITMAP(n, b) unsigned long n[((b) + BITS_PER_LONG - 1) / BITS_PER_LONG]
++static void set_bit(unsigned long nr, unsigned long *a) { a[nr / BITS_PER_LONG] |= 1UL << (nr % BITS_PER_LONG); }
++static void clear_bit(unsigned long nr, unsigned long *a) { a[nr / BITS_PER_LONG] &= ~(1UL << (nr % BITS_PER_LONG)); }
++static bool test_bit(unsigned long nr, const unsigned long *a) { return a[nr / BITS_PER_LONG] >> (nr % BITS_PER_LONG) & 1; }
++static void assign_bit(unsigned long nr, unsigned long *a, bool v) { if (v) set_bit(nr, a); else clear_bit(nr, a); }
++#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
++#include <stddef.h>
++#define NOTIFY_DONE 0
++#define NOTIFY_OK 1
++#define NOTIFY_BAD 0x8002
++#define EINVAL 22
++#define IRQ_TYPE_EDGE_RISING 1
++#define IRQ_TYPE_EDGE_FALLING 2
++#define IRQ_TYPE_EDGE_BOTH 3
++#define IRQ_TYPE_LEVEL_HIGH 4
++#define IRQ_TYPE_LEVEL_LOW 8
++#define IRQ_TYPE_SENSE_MASK 0xf
++#define CMD_IRQ_ENABLE (4 << 24)
++#define CMD_IRQ_ACK (5 << 24)
++#define CMD_IRQ_MODE (6 << 24)
++#define IRQ_MODE_HIGH 0
++#define IRQ_MODE_LOW 1
++#define IRQ_MODE_RISING 2
++#define IRQ_MODE_FALLING 3
++#define IRQ_MODE_BOTH 4
++#define SMC_EV_GPIO 0x7202
++#define IRQ_MODE_UNSET 0xff
++#define _SMC_KEY(s) (((smc_key)(s)[0] << 24) | ((smc_key)(s)[1] << 16) | ((smc_key)(s)[2] << 8) | (smc_key)(s)[3])
++static const char hex_asc[] = "0123456789abcdef";
++#define hex_asc_lo(x) hex_asc[((x) & 0x0f)]
++#define hex_asc_hi(x) hex_asc[((x) & 0xf0) >> 4]
++#define dev_err(...) ((void)0)
++#define dev_err_ratelimited(...) ((void)0)
++struct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); };
++struct mutex { int held; };
++struct apple_smc { int unused; };
++struct irq_domain { int unused; };
++struct gpio_chip { struct { struct irq_domain *domain; } irq; };
++struct irq_data { void *chip_data; irq_hw_number_t hwirq; };
++struct macsmc_gpio {
++	void *dev; struct apple_smc *smc; struct gpio_chip gc; smc_key base_key;
++	struct notifier_block nb; struct mutex irq_lock;
++	DECLARE_BITMAP(irq_supported, MAX_GPIO);
++	DECLARE_BITMAP(irq_enable_want, MAX_GPIO);
++	DECLARE_BITMAP(irq_enable_hw, MAX_GPIO);
++	DECLARE_BITMAP(irq_enable_known, MAX_GPIO);
++	u8 irq_mode_want[MAX_GPIO];
++	u8 irq_mode_hw[MAX_GPIO];
++};
++/* The fixture's world */
++static struct macsmc_gpio *the; static struct apple_smc smc; static struct irq_domain dom;
++static bool mapped[MAX_GPIO]; static int nested[8]; static int nnested;
++static struct { smc_key key; u32 val; } wr[32]; static int nwr; static int fail_next_write;
++static int enabled_calls, disabled_calls;
++static int apple_smc_write_u32(struct apple_smc *s, smc_key key, u32 val)
++{ assert(s == &smc); if (fail_next_write) { fail_next_write = 0; return -5; } assert(nwr < 32); wr[nwr].key = key; wr[nwr].val = val; nwr++; return 0; }
++static int irq_find_mapping(struct irq_domain *d, unsigned int hw) { assert(d == &dom); return hw < MAX_GPIO && mapped[hw] ? 100 + hw : 0; }
++static void handle_nested_irq(int irq) { assert(nnested < 8); nested[nnested++] = irq; }
++static void *irq_data_get_irq_chip_data(struct irq_data *d) { return d->chip_data; }
++static irq_hw_number_t irqd_to_hwirq(struct irq_data *d) { return d->hwirq; }
++static void *gpiochip_get_data(struct gpio_chip *gc) { assert(gc == &the->gc); return the; }
++static void gpiochip_enable_irq(struct gpio_chip *gc, irq_hw_number_t h) { enabled_calls++; }
++static void gpiochip_disable_irq(struct gpio_chip *gc, irq_hw_number_t h) { disabled_calls++; }
++static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = 1; }
++static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = 0; }
++"""
++
++TESTS = r"""
++static smc_key KEY(const char *s) { return (smc_key)s[0] << 24 | (smc_key)s[1] << 16 | (smc_key)s[2] << 8 | (smc_key)s[3]; }
++static void reset(struct macsmc_gpio *g)
++{
++	memset(g, 0, sizeof(*g)); g->smc = &smc; g->gc.irq.domain = &dom; g->base_key = KEY("gP\0\0");
++	for (int i = 0; i < MAX_GPIO; i++) g->irq_mode_want[i] = g->irq_mode_hw[i] = IRQ_MODE_UNSET;
++	set_bit(9, g->irq_supported); set_bit(0x19, g->irq_supported);
++	memset(mapped, 0, sizeof(mapped)); nnested = nwr = fail_next_write = 0;
++}
++static void sync(struct macsmc_gpio *g, unsigned int line)
++{ struct irq_data d = { &g->gc, line }; macsmc_gpio_irq_bus_lock(&d); macsmc_gpio_irq_bus_sync_unlock(&d); }
++static int settype(struct macsmc_gpio *g, unsigned int line, unsigned int t)
++{ struct irq_data d = { &g->gc, line }; return macsmc_gpio_irq_set_type(&d, t); }
++static void unmask(struct macsmc_gpio *g, unsigned int l) { struct irq_data d = { &g->gc, l }; macsmc_gpio_irq_unmask(&d); }
++static void mask(struct macsmc_gpio *g, unsigned int l) { struct irq_data d = { &g->gc, l }; macsmc_gpio_irq_mask(&d); }
++int main(void)
++{
++	static struct macsmc_gpio g; the = &g;
++
++	/* key helper: line 0x19 is gP19, line 9 is gP09 */
++	reset(&g); assert((smc_key)macsmc_gpio_key(g.base_key, 0x19) == KEY("gP19")); assert((smc_key)macsmc_gpio_key(g.base_key, 9) == KEY("gP09"));
++
++	/* 1. a GPIO event for a mapped line: one nested interrupt, then the ack on its key */
++	reset(&g); mapped[9] = true;
++	assert(macsmc_gpio_event(&g.nb, (unsigned long)SMC_EV_GPIO << 16 | 9 << 8, NULL) == NOTIFY_OK);
++	assert(nnested == 1 && nested[0] == 109);
++	assert(nwr == 1 && wr[0].key == KEY("gP09") && wr[0].val == (CMD_IRQ_ACK | 1));
++	/* 2. another event type: not ours, nothing touched */
++	reset(&g); mapped[9] = true;
++	assert(macsmc_gpio_event(&g.nb, 0x7201UL << 16 | 9 << 8, NULL) == NOTIFY_DONE && !nnested && !nwr);
++	/* 3. a line out of range: refused, nothing touched */
++	reset(&g);
++	assert(macsmc_gpio_event(&g.nb, (unsigned long)SMC_EV_GPIO << 16 | 0x50 << 8, NULL) == NOTIFY_BAD && !nnested && !nwr);
++	/* 4. an unmapped line: no interrupt, but still acknowledged (or the SMC holds the next one) */
++	reset(&g);
++	assert(macsmc_gpio_event(&g.nb, (unsigned long)SMC_EV_GPIO << 16 | 9 << 8, NULL) == NOTIFY_OK && !nnested);
++	assert(nwr == 1 && wr[0].val == (CMD_IRQ_ACK | 1));
++
++	/* 5. types: each maps, an unsupported line or an unknown type is refused */
++	reset(&g);
++	const unsigned int t[5] = { IRQ_TYPE_LEVEL_HIGH, IRQ_TYPE_LEVEL_LOW, IRQ_TYPE_EDGE_RISING, IRQ_TYPE_EDGE_FALLING, IRQ_TYPE_EDGE_BOTH };
++	const unsigned int m[5] = { IRQ_MODE_HIGH, IRQ_MODE_LOW, IRQ_MODE_RISING, IRQ_MODE_FALLING, IRQ_MODE_BOTH };
++	for (int i = 0; i < 5; i++) { assert(!settype(&g, 9, t[i])); assert(g.irq_mode_want[9] == m[i]); }
++	assert(settype(&g, 10, IRQ_TYPE_EDGE_BOTH) == -EINVAL);
++	assert(settype(&g, 9, 0) == -EINVAL);
++
++	/* 6. the bus: mode then enable, once; nothing more while nothing changes */
++	reset(&g);
++	assert(!settype(&g, 9, IRQ_TYPE_EDGE_BOTH)); unmask(&g, 9); sync(&g, 9);
++	assert(nwr == 2 && wr[0].key == KEY("gP09") && wr[0].val == (CMD_IRQ_MODE | IRQ_MODE_BOTH) && wr[1].val == (CMD_IRQ_ENABLE | 1));
++	nwr = 0; sync(&g, 9); assert(nwr == 0);
++	assert(!settype(&g, 9, IRQ_TYPE_EDGE_BOTH)); sync(&g, 9); assert(nwr == 0);
++	mask(&g, 9); sync(&g, 9); assert(nwr == 1 && wr[0].val == (CMD_IRQ_ENABLE | 0));
++	nwr = 0; assert(!settype(&g, 9, IRQ_TYPE_LEVEL_HIGH)); sync(&g, 9); assert(nwr == 1 && wr[0].val == (CMD_IRQ_MODE | IRQ_MODE_HIGH));
++	/* 7. a failed write is retried at the next unlock */
++	reset(&g); assert(!settype(&g, 9, IRQ_TYPE_EDGE_RISING)); unmask(&g, 9);
++	fail_next_write = 1; sync(&g, 9); assert(nwr == 1 && wr[0].val == (CMD_IRQ_ENABLE | 1));
++	nwr = 0; sync(&g, 9); assert(nwr == 1 && wr[0].val == (CMD_IRQ_MODE | IRQ_MODE_RISING));
++	/* 8. the first unlock of a masked line states the enable (0), then never again */
++	reset(&g); sync(&g, 0x19); assert(nwr == 1 && wr[0].key == KEY("gP19") && wr[0].val == (CMD_IRQ_ENABLE | 0));
++	nwr = 0; sync(&g, 0x19); assert(nwr == 0);
++	/* 9. apple,smc-low-gpio (gp) ignores SMC_EV_GPIO events */
++	reset(&g); g.base_key = KEY("gp\0\0"); mapped[9] = true;
++	assert(macsmc_gpio_event(&g.nb, (unsigned long)SMC_EV_GPIO << 16 | 9 << 8, NULL) == NOTIFY_DONE && !nnested && !nwr);
++	assert(!g.irq_lock.held);
++	puts("macsmc gpio irq: 9 cases passed");
++	return 0;
++}
++"""
++
++
++def cut(text, name):
++    m = re.search(r"\n(static[^\n;]*\b%s\(.*?\n\}\n)" % re.escape(name), text, re.S)
++    assert m, name
++    return m.group(1)
++
++
++def build(mutation):
++    text = DRIVER.read_text()
++    body = "\n".join(cut(text, f) for f in FUNCS)
++    if mutation:
++        a, b = MUTATIONS[mutation]
++        assert body.count(a) == 1, mutation
++        body = body.replace(a, b)
++    return FIXTURE + body + TESTS
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--out", default=None)
++    ap.add_argument("--mutation", choices=sorted(MUTATIONS))
++    args = ap.parse_args()
++    with tempfile.TemporaryDirectory(prefix="macsmc-irq-") as tmp:
++        out = Path(args.out) if args.out else Path(tmp)
++        out.mkdir(parents=True, exist_ok=True)
++        src = out / "macsmc-irq.c"
++        src.write_text(build(args.mutation))
++        exe = out / "macsmc-irq"
++        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
++                        "-Wno-unused-function", str(src), "-o", str(exe)], check=True)
++        rc = subprocess.run([str(exe)]).returncode
++    if args.mutation:
++        if rc == 0:
++            print("mutation %s survived" % args.mutation)
++            return 1
++        print("mutation %s killed" % args.mutation)
++        return 0
++    return rc
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/asahi/pcie-sd-off-tests.py b/tools/asahi/pcie-sd-off-tests.py
+new file mode 100644
+index 0000000000000..862b629caa19a
+--- /dev/null
++++ b/tools/asahi/pcie-sd-off-tests.py
+@@ -0,0 +1,1719 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only OR MIT
++"""Run the card-reader port logic of pcie-apple.c and apple-dart.c on the host.
++
++The real SD card-detect helpers are cut out of drivers/pci/controller/pcie-apple.c
++and the retained-reset DART helpers and sleep gates out of drivers/iommu/apple-dart.c,
++then built against a host fixture covering:
++  - apple_pcie_sd_work() slot-power decision (6 cases);
++  - failed power-up bounded retries with exponential backoff, card-removal
++    reset, fresh card-detect IRQ reset, and probe link-failure recovery;
++  - apple_pcie_sd_pm_notify() keeping empty slots off across suspend, powering up
++    for hibernation prepare, and failure unwind;
++  - apple_pcie_sd_power_down() root-port RPM, pci_save_state(), pci_store_saved_state(),
++    DART hold/save/quiesce, root-port PM masking/restoration, and T8132 radio port save;
++  - apple_pcie_sd_power_up() and apple_pcie_sd_resume_dart(): DART host_resume and
++    fallback (-EINVAL -> resume_commands -> state_restore) TLB timeout rollback,
++    re-quiescing, preserving recovery state/holds, backoff retry through
++    apple_pcie_sd_work(), retry recovery, and subordinate-bus rescan scoping;
++  - normal modular unload (CONFIG_PCIE_APPLE=m) of a healthy powered-down SD port;
++  - failed restore during modular unload / remove(): handoff to apple-dart, clean
++    pcie-apple notifier teardown, sleep rejection with logging and apple-dart
++    module pinning across pcie-apple unload, idempotent repeated failures, and
++    reprobe recovery.
++
++--mutation NAME rebuilds with one known defect, and the run must then fail:
++  empty-kept-up                 an empty slot does not power the port down
++  cd-inverted                   the card-detect level is read the wrong way round
++  read-error                    a failed card-detect read counts as an empty slot
++  no-power-up-retry             a failed power-up with a card present is not retried
++  probe-link-fail-ignored       probe link failure with a card in is ignored
++  suspend-wakes-empty-slot      suspend prepare wakes an empty powered-down slot
++  pm-ignore-restore-err         hibernation prepare ignores a failed power-up
++  rp-rpm-fail-continues         power-down continues when root-port RPM get fails
++  rp-save-fail-continues        power-down ignores a failed pci_save_state()
++  rp-pm-not-masked              power-down leaves root-port pm_cap unmasked while off
++  dart-restore-err-ignored      power-up ignores a DART restore failure and rescans
++  rescan-root-bus               power-up rescans bridge->bus instead of subordinate bus
++  remove-drops-dart             remove drops the DART ref instead of handing to apple-dart
++  stopping-allows-suspend       suspend prepare ignores in-flight apple_pcie_sd_stop()
++  dart-retain-skips-module-get  apple-dart reset hold fails to pin apple-dart module
++  dart-suspend-ignores-hold     apple-dart system suspend ignores port_reset_held
++"""
++
++import argparse
++import re
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++DRIVER = ROOT / "drivers/pci/controller/pcie-apple.c"
++RADIO_DRIVER = ROOT / "drivers/pci/controller/pcie-apple-radio.c"
++DART_DRIVER = ROOT / "drivers/iommu/apple-dart.c"
++
++RADIO_FUNCTIONS = (
++    "apple_radio_ports_save",
++)
++
++DART_FUNCTIONS = (
++    "apple_dart_retain_reset_hold",
++    "apple_dart_release_reset_hold",
++    "apple_dart_system_suspend",
++    "apple_dart_sys_suspend_noirq",
++)
++
++PCIE_FUNCTIONS = (
++    "apple_pcie_sd_find_dart",
++    "apple_pcie_sd_retain_dart",
++    "apple_pcie_sd_hold_dart",
++    "apple_pcie_sd_restore_rp_pm",
++    "apple_pcie_sd_uses_t8132_restore",
++    "apple_pcie_sd_power_down",
++    "apple_pcie_sd_release_rp",
++    "apple_pcie_sd_resume_dart",
++    "apple_pcie_sd_power_up",
++    "apple_pcie_sd_work",
++    "apple_pcie_sd_cd_irq",
++    "apple_pcie_sd_pm_notify",
++    "apple_pcie_sd_pm_nb_sync_locked",
++    "apple_pcie_sd_list",
++    "apple_pcie_sd_unlist",
++    "apple_pcie_sd_stop_begin",
++    "apple_pcie_sd_stop_end",
++    "apple_pcie_sd_start",
++    "apple_pcie_sd_stop",
++)
++
++MUTATIONS = {
++    "empty-kept-up": ("\toff = !present;\n", "\toff = false;\n"),
++    "cd-inverted": ("\toff = !present;\n", "\toff = present;\n"),
++    "read-error": ("\tif (present < 0)\n\t\treturn;\n", "\tif (present < 0)\n\t\tpresent = 0;\n"),
++    "no-power-up-retry": (
++        "\tif (port->sd_retries < APPLE_PCIE_SD_POWER_UP_RETRIES) {\n",
++        "\tif (false && port->sd_retries < APPLE_PCIE_SD_POWER_UP_RETRIES) {\n",
++    ),
++    "probe-link-fail-ignored": (
++        "\tif (!port->sd_off && !link_down) {\n",
++        "\t(void)link_down;\n\tif (!port->sd_off) {\n",
++    ),
++    "suspend-wakes-empty-slot": (
++        "\t\t\tif (action == PM_HIBERNATION_PREPARE && port->sd_off) {\n",
++        "\t\t\tif (port->sd_off) {\n",
++    ),
++    "pm-ignore-restore-err": (
++        "\t\t\tif (action == PM_HIBERNATION_PREPARE && port->sd_off) {\n"
++        "\t\t\t\tret = apple_pcie_sd_power_up(port->pcie, port);\n"
++        "\t\t\t\tif (ret)\n"
++        "\t\t\t\t\tbreak;\n"
++        "\t\t\t}\n",
++        "\t\t\tif (action == PM_HIBERNATION_PREPARE && port->sd_off)\n"
++        "\t\t\t\tapple_pcie_sd_power_up(port->pcie, port);\n",
++    ),
++    "rp-rpm-fail-continues": (
++        "\t\tret = pm_runtime_resume_and_get(&rp->dev);\n"
++        "\t\tif (ret < 0) {\n"
++        "\t\t\tpci_dev_put(rp);\n"
++        "\t\t\tpci_unlock_rescan_remove();\n"
++        "\t\t\tdev_warn(pcie->dev,\n"
++        "\t\t\t\t \"port %pOF: could not hold root port (%d), reader stays powered\\n\",\n"
++        "\t\t\t\t port->np, ret);\n"
++        "\t\t\treturn;\n"
++        "\t\t}\n"
++        "\t\tport->sd_rp_held = pci_dev_get(rp);\n"
++        "\t}\n"
++        "\t/* The port's reset takes the root port's config too: kept across sleeps for power-up. */\n"
++        "\tret = pci_save_state(port->sd_rp_held);\n"
++        "\tif (ret) {\n"
++        "\t\tapple_pcie_sd_release_rp(port);\n"
++        "\t\tpci_dev_put(rp);\n"
++        "\t\tpci_unlock_rescan_remove();\n"
++        "\t\tdev_warn(pcie->dev,\n"
++        "\t\t\t \"port %pOF: could not save root port state (%d), reader stays powered\\n\",\n"
++        "\t\t\t port->np, ret);\n"
++        "\t\treturn;\n"
++        "\t}\n",
++        "\t\tif (pm_runtime_resume_and_get(&rp->dev) >= 0)\n"
++        "\t\t\tport->sd_rp_held = pci_dev_get(rp);\n"
++        "\t}\n"
++        "\tif (port->sd_rp_held)\n"
++        "\t\tpci_save_state(port->sd_rp_held);\n",
++    ),
++    "rp-save-fail-continues": (
++        "\tret = pci_save_state(port->sd_rp_held);\n"
++        "\tif (ret) {\n"
++        "\t\tapple_pcie_sd_release_rp(port);\n"
++        "\t\tpci_dev_put(rp);\n"
++        "\t\tpci_unlock_rescan_remove();\n"
++        "\t\tdev_warn(pcie->dev,\n"
++        "\t\t\t \"port %pOF: could not save root port state (%d), reader stays powered\\n\",\n"
++        "\t\t\t port->np, ret);\n"
++        "\t\treturn;\n"
++        "\t}\n",
++        "\tpci_save_state(port->sd_rp_held);\n",
++    ),
++    "rp-pm-not-masked": (
++        "\t\trp->pm_cap = 0;\n",
++        "\t\t/* unmasked */\n",
++    ),
++    "dart-restore-err-ignored": (
++        "\tif (port->sd_dart) {\n"
++        "\t\tret = apple_pcie_sd_resume_dart(port->sd_dart);\n"
++        "\t\tif (ret) {\n"
++        "\t\t\tmutex_lock(&pcie->lock);\n"
++        "\t\t\tapple_pcie_sd_port_off(pcie, port);\n"
++        "\t\t\tmutex_unlock(&pcie->lock);\n"
++        "\t\t\tdev_err(pcie->dev,\n"
++        "\t\t\t\t\"port %pOF: reader DART restore failed (%d); keeping reader off\\n\",\n"
++        "\t\t\t\tport->np, ret);\n"
++        "\t\t\treturn ret;\n"
++        "\t\t}\n"
++        "\t}\n",
++        "\tif (port->sd_dart)\n"
++        "\t\tapple_pcie_sd_resume_dart(port->sd_dart);\n",
++    ),
++    "rescan-root-bus": (
++        "\tif (port->sd_rp_held && port->sd_rp_held->subordinate)\n"
++        "\t\tpci_rescan_bus(port->sd_rp_held->subordinate);\n"
++        "\telse if (bridge->bus)\n"
++        "\t\tpci_rescan_bus(bridge->bus);\n",
++        "\tif (bridge->bus)\n"
++        "\t\tpci_rescan_bus(bridge->bus);\n",
++    ),
++    "remove-drops-dart": (
++        "\tret = apple_dart_retain_reset_hold(dart);\n",
++        "\tret = 0;\n",
++    ),
++    "stopping-allows-suspend": (
++        "\t\tif (apple_pcie_sd_stopping) {\n"
++        "\t\t\tmutex_unlock(&apple_pcie_sd_lock);\n"
++        "\t\t\treturn notifier_from_errno(-EBUSY);\n"
++        "\t\t}\n",
++        "\t\t(void)apple_pcie_sd_stopping;\n",
++    ),
++    "dart-retain-skips-module-get": (
++        "\tif (!try_module_get(THIS_MODULE)) {\n"
++        "\t\tmutex_unlock(&apple_dart_port_reset_lock);\n"
++        "\t\treturn -ENODEV;\n"
++        "\t}\n",
++        "\t(void)THIS_MODULE;\n",
++    ),
++    "dart-suspend-ignores-hold": (
++        "\tif (READ_ONCE(dart->port_reset_held)) {\n"
++        "\t\tdev_err(dev, \"refusing suspend: PCIe port still held in reset after failed restore\\n\");\n"
++        "\t\treturn -EBUSY;\n"
++        "\t}\n"
++        "\tif (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))\n",
++        "\tif (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))\n",
++    ),
++    "link-failed-skips-park": (
++        "\tif (!port->sd_off) {\n"
++        "\t\tapple_pcie_sd_power_down(port->pcie, port);\n",
++        "\tif (!port->sd_off && !READ_ONCE(port->link_failed)) {\n"
++        "\t\tapple_pcie_sd_power_down(port->pcie, port);\n",
++    ),
++    "intmask-not-restored": (
++        "\tif (restored_t8132)\n"
++        "\t\tapple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);\n",
++        "\t(void)restored_t8132;\n",
++    ),
++    "radio-save-clobbers-sd-off": (
++        "\t\tif (port->sd_off) {\n"
++        "\t\t\to->up = false;\n"
++        "\t\t\tcontinue;\n"
++        "\t\t}\n",
++        "\t\t/* clobber */\n",
++    ),
++    "limits-before-reset": (
++        "\t\tapple_pcie_t8132_port_routes(port);\n"
++        "\t}\n"
++        "\tif (port->pwren_gpio) {\n"
++        "\t\tret = gpiod_set_value_cansleep(port->pwren_gpio, 1);\n"
++        "\t\tif (ret)\n"
++        "\t\t\tgoto off;\n"
++        "\t\tmsleep(pcie->hw->pwren_on_ms ?: 100);\n"
++        "\t}\n"
++        "\t/*\n"
++        "\t * As probe does: the endpoint reset, then training with its endpoint-reset retries.\n"
++        "\t * PORT_PERST_OFF resets the root-port DBI core, so apply the T8132 RC tunables and\n"
++        "\t * link limits after each reset once PORT_STATUS_READY is set.\n"
++        "\t */\n"
++        "\tret = apple_pcie_port_reset_endpoint(pcie, port);\n"
++        "\tfor (attempt = 0; !ret; attempt++) {\n"
++        "\t\tif (t8132_restore)\n"
++        "\t\t\tapple_pcie_t8132_port_limits(port);\n",
++        "\t\tapple_pcie_t8132_port_limits(port);\n"
++        "\t\tapple_pcie_t8132_port_routes(port);\n"
++        "\t}\n"
++        "\tif (port->pwren_gpio) {\n"
++        "\t\tret = gpiod_set_value_cansleep(port->pwren_gpio, 1);\n"
++        "\t\tif (ret)\n"
++        "\t\t\tgoto off;\n"
++        "\t\tmsleep(pcie->hw->pwren_on_ms ?: 100);\n"
++        "\t}\n"
++        "\tret = apple_pcie_port_reset_endpoint(pcie, port);\n"
++        "\tfor (attempt = 0; !ret; attempt++) {\n"
++        "\t\t(void)t8132_restore;\n",
++    ),
++}
++
++FIXTURE = r"""
++#include <assert.h>
++#include <errno.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++typedef uint8_t u8;
++typedef uint16_t u16;
++typedef uint32_t u32;
++typedef int irqreturn_t;
++#define IRQ_HANDLED 1
++
++#define __maybe_unused __attribute__((unused))
++#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
++#define READ_ONCE(x) (x)
++#define WRITE_ONCE(x, v) ((x) = (v))
++#define BIT(n) (1U << (n))
++#define FIELD_GET(m, v) (((v) & (m)) >> __builtin_ctz(m))
++#define PORT_LTSSMCTL 0x00080
++#define PORT_LTSSMCTL_START BIT(0)
++#define PORT_INTSTAT 0x00100
++#define PORT_INTMSK 0x00104
++#define PORT_MSICFG 0x00124
++#define PORT_MSIBASE 0x00128
++#define PORT_LINKSTS 0x00208
++#define PORT_LINKSTS_UP BIT(0)
++#define PORT_STATUS 0x00804
++#define PORT_STATUS_READY BIT(0)
++#define PORT_PERST_OFF BIT(0)
++#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
++#define for_each_set_bit(bit, addr, size) \
++	for ((bit) = 0; (bit) < (int)(size); (bit)++) \
++		if (((addr)[0] >> (bit)) & 1UL)
++#define LINK_RESET_RETRIES 3
++#define USEC_PER_MSEC 1000
++#define PCI_EXP_LNKSTA 0x12
++#define PCI_EXP_LNKSTA_CLS 0x000f
++#define PCI_EXP_LNKSTA_NLW 0x03f0
++#define PCI_D0 0
++#define PCI_D3cold 4
++#define APPLE_PCIE_SD_DEBOUNCE_MS 200
++#define APPLE_PCIE_SD_POWER_UP_RETRIES 3
++#define APPLE_PCIE_SD_RETRY_BASE_MS 500
++#define PCI_DEVFN(slot, func) ((((slot) & 0x1f) << 3) | ((func) & 0x07))
++#define PCI_DEVID(bus, devfn) ((((u32)(bus)) << 8) | (devfn))
++
++static inline void *ERR_PTR(long err) { return (void *)(intptr_t)err; }
++static inline long PTR_ERR(const void *p) { return (long)(intptr_t)p; }
++static inline bool IS_ERR(const void *p) { return (uintptr_t)p >= (uintptr_t)-4095L; }
++static inline bool IS_ERR_OR_NULL(const void *p) { return !p || IS_ERR(p); }
++
++#define NOTIFY_OK 0x0001
++#define NOTIFY_STOP_MASK 0x8000
++static inline int notifier_from_errno(int err)
++{
++	if (err)
++		return NOTIFY_STOP_MASK | (NOTIFY_OK - err);
++	return NOTIFY_OK;
++}
++static inline int notifier_to_errno(int ret)
++{
++	ret &= ~NOTIFY_STOP_MASK;
++	return ret > NOTIFY_OK ? NOTIFY_OK - ret : 0;
++}
++
++#define PM_HIBERNATION_PREPARE 0x0001
++#define PM_POST_HIBERNATION    0x0002
++#define PM_SUSPEND_PREPARE     0x0003
++#define PM_POST_SUSPEND        0x0004
++#define PM_SUSPEND_TO_IDLE     1
++
++struct list_head { struct list_head *next, *prev; };
++#define LIST_HEAD_INIT(name) { &(name), &(name) }
++#define LIST_HEAD(name) struct list_head name = LIST_HEAD_INIT(name)
++static inline void INIT_LIST_HEAD(struct list_head *list)
++{
++	list->next = list;
++	list->prev = list;
++}
++static inline bool list_empty(const struct list_head *head)
++{
++	return head->next == head;
++}
++static inline void __list_add(struct list_head *n, struct list_head *prev, struct list_head *next)
++{
++	next->prev = n;
++	n->next = next;
++	n->prev = prev;
++	prev->next = n;
++}
++static inline void list_add_tail(struct list_head *n, struct list_head *head)
++{
++	__list_add(n, head->prev, head);
++}
++static inline void list_del_init(struct list_head *entry)
++{
++	entry->next->prev = entry->prev;
++	entry->prev->next = entry->next;
++	INIT_LIST_HEAD(entry);
++}
++#define list_entry(ptr, type, member) container_of(ptr, type, member)
++#define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
++#define list_next_entry(pos, member) list_entry((pos)->member.next, typeof(*(pos)), member)
++#define list_entry_is_head(pos, head, member) (&(pos)->member == (head))
++#define list_for_each_entry(pos, head, member) \
++	for (pos = list_first_entry(head, typeof(*pos), member); \
++	     !list_entry_is_head(pos, head, member); \
++	     pos = list_next_entry(pos, member))
++#define list_for_each_entry_safe_reverse(pos, n, head, member) \
++	for (pos = list_entry((head)->prev, typeof(*pos), member), \
++	     n = list_entry(pos->member.prev, typeof(*pos), member); \
++	     !list_entry_is_head(pos, head, member); \
++	     pos = n, n = list_entry(n->member.prev, typeof(*pos), member))
++
++struct mutex { int locked; };
++static inline void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
++static inline void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
++
++struct device_node { int refs; };
++static void of_node_put(struct device_node *np) { if (np) { assert(np->refs > 0); np->refs--; } }
++
++struct device_driver { const char *name; };
++struct device {
++	struct device_node *of_node;
++	struct device_driver *driver;
++	void *drvdata;
++	int dev_refs;
++	int rpm_refs;
++	int rpm_get_ret;
++};
++struct platform_device { struct device dev; };
++struct platform_driver { struct device_driver driver; };
++struct of_phandle_args { struct device_node *np; };
++struct notifier_block { int unused; };
++
++static void *dev_get_drvdata(const struct device *dev) { return dev->drvdata; }
++static struct device *get_device(struct device *dev)
++{
++	if (dev)
++		dev->dev_refs++;
++	return dev;
++}
++static void put_device(struct device *dev)
++{
++	if (dev) {
++		assert(dev->dev_refs > 0);
++		dev->dev_refs--;
++	}
++}
++
++struct work_struct { int unused; };
++struct delayed_work {
++	struct work_struct work;
++	int queued;
++	int cancelled;
++	unsigned long last_delay;
++};
++static struct delayed_work *to_delayed_work(struct work_struct *w)
++{
++	return container_of(w, struct delayed_work, work);
++}
++static int system_freezable_wq_val;
++#define system_freezable_wq (&system_freezable_wq_val)
++static unsigned long msecs_to_jiffies(unsigned int m) { return m; }
++static bool mod_delayed_work(void *wq, struct delayed_work *dw, unsigned long delay)
++{
++	(void)wq;
++	dw->queued++;
++	dw->last_delay = delay;
++	return true;
++}
++static bool queue_delayed_work(void *wq, struct delayed_work *dw, unsigned long delay)
++{
++	(void)wq;
++	dw->queued++;
++	dw->last_delay = delay;
++	return true;
++}
++static bool cancel_delayed_work_sync(struct delayed_work *dw)
++{
++	dw->cancelled++;
++	return true;
++}
++
++struct gpio_desc { int level; int set_ret; };
++static int gpiod_get_value_cansleep(struct gpio_desc *d) { return d->level; }
++static int gpiod_set_value_cansleep(struct gpio_desc *d, int v)
++{
++	if (d->set_ret)
++		return d->set_ret;
++	d->level = v;
++	return 0;
++}
++static void msleep(unsigned int ms) { (void)ms; }
++
++struct pci_bus {
++	unsigned char number;
++	struct list_head devices;
++};
++struct pci_saved_state { int dummy; };
++struct pci_dev {
++	struct device dev;
++	struct pci_bus *subordinate;
++	struct list_head bus_list;
++	u8 pm_cap;
++	u8 pme_support;
++	bool bridge_d3;
++	int current_state;
++	int save_ret;
++	int save_calls;
++	int restore_calls;
++	int set_power_calls;
++	int removed;
++};
++struct pci_host_bridge {
++	struct pci_bus *bus;
++	struct apple_pcie *pcie;
++};
++
++struct hw_info {
++	u32 port_perst;
++	u32 port_msimap;
++	u32 port_msiaddr;
++	u32 port_msiaddr_hi;
++	bool t8132_sleep;
++	unsigned int pwren_on_ms;
++};
++
++struct apple_pcie {
++	struct device *dev;
++	const struct hw_info *hw;
++	bool t8132_sleep;
++	void *radio;
++	struct mutex lock;
++	struct list_head ports;
++	struct pci_host_bridge bridge;
++};
++
++struct apple_pcie_port {
++	struct apple_pcie *pcie;
++	struct device_node *np;
++	unsigned char *base;
++	void *phy;
++	u32 idx;
++	u32 linksts;
++	bool link_failed;
++	u32 saved_intmask;
++	unsigned long sid_map[1];
++	unsigned int sid_map_sz;
++	u32 saved_rid2sid[16];
++	struct list_head entry;
++	struct gpio_desc *pwren_gpio;
++	struct gpio_desc *card_detect;
++	int sd_irq;
++	bool sd_started;
++	bool sd_asleep;
++	struct delayed_work sd_work;
++	struct list_head sd_entry;
++	bool sd_off;
++	bool sd_lost_power;
++	unsigned int sd_retries;
++	struct pci_dev *sd_rp_held;
++	struct pci_saved_state *sd_rp_state;
++	u8 sd_rp_pm_cap;
++	u8 sd_rp_pme_support;
++	bool sd_rp_bridge_d3;
++	bool sd_rp_pm_saved;
++	struct device *sd_dart;
++	int power_up_ret;
++	int power_up_calls;
++};
++
++struct module {
++	int refs;
++	bool going;
++};
++static struct module pcie_module;
++static struct module dart_module;
++static inline __attribute__((unused)) bool try_module_get(struct module *m)
++{
++	if (m->going)
++		return false;
++	m->refs++;
++	return true;
++}
++static inline __attribute__((unused)) void module_put(struct module *m)
++{
++	assert(m->refs > 0);
++	m->refs--;
++}
++static int try_stop_module(struct module *m)
++{
++	if (m->refs != 0)
++		return -EWOULDBLOCK;
++	m->going = true;
++	return 0;
++}
++
++static LIST_HEAD(apple_pcie_sd_ports);
++static struct mutex apple_pcie_sd_lock;
++static bool apple_pcie_sd_sleeping;
++static unsigned int apple_pcie_sd_stopping;
++static struct mutex apple_pcie_sd_nb_lock;
++static bool apple_pcie_sd_pm_nb_registered;
++static struct mutex apple_dart_port_reset_lock;
++
++static struct notifier_block apple_pcie_sd_pm_nb;
++static bool pm_nb_registered;
++static int pm_nb_reg_calls;
++static int pm_nb_unreg_calls;
++static int register_pm_notifier(struct notifier_block *nb)
++{
++	assert(nb == &apple_pcie_sd_pm_nb);
++	assert(!pm_nb_registered);
++	pm_nb_registered = true;
++	pm_nb_reg_calls++;
++	return 0;
++}
++static int unregister_pm_notifier(struct notifier_block *nb)
++{
++	assert(nb == &apple_pcie_sd_pm_nb);
++	assert(pm_nb_registered);
++	pm_nb_registered = false;
++	pm_nb_unreg_calls++;
++	return 0;
++}
++
++static int irq_disabled_depth[8];
++static int irq_disable_calls[8];
++static int irq_enable_calls[8];
++static void disable_irq(int irq) { irq_disabled_depth[irq]++; irq_disable_calls[irq]++; }
++static void enable_irq(int irq)
++{
++	assert(irq_disabled_depth[irq] > 0);
++	irq_disabled_depth[irq]--;
++	irq_enable_calls[irq]++;
++}
++
++static int rescan_locked;
++static void pci_lock_rescan_remove(void) { assert(!rescan_locked); rescan_locked = 1; }
++static void pci_unlock_rescan_remove(void) { assert(rescan_locked); rescan_locked = 0; }
++
++static struct pci_host_bridge *pci_host_bridge_from_priv(struct apple_pcie *pcie)
++{
++	return &pcie->bridge;
++}
++
++static struct pci_dev *slot_rp;
++static struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn)
++{
++	(void)bus; (void)devfn;
++	if (!slot_rp)
++		return NULL;
++	slot_rp->dev.dev_refs++;
++	return slot_rp;
++}
++static struct pci_dev *pci_dev_get(struct pci_dev *dev)
++{
++	if (dev)
++		dev->dev.dev_refs++;
++	return dev;
++}
++static void pci_dev_put(struct pci_dev *dev)
++{
++	if (dev) {
++		assert(dev->dev.dev_refs > 0);
++		dev->dev.dev_refs--;
++	}
++}
++static int pci_save_state(struct pci_dev *dev)
++{
++	dev->save_calls++;
++	return dev->save_ret;
++}
++static void pci_restore_state(struct pci_dev *dev)
++{
++	dev->restore_calls++;
++}
++static int pci_set_power_state(struct pci_dev *dev, int state)
++{
++	dev->set_power_calls++;
++	dev->current_state = state;
++	return 0;
++}
++static int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val)
++{
++	(void)dev; (void)pos;
++	*val = 0x0011;
++	return 0;
++}
++static int rescan_calls;
++static struct pci_bus *last_rescan_bus;
++static unsigned int pci_rescan_bus(struct pci_bus *bus)
++{
++	rescan_calls++;
++	last_rescan_bus = bus;
++	return 0;
++}
++static bool fail_store_saved_state;
++static struct pci_saved_state *pci_store_saved_state(struct pci_dev *dev)
++{
++	(void)dev;
++	if (fail_store_saved_state)
++		return NULL;
++	return calloc(1, sizeof(struct pci_saved_state));
++}
++static int pci_load_and_free_saved_state(struct pci_dev *dev, struct pci_saved_state **state)
++{
++	(void)dev;
++	free(*state);
++	*state = NULL;
++	return 0;
++}
++static void kfree(const void *p) { free((void *)p); }
++struct apple_radio_port {
++	struct apple_pcie_port *port;
++	bool up;
++	u32 msi[32];
++	u32 msicfg;
++	u32 msibase;
++	u32 msiaddr;
++	u32 msiaddr_hi;
++};
++
++struct apple_radio_sleep {
++	struct apple_pcie *pcie;
++	unsigned int nothers;
++	struct apple_radio_port other[2];
++};
++
++static u32 port_rid2sid_offset(struct apple_pcie_port *port, int idx)
++{
++	(void)port;
++	return 0x400 + 4 * (u32)idx;
++}
++
++static int op_seq;
++static int reset_ep_calls, last_reset_ep_seq;
++static int last_limits_seq, last_ltssm_start_seq;
++static int intmask_write_calls, last_intmask_write_seq;
++static int last_irq_enable_seq;
++static int poll_link_fail_count;
++static int t8132_save_calls;
++static int t8132_clock_calls, t8132_limits_calls, t8132_routes_calls;
++static int t8132_clock_ret;
++static void apple_pcie_t8132_save_port(struct apple_pcie_port *port)
++{
++	(void)port;
++	t8132_save_calls++;
++}
++static int apple_pcie_t8132_port_clock(struct apple_pcie_port *port)
++{
++	t8132_clock_calls++;
++	if (!t8132_clock_ret && port->base)
++		*(u32 *)(port->base + PORT_INTMSK) = 0xffffffffU;
++	return t8132_clock_ret;
++}
++static void apple_pcie_t8132_port_limits(struct apple_pcie_port *port)
++{
++	(void)port;
++	t8132_limits_calls++;
++	last_limits_seq = ++op_seq;
++}
++static void apple_pcie_t8132_port_routes(struct apple_pcie_port *port)
++{
++	(void)port;
++	t8132_routes_calls++;
++}
++static int dart_state_save_calls;
++static int dart_quiesce_calls;
++static int dart_host_resume_calls, dart_resume_cmds_calls, dart_state_restore_calls;
++static int dart_host_resume_ret, dart_resume_cmds_ret, dart_state_restore_ret;
++static int apple_dart_state_save(struct device *dev)
++{
++	(void)dev;
++	dart_state_save_calls++;
++	return 0;
++}
++static int apple_dart_quiesce_commands(struct device *dev)
++{
++	(void)dev;
++	dart_quiesce_calls++;
++	return 0;
++}
++static int apple_dart_host_resume(struct device *dev)
++{
++	(void)dev;
++	dart_host_resume_calls++;
++	return dart_host_resume_ret;
++}
++static int apple_dart_resume_commands(struct device *dev)
++{
++	(void)dev;
++	dart_resume_cmds_calls++;
++	return dart_resume_cmds_ret;
++}
++static int apple_dart_state_restore(struct device *dev)
++{
++	(void)dev;
++	dart_state_restore_calls++;
++	return dart_state_restore_ret;
++}
++static void pci_stop_and_remove_bus_device(struct pci_dev *dev)
++{
++	dev->removed++;
++	list_del_init(&dev->bus_list);
++}
++
++static int pm_runtime_resume_and_get(struct device *dev)
++{
++	if (dev->rpm_get_ret < 0)
++		return dev->rpm_get_ret;
++	dev->rpm_refs++;
++	return 0;
++}
++static int pm_runtime_put(struct device *dev)
++{
++	assert(dev->rpm_refs > 0);
++	dev->rpm_refs--;
++	return 0;
++}
++
++struct apple_dart_hw { u32 tcr_bypass; };
++struct apple_dart {
++	const struct apple_dart_hw *hw;
++	bool live_mtp;
++	bool live_mtp_sleep;
++	bool sleep_passthrough_failed;
++	bool restore_resume_pending;
++	bool port_reset_held;
++	bool cio_sleep;
++	bool pmp_sleep_managed;
++	bool pmp_wake_gated;
++	bool m5_sleep_owner;
++	bool display_dark;
++	bool v27_noirq_skip;
++};
++static struct platform_driver apple_dart_driver = { .driver = { .name = "apple-dart" } };
++static struct apple_dart_hw dart_hw = { .tcr_bypass = 0x100 };
++static struct apple_dart dart_state;
++
++static bool fw_sleep;
++static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
++static int dart_force_suspend_calls;
++static bool pm_suspend_via_firmware(void) { return fw_sleep; }
++static int pm_runtime_force_suspend(struct device *dev)
++{
++	(void)dev;
++	dart_force_suspend_calls++;
++	return 0;
++}
++static u32 apple_dart_readl(struct apple_dart *dart, u32 reg)
++{
++	(void)reg;
++	return dart->hw->tcr_bypass;
++}
++#define DART_TCR(d, s) ((u32)(s))
++static void device_set_awake_path(struct device *dev) { (void)dev; }
++
++static struct device_node dart_np;
++static struct platform_device dart_pdev;
++static int iommu_map_ret;
++static bool iommu_has_dart = true;
++static int of_map_iommu_id(struct device_node *np, u32 id, struct of_phandle_args *args)
++{
++	(void)np; (void)id;
++	if (iommu_map_ret)
++		return iommu_map_ret;
++	if (iommu_has_dart) {
++		dart_np.refs++;
++		args->np = &dart_np;
++	}
++	return 0;
++}
++static struct platform_device *of_find_device_by_node(struct device_node *np)
++{
++	if (np != &dart_np)
++		return NULL;
++	dart_pdev.dev.dev_refs++;
++	return &dart_pdev;
++}
++
++static int err_logs;
++static int warn_logs;
++#define dev_err(dev, fmt, ...) do { (void)(dev); err_logs++; } while (0)
++#define dev_warn(dev, fmt, ...) do { (void)(dev); warn_logs++; } while (0)
++#define dev_info(dev, fmt, ...) do { (void)(dev); } while (0)
++#define dev_dbg(dev, fmt, ...) do { (void)(dev); } while (0)
++
++static u32 port_regs[0x1000 / 4];
++static unsigned int link_up_timeout = 100;
++static int reset_ep_ret;
++static int poll_link_ret;
++static int port_irq_enable_calls;
++static int sleep_port_up_calls;
++
++#define readl_relaxed_poll_timeout(addr, val, cond, sleep_us, timeout_us) ({ \
++	int __poll_rc; \
++	(void)(sleep_us); (void)(timeout_us); \
++	(val) = *(u32 *)(addr); \
++	if (poll_link_fail_count > 0) { \
++		poll_link_fail_count--; \
++		__poll_rc = -ETIMEDOUT; \
++	} else { \
++		__poll_rc = poll_link_ret ? poll_link_ret : ((cond) ? 0 : -ETIMEDOUT); \
++	} \
++	__poll_rc; \
++})
++
++static int apple_pcie_port_reset_endpoint(struct apple_pcie *pcie,
++					  struct apple_pcie_port *port)
++{
++	(void)pcie; (void)port;
++	reset_ep_calls++;
++	last_reset_ep_seq = ++op_seq;
++	return reset_ep_ret;
++}
++static void apple_pcie_port_enable_irq(struct apple_pcie_port *port)
++{
++	(void)port;
++	port_irq_enable_calls++;
++	last_irq_enable_seq = ++op_seq;
++}
++static void apple_sleep_apcie_port_up(u32 idx)
++{
++	(void)idx;
++	sleep_port_up_calls++;
++}
++
++static u32 apple_pcie_port_readl(struct apple_pcie_port *port, u32 reg)
++{
++	if (reg == PORT_LINKSTS)
++		return port->linksts;
++	assert(port->base != NULL);
++	return *(u32 *)(port->base + reg);
++}
++static void apple_pcie_port_writel(struct apple_pcie_port *port, u32 val, u32 reg)
++{
++	assert(port->base != NULL);
++	*(u32 *)(port->base + reg) = val;
++	if (reg == PORT_LTSSMCTL && (val & PORT_LTSSMCTL_START))
++		last_ltssm_start_seq = ++op_seq;
++	if (reg == PORT_INTMSK) {
++		intmask_write_calls++;
++		last_intmask_write_seq = ++op_seq;
++	}
++}
++
++static int downs, ups;
++static bool stub_power_down;
++static bool use_real_power_up;
++static void (*power_up_hook)(struct apple_pcie_port *port);
++static void apple_pcie_sd_port_off(struct apple_pcie *pcie, struct apple_pcie_port *port)
++{
++	(void)pcie;
++	port->link_failed = true;
++	port->sd_off = true;
++}
++static void apple_pcie_sd_pm_nb_sync_locked(void);
++static void apple_pcie_sd_release_rp(struct apple_pcie_port *port);
++static int apple_pcie_sd_pm_notify(struct notifier_block *nb, unsigned long action, void *data);
++int apple_dart_retain_reset_hold(struct device *dev);
++void apple_dart_release_reset_hold(struct device *dev);
++static int system_prepare(unsigned long action)
++{
++	if (!pm_nb_registered)
++		return NOTIFY_OK;
++	return apple_pcie_sd_pm_notify(&apple_pcie_sd_pm_nb, action, NULL);
++}
++static int real_apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_port *port);
++static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_port *port)
++{
++	ups++;
++	port->power_up_calls++;
++	if (power_up_hook)
++		power_up_hook(port);
++	if (use_real_power_up)
++		return real_apple_pcie_sd_power_up(pcie, port);
++	if (port->power_up_ret) {
++		apple_pcie_sd_port_off(pcie, port);
++		return port->power_up_ret;
++	}
++	port->link_failed = false;
++	port->sd_off = false;
++	port->sd_lost_power = false;
++	port->linksts = PORT_LINKSTS_UP;
++	if (port->sd_dart)
++		apple_dart_release_reset_hold(port->sd_dart);
++	apple_pcie_sd_release_rp(port);
++	return 0;
++}
++static void real_apple_pcie_sd_power_down(struct apple_pcie *pcie, struct apple_pcie_port *port);
++static void apple_pcie_sd_power_down(struct apple_pcie *pcie, struct apple_pcie_port *port)
++{
++	downs++;
++	if (stub_power_down) {
++		apple_pcie_sd_port_off(pcie, port);
++		return;
++	}
++	real_apple_pcie_sd_power_down(pcie, port);
++}
++"""
++
++TESTS = r"""
++static const struct hw_info test_hw = {
++	.port_perst = 0x82c,
++	.port_msimap = 0x200,
++	.port_msiaddr = 0x168,
++	.port_msiaddr_hi = 0x16c,
++	.t8132_sleep = true,
++};
++
++static void reset_globals(void)
++{
++	INIT_LIST_HEAD(&apple_pcie_sd_ports);
++	apple_pcie_sd_lock.locked = 0;
++	apple_pcie_sd_nb_lock.locked = 0;
++	apple_dart_port_reset_lock.locked = 0;
++	apple_pcie_sd_sleeping = false;
++	apple_pcie_sd_stopping = 0;
++	apple_pcie_sd_pm_nb_registered = false;
++	pm_nb_registered = false;
++	pm_nb_reg_calls = pm_nb_unreg_calls = 0;
++	pcie_module = (struct module){0};
++	dart_module = (struct module){0};
++	fw_sleep = false;
++	dart_force_suspend_calls = 0;
++	dart_state_save_calls = dart_quiesce_calls = 0;
++	dart_host_resume_calls = dart_resume_cmds_calls = dart_state_restore_calls = 0;
++	dart_host_resume_ret = dart_resume_cmds_ret = dart_state_restore_ret = 0;
++	t8132_save_calls = 0;
++	t8132_clock_calls = t8132_limits_calls = t8132_routes_calls = 0;
++	t8132_clock_ret = 0;
++	op_seq = 0;
++	reset_ep_calls = last_reset_ep_seq = 0;
++	last_limits_seq = last_ltssm_start_seq = 0;
++	intmask_write_calls = last_intmask_write_seq = 0;
++	last_irq_enable_seq = 0;
++	poll_link_fail_count = 0;
++	rescan_calls = 0;
++	last_rescan_bus = NULL;
++	reset_ep_ret = poll_link_ret = 0;
++	port_irq_enable_calls = sleep_port_up_calls = 0;
++	fail_store_saved_state = false;
++	power_up_hook = NULL;
++	rescan_locked = 0;
++	downs = ups = 0;
++	err_logs = warn_logs = 0;
++	stub_power_down = false;
++	use_real_power_up = false;
++	for (unsigned int i = 0; i < sizeof(port_regs) / sizeof(port_regs[0]); i++)
++		port_regs[i] = 0;
++	slot_rp = NULL;
++	iommu_map_ret = 0;
++	iommu_has_dart = true;
++	dart_np = (struct device_node){0};
++	dart_state = (struct apple_dart){ .hw = &dart_hw };
++	dart_pdev = (struct platform_device){
++		.dev = {
++			.driver = &apple_dart_driver.driver,
++			.drvdata = &dart_state,
++		},
++	};
++	for (int i = 0; i < 8; i++)
++		irq_disabled_depth[i] = irq_disable_calls[i] = irq_enable_calls[i] = 0;
++}
++
++static void test_work_decisions(void)
++{
++	static struct apple_pcie pcie;
++	static struct gpio_desc cd;
++	static struct apple_pcie_port port;
++	/* level: 1 card, 0 empty, -5 read error; state -> expected downs, ups */
++	const struct { int level; bool off; int down, up; } c[] = {
++		{ 0, false, 1, 0 },	/* empty, up -> down */
++		{ 0, true, 0, 0 },	/* already down */
++		{ 1, true, 0, 1 },	/* card in while down -> up */
++		{ 1, false, 0, 0 },	/* card, up: nothing */
++		{ -5, false, 0, 0 },	/* unreadable line: leave it */
++		{ -5, true, 0, 0 },
++	};
++
++	reset_globals();
++	stub_power_down = true;
++	port = (struct apple_pcie_port){
++		.pcie = &pcie, .card_detect = &cd, .linksts = PORT_LINKSTS_UP,
++	};
++	for (unsigned int i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
++		downs = ups = 0;
++		cd.level = c[i].level;
++		port.sd_off = c[i].off;
++		port.link_failed = c[i].off;
++		apple_pcie_sd_work(&port.sd_work.work);
++		if (downs != c[i].down || ups != c[i].up) {
++			printf("work case %u: level %d off %d -> down %d up %d\n",
++			       i, c[i].level, c[i].off, downs, ups);
++			assert(0);
++		}
++	}
++}
++
++static void test_power_up_retries(void)
++{
++	struct device host_dev = {0};
++	struct device_node port_np = { .refs = 1 };
++	struct apple_pcie pcie = { .dev = &host_dev, .hw = &test_hw };
++	struct gpio_desc cd = { .level = 1 };
++	struct apple_pcie_port port;
++
++	/* 1. Failed power-up schedules bounded retries with exponential backoff */
++	reset_globals();
++	stub_power_down = true;
++	port = (struct apple_pcie_port){
++		.pcie = &pcie, .np = &port_np, .card_detect = &cd,
++		.sd_off = true, .link_failed = true, .power_up_ret = -ETIMEDOUT,
++	};
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(ups == 1 && port.sd_off && port.sd_retries == 1);
++	assert(port.sd_work.queued == 1 && port.sd_work.last_delay == 500);
++
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(ups == 2 && port.sd_off && port.sd_retries == 2);
++	assert(port.sd_work.queued == 2 && port.sd_work.last_delay == 1000);
++
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(ups == 3 && port.sd_off && port.sd_retries == 3);
++	assert(port.sd_work.queued == 3 && port.sd_work.last_delay == 2000);
++
++	/* 4th failure exhausts retries: logs error and stops requeuing */
++	err_logs = 0;
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(ups == 4 && port.sd_off && port.sd_retries == 3);
++	assert(port.sd_work.queued == 3);
++	assert(err_logs == 1);
++
++	/* Fresh card-detect edge resets retry counter and schedules debounce */
++	assert(apple_pcie_sd_cd_irq(1, &port) == IRQ_HANDLED);
++	assert(port.sd_retries == 0);
++	assert(port.sd_work.queued == 4 && port.sd_work.last_delay == APPLE_PCIE_SD_DEBOUNCE_MS);
++
++	/* Recovery on a retry clears sd_retries */
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(port.sd_retries == 1 && port.sd_work.queued == 5);
++	port.power_up_ret = 0;
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(!port.sd_off && !port.link_failed && port.sd_retries == 0);
++	assert(port.sd_work.queued == 5);
++
++	/* 2. Card removal during retries resets sd_retries and stops retrying */
++	reset_globals();
++	stub_power_down = true;
++	port = (struct apple_pcie_port){
++		.pcie = &pcie, .np = &port_np, .card_detect = &cd,
++		.sd_off = true, .link_failed = true, .power_up_ret = -ETIMEDOUT,
++	};
++	cd.level = 1;
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(port.sd_retries == 1 && port.sd_work.queued == 1);
++	cd.level = 0;
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(port.sd_off && port.sd_retries == 0 && port.sd_work.queued == 1);
++
++	/* 3. Sleep-resume link_failed with card in (sd_off=false, link_failed=true) parks first */
++	reset_globals();
++	stub_power_down = true;
++	port = (struct apple_pcie_port){
++		.pcie = &pcie, .np = &port_np, .card_detect = &cd,
++		.sd_off = false, .link_failed = true, .power_up_ret = -ETIMEDOUT,
++	};
++	cd.level = 1;
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(downs == 1 && ups == 1 && port.sd_off && port.sd_retries == 1);
++	assert(port.sd_work.queued == 1 && port.sd_work.last_delay == 500);
++
++	/* 4. Probe link failure (sd_off=false, link_failed=false, linksts=0) saves RP/DART first */
++	reset_globals();
++	stub_power_down = true;
++	port = (struct apple_pcie_port){
++		.pcie = &pcie, .np = &port_np, .base = (unsigned char *)port_regs,
++		.card_detect = &cd, .sd_off = false, .link_failed = false,
++		.linksts = 0, .power_up_ret = 0,
++	};
++	cd.level = 1;
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(downs == 1 && ups == 1 && !port.sd_off && !port.link_failed);
++	assert(port.sd_retries == 0);
++}
++
++static void test_pm_notify(void)
++{
++	struct device host_dev = {0};
++	struct device_node port_np = { .refs = 1 };
++	struct apple_pcie pcie = { .dev = &host_dev, .hw = &test_hw };
++	struct apple_pcie_port p0 = {0}, p1 = {0}, p2 = {0};
++	struct notifier_block nb = {0};
++	int rc;
++
++	/* 1. Control: empty slot stays powered down across suspend prepare + post */
++	reset_globals();
++	p0 = (struct apple_pcie_port){
++		.pcie = &pcie, .np = &port_np, .base = (unsigned char *)port_regs,
++		.sd_irq = 1, .sd_started = true, .sd_off = true, .link_failed = true,
++	};
++	INIT_LIST_HEAD(&p0.sd_entry);
++	list_add_tail(&p0.sd_entry, &apple_pcie_sd_ports);
++
++	rc = apple_pcie_sd_pm_notify(&nb, PM_SUSPEND_PREPARE, NULL);
++	assert(rc == NOTIFY_OK);
++	assert(apple_pcie_sd_sleeping);
++	assert(p0.sd_asleep && p0.sd_off && p0.link_failed);
++	assert(ups == 0 && p0.power_up_calls == 0);
++	assert(irq_disabled_depth[1] == 1);
++
++	rc = apple_pcie_sd_pm_notify(&nb, PM_POST_SUSPEND, NULL);
++	assert(rc == NOTIFY_OK);
++	assert(!apple_pcie_sd_sleeping);
++	assert(!p0.sd_asleep && p0.sd_off && p0.link_failed);
++	assert(ups == 0 && irq_disabled_depth[1] == 0 && p0.sd_work.queued == 1);
++
++	/* 2. Hibernation prepare powers up off port; failure aborts and unwinds */
++	reset_globals();
++	p0 = (struct apple_pcie_port){
++		.pcie = &pcie, .np = &port_np, .base = (unsigned char *)port_regs,
++		.sd_irq = 1, .sd_started = true, .sd_off = true, .link_failed = true,
++		.power_up_ret = -ETIMEDOUT,
++	};
++	INIT_LIST_HEAD(&p0.sd_entry);
++	list_add_tail(&p0.sd_entry, &apple_pcie_sd_ports);
++
++	rc = apple_pcie_sd_pm_notify(&nb, PM_HIBERNATION_PREPARE, NULL);
++	assert(rc & NOTIFY_STOP_MASK);
++	assert(notifier_to_errno(rc) == -ETIMEDOUT);
++	assert(p0.sd_off && p0.link_failed);
++	assert(!apple_pcie_sd_sleeping);
++	assert(!p0.sd_asleep);
++	assert(irq_disabled_depth[1] == 0);
++	assert(irq_disable_calls[1] == 1 && irq_enable_calls[1] == 1);
++	assert(p0.sd_work.queued == 1);
++
++	/* 3. Multi-port hibernation prepare: p0 powers up, p1 fails, p2 untouched */
++	reset_globals();
++	p0 = (struct apple_pcie_port){
++		.pcie = &pcie, .sd_irq = 1, .sd_started = true, .sd_off = true, .link_failed = true,
++	};
++	p1 = (struct apple_pcie_port){
++		.pcie = &pcie, .sd_irq = 2, .sd_started = true, .sd_off = true, .link_failed = true,
++		.power_up_ret = -EIO,
++	};
++	p2 = (struct apple_pcie_port){
++		.pcie = &pcie, .sd_irq = 3, .sd_started = true, .sd_off = true, .link_failed = true,
++	};
++	INIT_LIST_HEAD(&p0.sd_entry);
++	INIT_LIST_HEAD(&p1.sd_entry);
++	INIT_LIST_HEAD(&p2.sd_entry);
++	list_add_tail(&p0.sd_entry, &apple_pcie_sd_ports);
++	list_add_tail(&p1.sd_entry, &apple_pcie_sd_ports);
++	list_add_tail(&p2.sd_entry, &apple_pcie_sd_ports);
++
++	rc = apple_pcie_sd_pm_notify(&nb, PM_HIBERNATION_PREPARE, NULL);
++	assert(rc & NOTIFY_STOP_MASK);
++	assert(notifier_to_errno(rc) == -EIO);
++	assert(!apple_pcie_sd_sleeping);
++	assert(!p0.sd_off && p0.power_up_calls == 1);
++	assert(!p0.sd_asleep && irq_disabled_depth[1] == 0 && p0.sd_work.queued == 1);
++	assert(p1.sd_off && !p1.sd_asleep);
++	assert(irq_disabled_depth[2] == 0 && p1.sd_work.queued == 1);
++	assert(p2.sd_off && !p2.sd_asleep && irq_disable_calls[3] == 0 && irq_enable_calls[3] == 0);
++}
++
++static void setup_bus(struct apple_pcie *pcie, struct device *host_dev,
++		      struct device_node *port_np, struct apple_pcie_port *port,
++		      struct pci_bus *root_bus, struct pci_bus *sub_bus,
++		      struct pci_dev *rp, struct pci_dev *ep)
++{
++	*host_dev = (struct device){0};
++	*port_np = (struct device_node){ .refs = 1 };
++	*root_bus = (struct pci_bus){ .number = 0 };
++	*sub_bus = (struct pci_bus){ .number = 2 };
++	INIT_LIST_HEAD(&root_bus->devices);
++	INIT_LIST_HEAD(&sub_bus->devices);
++	*rp = (struct pci_dev){
++		.subordinate = sub_bus,
++		.pm_cap = 0x40,
++		.pme_support = 0x1f,
++		.bridge_d3 = true,
++	};
++	*ep = (struct pci_dev){0};
++	INIT_LIST_HEAD(&ep->bus_list);
++	list_add_tail(&ep->bus_list, &sub_bus->devices);
++	*pcie = (struct apple_pcie){
++		.dev = host_dev, .hw = &test_hw, .radio = (void *)1,
++		.bridge = { .bus = root_bus },
++	};
++	INIT_LIST_HEAD(&pcie->ports);
++	*port = (struct apple_pcie_port){
++		.pcie = pcie, .np = port_np, .base = (unsigned char *)port_regs,
++		.phy = (void *)1, .idx = 2,
++		.sd_irq = 4, .sd_started = true, .linksts = PORT_LINKSTS_UP,
++	};
++	INIT_LIST_HEAD(&port->entry);
++	INIT_LIST_HEAD(&port->sd_entry);
++	list_add_tail(&port->entry, &pcie->ports);
++	slot_rp = rp;
++}
++
++static void test_power_down_errors(void)
++{
++	struct device host_dev;
++	struct device_node port_np;
++	struct apple_pcie pcie;
++	struct apple_pcie_port port;
++	struct pci_bus root_bus, sub_bus;
++	struct pci_dev rp, ep;
++
++	/* 1. Missing root port keeps reader powered */
++	reset_globals();
++	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
++	slot_rp = NULL;
++	real_apple_pcie_sd_power_down(&pcie, &port);
++	assert(!port.sd_off && !port.sd_rp_held && !port.sd_dart && ep.removed == 0);
++	assert(!rescan_locked);
++
++	/* 2. Root-port runtime PM get failure keeps reader powered and skips save */
++	reset_globals();
++	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
++	rp.dev.rpm_get_ret = -EIO;
++	real_apple_pcie_sd_power_down(&pcie, &port);
++	assert(!port.sd_off && !port.sd_rp_held && !port.sd_dart);
++	assert(rp.save_calls == 0 && ep.removed == 0);
++	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
++	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
++
++	/* 3. pci_save_state() failure releases RP hold and keeps reader powered */
++	reset_globals();
++	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
++	rp.save_ret = -ENOMEM;
++	real_apple_pcie_sd_power_down(&pcie, &port);
++	assert(!port.sd_off && !port.sd_rp_held && !port.sd_dart);
++	assert(rp.save_calls == 1 && ep.removed == 0);
++	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
++	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
++
++	/* 4. pci_store_saved_state() OOM releases RP hold and keeps reader powered */
++	reset_globals();
++	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
++	fail_store_saved_state = true;
++	real_apple_pcie_sd_power_down(&pcie, &port);
++	assert(!port.sd_off && !port.sd_rp_held && !port.sd_rp_state && !port.sd_dart);
++	assert(rp.save_calls == 1 && ep.removed == 0);
++	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
++	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
++
++	/* 5. DART hold failure releases RP hold and stored state, keeps reader powered */
++	reset_globals();
++	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
++	dart_pdev.dev.rpm_get_ret = -EIO;
++	real_apple_pcie_sd_power_down(&pcie, &port);
++	assert(!port.sd_off && !port.sd_rp_held && !port.sd_rp_state && !port.sd_dart);
++	assert(rp.save_calls == 1 && ep.removed == 0);
++	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
++	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
++
++	/*
++	 * 6. Normal power-down holds RP and DART without pinning modules, masks RP PM
++	 *    fields, saves/quiesces DART, and snapshots T8132 port state on radio hosts.
++	 */
++	reset_globals();
++	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
++	real_apple_pcie_sd_power_down(&pcie, &port);
++	assert(port.sd_off && !port.sd_lost_power);
++	assert(port.sd_rp_held == &rp && port.sd_rp_state != NULL && port.sd_dart == &dart_pdev.dev);
++	assert(rp.save_calls == 1 && ep.removed == 1);
++	assert(port.sd_rp_pm_saved && rp.pm_cap == 0 && rp.pme_support == 0 && !rp.bridge_d3);
++	assert(dart_state_save_calls == 1 && dart_quiesce_calls == 1 && t8132_save_calls == 1);
++	assert(rp.dev.dev_refs == 1 && rp.dev.rpm_refs == 1);
++	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
++	assert(pcie_module.refs == 0 && dart_module.refs == 0);
++	apple_pcie_sd_release_rp(&port);
++	assert(!port.sd_rp_pm_saved && !port.sd_rp_state);
++	assert(rp.pm_cap == 0x40 && rp.pme_support == 0x1f && rp.bridge_d3);
++	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
++	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
++	assert(pcie_module.refs == 0 && dart_module.refs == 0);
++	assert(port_np.refs == 1);
++}
++
++static int mid_stop_prepare_rc;
++static void check_suspend_during_stop(struct apple_pcie_port *port)
++{
++	(void)port;
++	assert(pm_nb_registered);
++	mid_stop_prepare_rc = system_prepare(PM_SUSPEND_PREPARE);
++}
++
++static void test_modular_unload_and_retained_dart_recovery(void)
++{
++	struct device host_dev;
++	struct device_node port_np;
++	struct apple_pcie pcie;
++	struct apple_pcie_port port;
++	struct pci_bus root_bus, sub_bus;
++	struct pci_dev rp, ep;
++	struct gpio_desc cd = { .level = 0 };
++	int rc;
++
++	/* Control: healthy empty SD slot allows normal CONFIG_PCIE_APPLE=m unload */
++	reset_globals();
++	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
++	port.card_detect = &cd;
++	apple_pcie_sd_list(&port);
++	assert(pm_nb_registered);
++	real_apple_pcie_sd_power_down(&pcie, &port);
++	assert(port.sd_off && port.sd_dart == &dart_pdev.dev);
++	assert(pcie_module.refs == 0 && dart_module.refs == 0);
++	assert(!dart_state.port_reset_held);
++
++	rc = try_stop_module(&pcie_module);
++	assert(rc == 0 && pcie_module.going);
++	apple_pcie_sd_stop(&pcie);
++	apple_pcie_sd_unlist(&port);
++	assert(port.power_up_calls == 1 && !port.sd_off);
++	assert(!dart_state.port_reset_held);
++	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
++	assert(pcie_module.refs == 0 && dart_module.refs == 0);
++	assert(!pm_nb_registered && !apple_pcie_sd_pm_nb_registered);
++	assert(system_prepare(PM_SUSPEND_PREPARE) == NOTIFY_OK);
++	assert(apple_dart_system_suspend(&dart_pdev.dev) == 0);
++	assert(try_stop_module(&dart_module) == 0);
++
++	/*
++	 * Cycle 1: failed restore DURING final modular unload (pcie_module in GOING state):
++	 * ownership and sleep protection transfer to apple-dart, while pcie-apple unregisters
++	 * its notifier cleanly and finishes unloading without UAF.
++	 */
++	reset_globals();
++	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
++	port.card_detect = &cd;
++	apple_pcie_sd_list(&port);
++	real_apple_pcie_sd_power_down(&pcie, &port);
++	assert(pcie_module.refs == 0 && dart_module.refs == 0);
++	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
++
++	rc = try_stop_module(&pcie_module);
++	assert(rc == 0 && pcie_module.going);
++	port.power_up_ret = -ETIMEDOUT;
++	mid_stop_prepare_rc = 0;
++	power_up_hook = check_suspend_during_stop;
++	apple_pcie_sd_stop(&pcie);
++	power_up_hook = NULL;
++	apple_pcie_sd_unlist(&port);
++
++	/* Mid-stop prepare was rejected by pcie-apple's notifier */
++	assert(mid_stop_prepare_rc & NOTIFY_STOP_MASK);
++	assert(notifier_to_errno(mid_stop_prepare_rc) == -EBUSY);
++	/* pcie-apple finished teardown cleanly with no dangling notifier */
++	assert(port.sd_off && port.sd_dart == NULL && port.sd_rp_held == NULL);
++	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
++	assert(list_empty(&apple_pcie_sd_ports));
++	assert(!pm_nb_registered && !apple_pcie_sd_pm_nb_registered);
++	assert(pcie_module.refs == 0);
++
++	/* apple-dart now owns the DART hold, pins itself, and blocks every sleep path with logs */
++	assert(dart_state.port_reset_held);
++	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
++	assert(dart_module.refs == 1);
++	assert(try_stop_module(&dart_module) == -EWOULDBLOCK);
++	fw_sleep = false;
++	err_logs = 0;
++	assert(apple_dart_system_suspend(&dart_pdev.dev) == -EBUSY);
++	assert(err_logs == 1);
++	assert(dart_force_suspend_calls == 0);
++	fw_sleep = true;
++	assert(apple_dart_system_suspend(&dart_pdev.dev) == -EBUSY);
++	assert(apple_dart_sys_suspend_noirq(&dart_pdev.dev) == -EBUSY);
++	assert(err_logs == 3);
++	assert(dart_force_suspend_calls == 0);
++
++	/* Reload pcie-apple and reprobe with link still DOWN: apple-dart keeps hold & sleep block */
++	pcie_module.going = false;
++	port.sd_started = false;
++	port.sd_off = false;
++	port.link_failed = false;
++	port.linksts = 0;
++	apple_pcie_sd_list(&port);
++	apple_pcie_sd_start(&pcie);
++	assert(dart_state.port_reset_held);
++	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
++	assert(dart_module.refs == 1);
++	fw_sleep = false;
++	assert(apple_dart_system_suspend(&dart_pdev.dev) == -EBUSY);
++
++	/* Cycle 2: second off/remove reuses apple-dart's retained hold without stacking refs */
++	INIT_LIST_HEAD(&ep.bus_list);
++	list_add_tail(&ep.bus_list, &sub_bus.devices);
++	real_apple_pcie_sd_power_down(&pcie, &port);
++	assert(port.sd_off && port.sd_dart == &dart_pdev.dev);
++	assert(dart_pdev.dev.dev_refs == 2 && dart_pdev.dev.rpm_refs == 2);
++	assert(dart_module.refs == 1 && pcie_module.refs == 0);
++
++	port.power_up_ret = -ETIMEDOUT;
++	apple_pcie_sd_stop(&pcie);
++	assert(dart_state.port_reset_held);
++	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
++	assert(dart_module.refs == 1 && !pm_nb_registered);
++	assert(apple_dart_system_suspend(&dart_pdev.dev) == -EBUSY);
++
++	/* Reload/reprobe with link UP releases apple-dart's hold, module ref, and sleep block */
++	port.sd_started = false;
++	port.sd_off = false;
++	port.link_failed = false;
++	port.linksts = PORT_LINKSTS_UP;
++	apple_pcie_sd_start(&pcie);
++	assert(!dart_state.port_reset_held);
++	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
++	assert(dart_module.refs == 0 && pcie_module.refs == 0);
++	assert(port_np.refs == 1);
++	assert(apple_dart_system_suspend(&dart_pdev.dev) == 0);
++	assert(try_stop_module(&dart_module) == 0);
++}
++
++static void test_power_up_dart_restore(void)
++{
++	struct device host_dev;
++	struct device_node port_np;
++	struct apple_pcie pcie;
++	struct apple_pcie_port port;
++	struct pci_bus root_bus, sub_bus;
++	struct pci_dev rp, ep;
++	struct gpio_desc cd = { .level = 1 };
++
++	/* 1. apple_dart_host_resume() TLB timeout keeps reader off, preserves holds, and retries */
++	reset_globals();
++	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
++	port.card_detect = &cd;
++	real_apple_pcie_sd_power_down(&pcie, &port);
++	port.sd_lost_power = true;
++	port_regs[PORT_LINKSTS / 4] = PORT_LINKSTS_UP;
++	dart_host_resume_ret = -ETIMEDOUT;
++	use_real_power_up = true;
++
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(port.sd_off && port.link_failed && port.sd_lost_power);
++	assert(port.sd_retries == 1 && port.sd_work.queued == 1 && port.sd_work.last_delay == 500);
++	assert(dart_host_resume_calls == 1 && dart_resume_cmds_calls == 0);
++	assert(dart_state_restore_calls == 0);
++	/* Re-quiesced before parking the port again (1 from power_down + 1 on failure) */
++	assert(dart_quiesce_calls == 2);
++	assert(rescan_calls == 0 && port_irq_enable_calls == 0 && sleep_port_up_calls == 0);
++	assert(port.sd_rp_held == &rp && port.sd_rp_state != NULL && port.sd_rp_pm_saved);
++	assert(rp.pm_cap == 0 && port.sd_dart == &dart_pdev.dev);
++	assert(rp.dev.dev_refs == 1 && rp.dev.rpm_refs == 1);
++	assert(dart_pdev.dev.dev_refs == 1 && dart_pdev.dev.rpm_refs == 1);
++
++	/* 2. -EINVAL fallback state_restore TLB timeout also rolls back and retries */
++	dart_host_resume_ret = -EINVAL;
++	dart_resume_cmds_ret = 0;
++	dart_state_restore_ret = -ETIMEDOUT;
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(port.sd_off && port.link_failed && port.sd_lost_power);
++	assert(port.sd_retries == 2 && port.sd_work.queued == 2 && port.sd_work.last_delay == 1000);
++	assert(dart_host_resume_calls == 2 && dart_resume_cmds_calls == 1);
++	assert(dart_state_restore_calls == 1 && dart_quiesce_calls == 3);
++	assert(rescan_calls == 0 && port.sd_rp_held == &rp && port.sd_rp_state != NULL);
++	assert(port.sd_dart == &dart_pdev.dev);
++
++	/* 3. -EINVAL fallback resume_commands failure skips state_restore and rolls back */
++	dart_resume_cmds_ret = -EIO;
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(port.sd_off && port.link_failed && port.sd_lost_power);
++	assert(port.sd_retries == 3 && port.sd_work.queued == 3 && port.sd_work.last_delay == 2000);
++	assert(dart_resume_cmds_calls == 2 && dart_state_restore_calls == 1);
++	assert(dart_quiesce_calls == 4 && rescan_calls == 0);
++
++	/* 4. Subsequent retry succeeds: restores RP PM/D0/config, rescans ONLY sub_bus, releases */
++	dart_resume_cmds_ret = 0;
++	dart_state_restore_ret = 0;
++	rp.current_state = PCI_D3cold;
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(!port.sd_off && !port.link_failed && !port.sd_lost_power);
++	assert(port.sd_retries == 0 && port.sd_work.queued == 3);
++	assert(t8132_clock_calls == 4 && t8132_limits_calls == 4 && t8132_routes_calls == 4);
++	assert(dart_resume_cmds_calls == 3 && dart_state_restore_calls == 2);
++	assert(port_irq_enable_calls == 1);
++	assert(!port.sd_rp_pm_saved && rp.pm_cap == 0x40 && rp.pme_support == 0x1f && rp.bridge_d3);
++	assert(rp.current_state == PCI_D0 && rp.set_power_calls == 1 && rp.restore_calls == 1);
++	assert(rescan_calls == 1 && last_rescan_bus == &sub_bus);
++	assert(port.sd_rp_held == NULL && port.sd_rp_state == NULL && port.sd_dart == NULL);
++	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
++	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
++}
++
++static void test_link_failed_park_and_t8132_restore(void)
++{
++	struct device host_dev;
++	struct device_node port_np;
++	struct apple_pcie pcie;
++	struct apple_pcie_port port;
++	struct pci_bus root_bus, sub_bus;
++	struct pci_dev rp, ep;
++	struct gpio_desc cd = { .level = 1 };
++	struct apple_radio_sleep rs;
++
++	/*
++	 * 1. Deep-sleep resume left sd_off=false, link_failed=true, sd_lost_power=true
++	 *    with a card present: apple_pcie_sd_work() must park the port first (acquiring
++	 *    sd_rp_held/sd_rp_state/sd_dart, removing ep, preserving pre-sleep DART/T8132
++	 *    state and sd_lost_power), then power up, apply T8132 port_limits AFTER each
++	 *    endpoint reset and BEFORE LTSSM start, restore PORT_INTMSK before enabling IRQ,
++	 *    resume DART, restore RP config, and rescan ONLY sub_bus (never root_bus).
++	 */
++	reset_globals();
++	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
++	port.card_detect = &cd;
++	port.sd_off = false;
++	port.link_failed = true;
++	port.sd_lost_power = true;
++	port.saved_intmask = 0xfffffeefU;
++	port_regs[PORT_INTMSK / 4] = 0xffffffffU;
++	port_regs[PORT_LINKSTS / 4] = PORT_LINKSTS_UP;
++	poll_link_fail_count = 1; /* force one endpoint-reset retry */
++	use_real_power_up = true;
++
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(downs == 1 && ups == 1);
++	assert(!port.sd_off && !port.link_failed && !port.sd_lost_power);
++	assert(ep.removed == 1);
++	assert(dart_state_save_calls == 0 && dart_quiesce_calls == 1);
++	assert(t8132_save_calls == 0);
++	assert(t8132_clock_calls == 1 && t8132_routes_calls == 1);
++	assert(reset_ep_calls == 2 && t8132_limits_calls == 2);
++	assert(last_reset_ep_seq < last_limits_seq && last_limits_seq < last_ltssm_start_seq);
++	assert(port_regs[PORT_INTMSK / 4] == 0xfffffeefU);
++	assert(intmask_write_calls == 1 && last_intmask_write_seq < last_irq_enable_seq);
++	assert(port_irq_enable_calls == 1);
++	assert(dart_host_resume_calls == 1);
++	assert(rp.save_calls == 1 && rp.restore_calls == 1);
++	assert(rescan_calls == 1 && last_rescan_bus == &sub_bus);
++	assert(port.sd_rp_held == NULL && port.sd_rp_state == NULL && port.sd_dart == NULL);
++	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
++	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
++
++	/*
++	 * 2. Consecutive empty-slot deep sleeps: apple_radio_ports_save() must not
++	 *    overwrite port->saved_intmask while port->sd_off is true, and card
++	 *    insertion afterwards restores the preserved mask before enabling IRQ.
++	 */
++	reset_globals();
++	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
++	port.card_detect = &cd;
++	port.saved_intmask = 0xfffffe01U;
++	real_apple_pcie_sd_power_down(&pcie, &port);
++	assert(port.sd_off);
++	/* Simulate post-power-loss hardware reset value in PORT_INTMSK across 2 sleeps */
++	port_regs[PORT_INTMSK / 4] = 0xffffffffU;
++	port.linksts = 0;
++	rs = (struct apple_radio_sleep){
++		.pcie = &pcie,
++		.nothers = 1,
++		.other = { { .port = &port, .up = true } },
++	};
++	apple_radio_ports_save(&rs);
++	assert(!rs.other[0].up);
++	assert(port.saved_intmask == 0xfffffe01U);
++	port.sd_lost_power = true;
++	apple_radio_ports_save(&rs);
++	assert(!rs.other[0].up);
++	assert(port.saved_intmask == 0xfffffe01U);
++
++	port_regs[PORT_LINKSTS / 4] = PORT_LINKSTS_UP;
++	use_real_power_up = true;
++	apple_pcie_sd_work(&port.sd_work.work);
++	assert(!port.sd_off && !port.link_failed && !port.sd_lost_power);
++	assert(port_regs[PORT_INTMSK / 4] == 0xfffffe01U);
++	assert(intmask_write_calls == 1 && last_intmask_write_seq < last_irq_enable_seq);
++	assert(reset_ep_calls == 1 && t8132_limits_calls == 1);
++	assert(last_reset_ep_seq < last_limits_seq && last_limits_seq < last_ltssm_start_seq);
++	assert(rescan_calls == 1 && last_rescan_bus == &sub_bus);
++}
++
++int main(void)
++{
++	test_work_decisions();
++	test_power_up_retries();
++	test_pm_notify();
++	test_power_down_errors();
++	test_power_up_dart_restore();
++	test_link_failed_park_and_t8132_restore();
++	test_modular_unload_and_retained_dart_recovery();
++	puts("pcie sd-off tests: all cases passed");
++	return 0;
++}
++"""
++
++
++def cut(text, name):
++    m = re.search(
++        r"\n((?:static\s+(?:__maybe_unused\s+)?|(?:int|void|irqreturn_t)\s+)[^\n;]*(?:\n)?\b%s\([^;]*?\n\{\n.*?\n\}\n)"
++        % re.escape(name),
++        text,
++        re.S,
++    )
++    assert m, name
++    return m.group(1)
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--out", default=None)
++    ap.add_argument("--mutation", choices=sorted(MUTATIONS))
++    args = ap.parse_args()
++    dart_src = DART_DRIVER.read_text()
++    pcie_src = DRIVER.read_text()
++    radio_src = RADIO_DRIVER.read_text()
++    dart_body = "\n#define THIS_MODULE (&dart_module)\n" + "".join(
++        cut(dart_src, name) for name in DART_FUNCTIONS
++    ) + "\n#undef THIS_MODULE\n"
++    pcie_body = "\n#define THIS_MODULE (&pcie_module)\n" + "".join(
++        cut(pcie_src, name) for name in PCIE_FUNCTIONS
++    ) + "".join(
++        cut(radio_src, name) for name in RADIO_FUNCTIONS
++    ) + "\n#undef THIS_MODULE\n"
++    pcie_body = pcie_body.replace(
++        "static void apple_pcie_sd_power_down(",
++        "static void real_apple_pcie_sd_power_down(",
++        1,
++    )
++    pcie_body = pcie_body.replace(
++        "static int apple_pcie_sd_power_up(",
++        "static int real_apple_pcie_sd_power_up(",
++        1,
++    )
++    body = dart_body + pcie_body
++    if args.mutation:
++        a, b = MUTATIONS[args.mutation]
++        assert body.count(a) == 1, args.mutation
++        body = body.replace(a, b)
++    with tempfile.TemporaryDirectory(prefix="pcie-sd-off-") as tmp:
++        out = Path(args.out) if args.out else Path(tmp)
++        out.mkdir(parents=True, exist_ok=True)
++        src = out / "sd-off.c"
++        src.write_text(FIXTURE + body + TESTS)
++        exe = out / "sd-off"
++        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
++                        str(src), "-o", str(exe)], check=True)
++        rc = subprocess.run([str(exe)]).returncode
++    if args.mutation:
++        if rc == 0:
++            print("mutation %s survived" % args.mutation)
++            return 1
++        print("mutation %s killed" % args.mutation)
++        return 0
++    return rc
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/asahi/run-host-tests.py b/tools/asahi/run-host-tests.py
+index 2d8abfed18773..789dd6b2bf8a0 100755
+--- a/tools/asahi/run-host-tests.py
++++ b/tools/asahi/run-host-tests.py
+@@ -819,6 +819,20 @@ def mutations(flag, names, base, expect=KILL):
+     'bcm4377-sleep-config-tests.py': [([], PASS)],
+     'bcm4377-suspend-notifier-tests.py': [([], PASS)]
+         + mutations('--mutation', ('drop-quirk',), []),
++    # The mutations are caught inside the test, which then exits 0.
++    'pcie-sd-off-tests.py': [(out(), PASS)]
++        + mutations('--mutation', ('cd-inverted', 'empty-kept-up', 'read-error',
++                                   'no-power-up-retry', 'probe-link-fail-ignored',
++                                   'suspend-wakes-empty-slot', 'pm-ignore-restore-err',
++                                   'rp-rpm-fail-continues', 'rp-save-fail-continues',
++                                   'rp-pm-not-masked', 'dart-restore-err-ignored',
++                                   'rescan-root-bus', 'remove-drops-dart',
++                                   'stopping-allows-suspend', 'dart-retain-skips-module-get',
++                                   'dart-suspend-ignores-hold', 'link-failed-skips-park',
++                                   'intmask-not-restored', 'radio-save-clobbers-sd-off',
++                                   'limits-before-reset'), out(), PASS),
++    'macsmc-gpio-irq-tests.py': [(out(), PASS)]
++        + mutations('--mutation', ('no-ack', 'stale-mode', 'any-event'), out(), PASS),
+     'brcmf-assoc-tests.py': [(out('--output'), PASS)]
+         + mutations('--mutation', ('short-ie', 'header-length', 'skb-capacity', 'cmplt-header'), out('--output')),
+     'brcmf-bss-tests.py': [(out(), PASS)],
+diff --git a/tools/asahi/t8132-apcie-sleep-tests.c b/tools/asahi/t8132-apcie-sleep-tests.c
+index c2d2522e39112..4b8c2d038b52e 100644
+--- a/tools/asahi/t8132-apcie-sleep-tests.c
++++ b/tools/asahi/t8132-apcie-sleep-tests.c
+@@ -126,7 +126,7 @@ struct apple_pcie_port {
+ 	struct apple_pcie *pcie;
+ 	char *base, *phy;
+ 	int idx, sid_map_sz;
+-	bool link_failed, irq_disabled;
++	bool link_failed, irq_disabled, sd_off, sd_lost_power;
+ 	u32 saved_intmask, saved_rid2sid[RIDS];
+ 	struct gpio_desc *sleep_perst, *sleep_clkreq;
+ 	struct device *sleep_dart;
+@@ -631,6 +631,32 @@ int main(void)
+ 	s2idle_apcie_lowered = false;
+ 	s2idle_ans_failed = false;
+ 
++	/* Empty sd_off port stays off across deep sleeps, keeps saved state, sets sd_lost_power */
++	boot();
++	apple_pcie_t8132_save_port(&ports[1]);
++	ports[1].sd_off = true;
++	ports[1].link_failed = true;
++	ports[1].sd_lost_power = false;
++	sleep_and_wake();
++	check_up(0);
++	assert(ports[1].sd_off && ports[1].link_failed && ports[1].sd_lost_power);
++	assert(!reads[1] && !writes[1] && !dbi_writes[1] && !ups[1] && !darts[1].resumed);
++	assert(ports[1].saved_intmask == 0xfb512f1u);
++	assert(ups[0] == 1);
++	/* A second consecutive sleep keeps saved_intmask intact without touching port MMIO */
++	sleep_and_wake();
++	assert(ports[1].sd_off && ports[1].sd_lost_power);
++	assert(!reads[1] && !writes[1] && !dbi_writes[1] && !ups[1] && !darts[1].resumed);
++	assert(ports[1].saved_intmask == 0xfb512f1u);
++	assert(ups[0] == 2);
++	/* Refused/retained s2idle does not set sd_lost_power */
++	ports[1].sd_lost_power = false;
++	via_firmware = false;
++	s2idle_apcie_lowered = false;
++	assert(!apple_pcie_t8132_suspend_noirq(&pcie));
++	assert(!apple_pcie_t8132_resume_noirq(&pcie));
++	assert(!ports[1].sd_lost_power);
++
+ 	puts("PASS: T8132 APCIe deep sleep, failed restores and the sleep after them");
+ 	return 0;
+ }
+diff --git a/tools/asahi/t8132-apcie-sleep-tests.py b/tools/asahi/t8132-apcie-sleep-tests.py
+index f5392220fc063..c33b83682c46f 100755
+--- a/tools/asahi/t8132-apcie-sleep-tests.py
++++ b/tools/asahi/t8132-apcie-sleep-tests.py
+@@ -29,6 +29,7 @@
+     for name in (
+         "apple_pcie_t8132_port_lost",
+         "apple_pcie_t8132_dbi",
++        "apple_pcie_t8132_save_port",
+         "apple_pcie_t8132_suspend_noirq",
+         "apple_pcie_t8132_port_clock",
+         "apple_pcie_t8132_port_limits",
+diff --git a/tools/testing/selftests/drivers/apple/macsmc-j713.py b/tools/testing/selftests/drivers/apple/macsmc-j713.py
+index 2b58774a7ba24..2561b6318cb3b 100755
+--- a/tools/testing/selftests/drivers/apple/macsmc-j713.py
++++ b/tools/testing/selftests/drivers/apple/macsmc-j713.py
+@@ -38,6 +38,7 @@ def main():
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
++typedef uint8_t u8;
+ typedef uint32_t u32;
+ typedef uint64_t u64;
+ typedef uint32_t smc_key;
+@@ -60,6 +61,7 @@ def main():
+ struct apple_smc { int unused; };
+ struct gpio_chip { void *data; };
+ struct mutex { bool held; };
++struct notifier_block { void *notifier_call; };
+ #define DECLARE_BITMAP(name, bits) unsigned long name[((bits) + 63) / 64]
+ #define GPIO_LINE_DIRECTION_OUT 0
+ #define GPIO_LINE_DIRECTION_IN 1

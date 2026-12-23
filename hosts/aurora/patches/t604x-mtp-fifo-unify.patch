@@ -1,0 +1,77 @@
+From bbe800541c7f24ab2133752e59553efc658231dd Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:08:28 +0300
+Subject: [PATCH] arm64: dts: apple: t604x: unify M4 Pro MTP on FIFO and SMC
+ GPIO
+
+Every other M4 and M5 laptop (T8132, T6041 J614c/J616c, T8142, and
+non-touchscreen T6050) already drives DockChannel HID over the plain
+MMIO FIFO (apple,dockchannel-hid) with power method 2 and an SMC GPIO
+AFE reset line. Only T6040 (J614s/J616s) remained on the legacy
+apple,t6041-dockchannel-hid receive-ring and apple,afe-smc path.
+
+Switch the shared t604x mtp_hid node to apple,dockchannel-hid, drop the
+now-redundant override in t6041-j614c-j616c.dtsi, expose gp1c as a
+templated write-only SMC low GPIO on J614s/J616s (matching its 0x10000
+pKW4 payload), and wire apple,afe-reset-gpios with apple,power-method 2.
+This removes the 2 MiB DMA ring on M4 Pro and avoids narrowed MTP DART
+sleep pass-through desync across committed firmware deep sleep.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/apple/t6041-j614c-j616c.dtsi | 1 -
+ arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi   | 8 +++++++-
+ arch/arm64/boot/dts/apple/t604x.dtsi             | 2 +-
+ 3 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/apple/t6041-j614c-j616c.dtsi b/arch/arm64/boot/dts/apple/t6041-j614c-j616c.dtsi
+index 9b8b938709..e6fd5cf927 100644
+--- a/arch/arm64/boot/dts/apple/t6041-j614c-j616c.dtsi
++++ b/arch/arm64/boot/dts/apple/t6041-j614c-j616c.dtsi
+@@ -1639,7 +1639,6 @@ &mtp_dockchannel {
+ };
+ 
+ &mtp_hid {
+-	compatible = "apple,dockchannel-hid";
+ 	apple,afe-reset-gpios = <&smc_gpio_low 25 GPIO_ACTIVE_LOW>;
+ 	apple,stm-reset-gpios = <&smc_gpio_low 26 GPIO_ACTIVE_LOW>;
+ 
+diff --git a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+index f839e11444..90207c6bc0 100644
+--- a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
++++ b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+@@ -383,11 +383,17 @@ &mtp_dockchannel {
+ 	status = "okay";
+ };
+ 
++&smc_gpio_low {
++	apple,output-templates = <0xe 0x00800000>, <0x1c 0x00010000>;
++	apple,write-only-outputs = <0x1c>;
++};
++
+ &mtp_hid {
+ 	/* SMC key gp1c powers the trackpad analog front end. */
+-	apple,afe-smc = <&smc>;
++	apple,afe-reset-gpios = <&smc_gpio_low 0x1c GPIO_ACTIVE_HIGH>;
+ 
+ 	mtp_mt: multi-touch {
++		apple,power-method = <2>;
+ 	};
+ 
+ 	keyboard: keyboard {
+diff --git a/arch/arm64/boot/dts/apple/t604x.dtsi b/arch/arm64/boot/dts/apple/t604x.dtsi
+index 049f8e1bac..0dfdeefb22 100644
+--- a/arch/arm64/boot/dts/apple/t604x.dtsi
++++ b/arch/arm64/boot/dts/apple/t604x.dtsi
+@@ -1439,7 +1439,7 @@ mtp_dockchannel: fifo@514b14000 {
+ 		status = "disabled";
+ 
+ 		mtp_hid: input@0 {
+-			compatible = "apple,t6041-dockchannel-hid", "apple,dockchannel-hid";
++			compatible = "apple,dockchannel-hid";
+ 			reg = <0x0000 0x1000>,
+ 			      <0x4000 0x1000>,
+ 			      <0x8000 0x1000>,
+-- 
+2.56.1
+

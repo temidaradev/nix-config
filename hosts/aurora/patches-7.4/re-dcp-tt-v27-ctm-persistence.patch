@@ -1,0 +1,190 @@
+diff --git a/drivers/gpu/drm/apple/apple_drv.c b/drivers/gpu/drm/apple/apple_drv.c
+index bf8324590a..ab824b4b74 100644
+--- a/drivers/gpu/drm/apple/apple_drv.c
++++ b/drivers/gpu/drm/apple/apple_drv.c
+@@ -1424,13 +1424,26 @@ static int apple_atomic_check(struct drm_device *dev,
+ 	}
+ 
+ 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++		struct platform_device *dcp_pdev = to_apple_crtc(crtc)->dcp;
++		struct apple_dcp *dcp = dcp_pdev ? platform_get_drvdata(dcp_pdev) : NULL;
+ 		struct drm_plane_state *plane_state;
++		bool ctm_only;
+ 
+ 		if (t8132_ext_crtc(crtc) || !crtc->primary)
+ 			continue;
+ 		if (!crtc_state->enable || !crtc_state->active)
+ 			continue;
+-		if (!dcp_boot_surface_pending(to_apple_crtc(crtc)->dcp))
++		/*
++		 * A CTM-only commit on an iomfb_template pipe would otherwise
++		 * submit an empty swap (swap_enabled == 0), skipping EDR state
++		 * and leaving idle cache without a surface re-present. Pull the
++		 * primary plane in so the matrix latches with the standing frame.
++		 */
++		ctm_only = crtc_state->color_mgmt_changed &&
++			   !crtc_state->planes_changed &&
++			   (crtc_state->plane_mask & drm_plane_mask(crtc->primary)) &&
++			   (!dcp || !iomfb_is_m4(dcp));
++		if (!dcp_boot_surface_pending(dcp_pdev) && !ctm_only)
+ 			continue;
+ 
+ 		plane_state = drm_atomic_get_plane_state(state, crtc->primary);
+diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
+index 3f902d9dc8..fb1557b431 100644
+--- a/drivers/gpu/drm/apple/dcp-internal.h
++++ b/drivers/gpu/drm/apple/dcp-internal.h
+@@ -1392,6 +1392,9 @@ struct apple_dcp {
+ 	bool fw27_vrr_live;
+ 	/* The frame's colour matrix, sent after an adaptive sync update. */
+ 	struct iomfb_set_matrix_req vrr_matrix;
++	/* Last CRTC colour matrix programmed via iomfb_template; restored on wake. */
++	bool ctm_active;
++	struct drm_color_ctm ctm_cached;
+ 	struct {
+ 		/* Pins the AV service and tracks HDR10 metadata for its link. */
+ 		spinlock_t lock;
+diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
+index 87ef13848e..925e362684 100644
+--- a/drivers/gpu/drm/apple/dcp.c
++++ b/drivers/gpu/drm/apple/dcp.c
+@@ -20673,6 +20673,8 @@ static int dcp_t6041_recommit_planes(struct apple_dcp *dcp)
+ 			goto unlock;
+ 		}
+ 		cs->mode_changed = modeset;
++		/* Warm restart resets the firmware colour matrix to identity. */
++		cs->color_mgmt_changed = true;
+ 		ret = drm_atomic_add_affected_connectors(state, crtc);
+ 		if (!ret)
+ 			ret = drm_atomic_add_affected_planes(state, crtc);
+diff --git a/drivers/gpu/drm/apple/iomfb_template.c b/drivers/gpu/drm/apple/iomfb_template.c
+index 499e0e09d4..22fa7f692e 100644
+--- a/drivers/gpu/drm/apple/iomfb_template.c
++++ b/drivers/gpu/drm/apple/iomfb_template.c
+@@ -4571,7 +4571,7 @@ void iomfb_present_matrix_h17p(struct apple_dcp *dcp)
+ 		.location = 9,
+ 	};
+ 
+-	dcp_ctm_to_fw(mat.matrix, NULL);
++	dcp_ctm_to_fw(mat.matrix, dcp->ctm_active ? &dcp->ctm_cached : NULL);
+ 	iomfb_set_matrix(dcp, false, &mat, dcp_set_matrix_done, NULL);
+ }
+ #endif
+@@ -5998,6 +5998,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
+ 			.location = 9,
+ 		};
+ 
++		dcp->ctm_active = !!ctm;
++		if (ctm)
++			dcp->ctm_cached = *ctm;
+ 		dcp_ctm_to_fw(mat.matrix, ctm);
+ 
+ #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+diff --git a/drivers/gpu/drm/apple/iomfb_v27_test.c b/drivers/gpu/drm/apple/iomfb_v27_test.c
+index bca1bd7f24..fb3d0ef460 100644
+--- a/drivers/gpu/drm/apple/iomfb_v27_test.c
++++ b/drivers/gpu/drm/apple/iomfb_v27_test.c
+@@ -2512,6 +2512,95 @@ static void v27_panel_edr_poweroff_sdr_no_boost_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 0U);
+ }
+ 
++struct v27_matrix_wire {
++	struct apple_dcp dcp;
++	unsigned int calls;
++	bool bad_wire;
++	struct iomfb_set_matrix_req last_req;
++};
++
++static int v27_matrix_test_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
++{
++	struct v27_matrix_wire *w = container_of(dcp, struct v27_matrix_wire, dcp);
++	enum dcp_context_id ctx = FIELD_GET(IOMFB_MSG_CONTEXT, message);
++	u16 offset = FIELD_GET(IOMFB_MSG_OFFSET, message);
++	struct dcp_packet_header *hdr;
++
++	if (endpoint != IOMFB_ENDPOINT || ctx != DCP_CONTEXT_CMD)
++		return 0;
++	hdr = (struct dcp_packet_header *)(dcp->shmem + offset);
++	if (!v27_idle_test_tag_eq(hdr->tag, dcp->v27_methods[iomfbep_set_matrix].tag) ||
++	    hdr->in_len != sizeof(struct iomfb_set_matrix_req) ||
++	    hdr->out_len != sizeof(struct iomfb_set_matrix_resp)) {
++		w->bad_wire = true;
++		return -EINVAL;
++	}
++	memcpy(&w->last_req, hdr + 1, sizeof(w->last_req));
++	w->calls++;
++	return 0;
++}
++
++static void v27_present_matrix_restores_cached_ctm_test(struct kunit *test)
++{
++	struct v27_matrix_wire *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
++	struct apple_dcp *dcp;
++	struct device *dev;
++	struct drm_color_ctm warm = {
++		.matrix = {
++			1ULL << 32, 0, 0,
++			0, 0xc0000000ULL, 0,
++			BIT_ULL(63) | 0x10000000ULL, 0, 0x80000000ULL,
++		},
++	};
++
++	KUNIT_ASSERT_NOT_NULL(test, w);
++	dev = drm_kunit_helper_alloc_device(test);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
++	dcp = &w->dcp;
++	dcp->dev = dev;
++	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
++	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
++	dcp->v27_methods = iomfb_v27_methods("27.2.0");
++	dcp->shmem = kunit_kzalloc(test, 0x10000, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, dcp->shmem);
++	dcp->test_send = v27_matrix_test_send;
++
++	/* Without a cached CTM, wake present sends the identity matrix at location 9. */
++	iomfb_present_matrix_v27(dcp);
++	KUNIT_ASSERT_FALSE(test, w->bad_wire);
++	KUNIT_EXPECT_EQ(test, w->calls, 1U);
++	KUNIT_EXPECT_EQ(test, w->last_req.location, 9U);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix_null, 0);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[0], 1ULL << 32);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[4], 1ULL << 32);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[8], 1ULL << 32);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[6], 0ULL);
++
++	/* With a cached CTM, wake present restores it in two's-complement Q32.32. */
++	dcp->ch_cmd.depth = 0;
++	dcp->ctm_active = true;
++	dcp->ctm_cached = warm;
++	iomfb_present_matrix_v27(dcp);
++	KUNIT_ASSERT_FALSE(test, w->bad_wire);
++	KUNIT_EXPECT_EQ(test, w->calls, 2U);
++	KUNIT_EXPECT_EQ(test, w->last_req.location, 9U);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[0], 1ULL << 32);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[4], 0xc0000000ULL);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[6], (u64)(-0x10000000LL));
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[8], 0x80000000ULL);
++
++	/* Clearing the cached CTM returns wake present to identity. */
++	dcp->ch_cmd.depth = 0;
++	dcp->ctm_active = false;
++	iomfb_present_matrix_v27(dcp);
++	KUNIT_ASSERT_FALSE(test, w->bad_wire);
++	KUNIT_EXPECT_EQ(test, w->calls, 3U);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[0], 1ULL << 32);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[4], 1ULL << 32);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[6], 0ULL);
++	KUNIT_EXPECT_EQ(test, w->last_req.matrix[8], 1ULL << 32);
++}
++
+ static void v27_apply_backlight_test(struct kunit *test)
+ {
+ 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+@@ -3450,6 +3539,7 @@ static struct kunit_case v27_cases[] = {
+ 	KUNIT_CASE(v27_panel_edr_hold_until_backlight_test),
+ 	KUNIT_CASE(v27_panel_edr_s2idle_zero_before_d598_test),
+ 	KUNIT_CASE(v27_panel_edr_poweroff_sdr_no_boost_test),
++	KUNIT_CASE(v27_present_matrix_restores_cached_ctm_test),
+ 	KUNIT_CASE(v27_apply_backlight_test),
+ 	KUNIT_CASE(v27_multi_surface_idle_blm_disarm_test),
+ 	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),

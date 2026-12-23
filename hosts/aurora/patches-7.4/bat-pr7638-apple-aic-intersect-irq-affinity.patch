@@ -1,0 +1,176 @@
+diff --git a/drivers/irqchip/irq-apple-aic.c b/drivers/irqchip/irq-apple-aic.c
+index f132a7d0c8..fa1481a64c 100644
+--- a/drivers/irqchip/irq-apple-aic.c
++++ b/drivers/irqchip/irq-apple-aic.c
+@@ -789,18 +789,37 @@ static struct irq_chip aic2_chip = {
+ };
+ 
+ /*
+- * AICv2 and later cannot be steered: the controller delivers each IRQ to one of
+- * the CPUs that accept IRQs, whatever the requested mask. Where SIQ_CFG says
+- * which CPUs those are, report them, so that threaded handlers run where the
+- * hard IRQ is taken. The requested mask is accepted and kept only for
+- * reporting.
++ * AICv2 and later cannot steer hard IRQs in hardware: the controller can still
++ * deliver hard IRQs to any CPU in @irq_cpus regardless of effective_affinity.
++ * Where SIQ_CFG records IRQ-accepting CPUs, intersect @mask_val with @irq_cpus
++ * when non-empty so effective_affinity reflects the requested subset for
++ * threaded IRQ handler placement, falling back to the full @irq_cpus set when
++ * disjoint (for example, CPU 0 only on T8140). When @irq_cpus is empty, report
++ * cpu_possible_mask directly without narrowing to @mask_val.
+  */
++static int __aic2_routed_irq_set_affinity(struct irq_data *d,
++					  const struct cpumask *mask_val,
++					  const struct cpumask *irq_cpus)
++{
++	struct cpumask eff;
++
++	if (cpumask_empty(irq_cpus)) {
++		irq_data_update_effective_affinity(d, cpu_possible_mask);
++		return IRQ_SET_MASK_OK;
++	}
++
++	if (cpumask_and(&eff, mask_val, irq_cpus))
++		irq_data_update_effective_affinity(d, &eff);
++	else
++		irq_data_update_effective_affinity(d, irq_cpus);
++
++	return IRQ_SET_MASK_OK;
++}
++
+ static int aic2_routed_irq_set_affinity(struct irq_data *d,
+ 					const struct cpumask *mask_val, bool force)
+ {
+-	irq_data_update_effective_affinity(d, cpumask_empty(&aic_irq_cpus) ?
+-					   cpu_possible_mask : &aic_irq_cpus);
+-	return IRQ_SET_MASK_OK;
++	return __aic2_routed_irq_set_affinity(d, mask_val, &aic_irq_cpus);
+ }
+ 
+ /* AICv2+ at EL2, where SIQ_CFG is read */
+@@ -2108,9 +2127,125 @@ static void aic_irq_domain_alloc_bounds_test(struct kunit *test)
+ 	irq_domain_free_irqs(virq, 1);
+ }
+ 
++static void aic2_routed_irq_set_affinity_test(struct kunit *test)
++{
++	struct irq_common_data *common;
++	struct irq_data d = {};
++	struct cpumask irq_cpus, req;
++	unsigned int cpu;
++
++	cpu = cpumask_first(cpu_online_mask);
++	KUNIT_ASSERT_LT(test, cpu, nr_cpu_ids);
++
++	common = kunit_kzalloc(test, sizeof(*common), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, common);
++#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
++	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&common->effective_affinity, GFP_KERNEL));
++	KUNIT_ASSERT_EQ(test,
++			kunit_add_action_or_reset(test, aic_test_free_effective_affinity,
++						  common),
++			0);
++#endif
++	d.common = common;
++
++	/* Empty irq_cpus reports cpu_possible_mask without narrowing to req. */
++	cpumask_clear(&irq_cpus);
++	cpumask_clear(&req);
++	KUNIT_EXPECT_EQ(test, __aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
++			IRQ_SET_MASK_OK);
++#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
++	KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
++					      cpu_possible_mask));
++#endif
++
++	KUNIT_EXPECT_EQ(test,
++			__aic2_routed_irq_set_affinity(&d, cpumask_of(cpu), &irq_cpus),
++			IRQ_SET_MASK_OK);
++#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
++	KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
++					      cpu_possible_mask));
++#endif
++
++	/* Empty request falls back to irq_cpus. */
++	cpumask_copy(&irq_cpus, cpumask_of(0));
++	KUNIT_EXPECT_EQ(test, __aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
++			IRQ_SET_MASK_OK);
++#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
++	KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
++					      &irq_cpus));
++#endif
++
++	if (nr_cpu_ids >= 2) {
++		/* Disjoint request preserves single-CPU irq_cpus (e.g. T8140 CPU 0). */
++		cpumask_copy(&irq_cpus, cpumask_of(0));
++		cpumask_copy(&req, cpumask_of(1));
++		KUNIT_EXPECT_EQ(test,
++				__aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
++				IRQ_SET_MASK_OK);
++#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
++		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
++						      cpumask_of(0)));
++#endif
++
++		/* Subset of irq_cpus honours the requested mask. */
++		cpumask_clear(&irq_cpus);
++		cpumask_set_cpu(0, &irq_cpus);
++		cpumask_set_cpu(1, &irq_cpus);
++		KUNIT_EXPECT_EQ(test,
++				__aic2_routed_irq_set_affinity(&d, cpumask_of(1), &irq_cpus),
++				IRQ_SET_MASK_OK);
++#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
++		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
++						      cpumask_of(1)));
++#endif
++	}
++
++	if (nr_cpu_ids >= 4) {
++		/* Multi-CPU subset and partial overlap intersect cleanly. */
++		cpumask_clear(&irq_cpus);
++		cpumask_set_cpu(0, &irq_cpus);
++		cpumask_set_cpu(1, &irq_cpus);
++		cpumask_set_cpu(2, &irq_cpus);
++		cpumask_set_cpu(3, &irq_cpus);
++		cpumask_clear(&req);
++		cpumask_set_cpu(1, &req);
++		cpumask_set_cpu(2, &req);
++		KUNIT_EXPECT_EQ(test,
++				__aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
++				IRQ_SET_MASK_OK);
++#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
++		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
++						      &req));
++#endif
++
++		cpumask_clear(&irq_cpus);
++		cpumask_set_cpu(0, &irq_cpus);
++		cpumask_set_cpu(1, &irq_cpus);
++		cpumask_clear(&req);
++		cpumask_set_cpu(1, &req);
++		cpumask_set_cpu(2, &req);
++		cpumask_set_cpu(3, &req);
++		KUNIT_EXPECT_EQ(test,
++				__aic2_routed_irq_set_affinity(&d, &req, &irq_cpus),
++				IRQ_SET_MASK_OK);
++#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
++		KUNIT_EXPECT_TRUE(test, cpumask_equal(irq_data_get_effective_affinity_mask(&d),
++						      cpumask_of(1)));
++#endif
++	}
++
++	/* Production wrapper reads live aic_irq_cpus without mutating it. */
++	KUNIT_EXPECT_EQ(test, aic2_routed_irq_set_affinity(&d, cpumask_of(cpu), false),
++			IRQ_SET_MASK_OK);
++#ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
++	KUNIT_EXPECT_FALSE(test, cpumask_empty(irq_data_get_effective_affinity_mask(&d)));
++#endif
++}
++
+ static struct kunit_case apple_aic_irq_test_cases[] = {
+ 	KUNIT_CASE(aic_irq_get_fwspec_info_bounds_test),
+ 	KUNIT_CASE(aic_irq_set_affinity_bounds_test),
++	KUNIT_CASE(aic2_routed_irq_set_affinity_test),
+ 	KUNIT_CASE(aic_irq_domain_alloc_bounds_test),
+ 	{}
+ };

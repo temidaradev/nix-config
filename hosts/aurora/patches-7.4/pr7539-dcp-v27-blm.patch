@@ -1,0 +1,733 @@
+diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
+index 9f2f4f25fcc0..5f3dc10932eb 100644
+--- a/drivers/gpu/drm/apple/dcp-internal.h
++++ b/drivers/gpu/drm/apple/dcp-internal.h
+@@ -1581,6 +1581,7 @@ struct apple_dcp {
+ 	bool v27_blm_valid;
+ 	bool v27_blm_swap_pending;
+ 	unsigned int v27_blm_rem;
++	unsigned long v27_blm_deadline;
+ 	unsigned long v27_blm_next;
+ 	/*
+ 	 * The standing frame was shown with EDR: dcp_edr_prepare_v27() has put
+diff --git a/drivers/gpu/drm/apple/iomfb.c b/drivers/gpu/drm/apple/iomfb.c
+index 4f96ae874b81..f07769dd0d90 100644
+--- a/drivers/gpu/drm/apple/iomfb.c
++++ b/drivers/gpu/drm/apple/iomfb.c
+@@ -1628,6 +1628,7 @@ static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in
+ #define DCP_V27_IDLE_CACHING_METHOD_REPLAY	2
+ #define DCP_V27_SWAP_INTENT_IDLE_CACHE		8
+ #define DCP_V27_IDLE_SURFACE_ID			2
++#define DCP_V27_BLM_SETTLE_DELAY_MS		300U
+ #define DCP_V27_IDLE_CACHE_DELAY_MS		1000U
+ #define DCP_V27_IDLE_CACHE_RETRY_MS		10000U
+ #define DCP_V27_TIMEBASE_HZ			24000000U
+@@ -1793,6 +1794,49 @@ bool iomfb_v27_idle_cache_geom_eligible(const struct drm_crtc_state *crtc_state,
+ 						   src_rect, dst_rect);
+ }
+ 
++static unsigned long iomfb_v27_delay_until(unsigned long target)
++{
++	unsigned long now = jiffies;
++
++	return time_before(now, target) ? target - now : 0;
++}
++
++static bool iomfb_v27_blm_armed_locked(struct apple_dcp *dcp)
++{
++	lockdep_assert_held(&dcp->v27_idle_lock);
++
++	return dcp_v27_blm_settle_supported(dcp) &&
++	       dcp->v27_blm_rem && dcp->v27_blm_valid && dcp->v27_blm_fb &&
++	       !READ_ONCE(dcp->v27_blm_edr);
++}
++
++static void iomfb_v27_schedule_work_locked(struct apple_dcp *dcp,
++					   bool after_blm_swap)
++{
++	unsigned long target;
++
++	lockdep_assert_held(&dcp->v27_idle_lock);
++
++	if (dcp->v27_idle_closed)
++		return;
++
++	if (iomfb_v27_blm_armed_locked(dcp)) {
++		target = dcp->v27_blm_rem == DCP_V27_PCC_STABILITY_THRESHOLD ?
++			 dcp->v27_blm_deadline : dcp->v27_blm_next;
++	} else if (dcp_v27_idle_cache_supported(dcp) &&
++		   dcp->v27_idle_template_valid &&
++		   !READ_ONCE(dcp->v27_idle_unavailable)) {
++		target = dcp->v27_idle_deadline;
++		if (after_blm_swap && time_after(dcp->v27_blm_next, target))
++			target = dcp->v27_blm_next;
++	} else {
++		return;
++	}
++
++	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
++			 iomfb_v27_delay_until(target));
++}
++
+ void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp)
+ {
+ 	unsigned long delay = msecs_to_jiffies(DCP_V27_IDLE_CACHE_DELAY_MS);
+@@ -1805,9 +1849,7 @@ void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp)
+ 	dcp->v27_idle_gen++;
+ 	dcp->v27_idle_pending_valid = false;
+ 	dcp->v27_idle_deadline = jiffies + delay;
+-	if (!dcp->v27_idle_closed && dcp->v27_idle_template_valid)
+-		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
+-				 delay);
++	iomfb_v27_schedule_work_locked(dcp, false);
+ 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+ }
+ 
+@@ -1815,13 +1857,19 @@ void iomfb_v27_idle_cache_retry(struct apple_dcp *dcp)
+ {
+ 	unsigned long flags;
+ 
+-	if (!dcp_v27_idle_cache_supported(dcp) ||
+-	    READ_ONCE(dcp->v27_idle_unavailable))
++	if (!dcp_v27_idle_work_supported(dcp))
+ 		return;
+ 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+-	if (!dcp->v27_idle_closed && dcp->v27_idle_template_valid)
++	if (iomfb_v27_blm_armed_locked(dcp) &&
++	    dcp->v27_idle_state == DCP_V27_IDLE_STATE_OFF &&
++	    !dcp->v27_idle_fences) {
++		iomfb_v27_schedule_work_locked(dcp, false);
++	} else if (dcp_v27_idle_cache_supported(dcp) &&
++		   !READ_ONCE(dcp->v27_idle_unavailable) &&
++		   !dcp->v27_idle_closed && dcp->v27_idle_template_valid) {
+ 		queue_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
+ 				   msecs_to_jiffies(DCP_V27_IDLE_CACHE_RETRY_MS));
++	}
+ 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+ }
+ 
+@@ -1870,9 +1918,7 @@ void iomfb_v27_idle_cache_on_displayed(struct apple_dcp *dcp)
+ 		dcp->v27_idle_template_valid = true;
+ 		dcp->v27_idle_gen++;
+ 		dcp->v27_idle_deadline = jiffies + delay;
+-		if (!READ_ONCE(dcp->v27_idle_unavailable))
+-			mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
+-					 delay);
++		iomfb_v27_schedule_work_locked(dcp, false);
+ 	}
+ 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+ }
+@@ -1963,7 +2009,7 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
+  */
+ void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp)
+ {
+-	unsigned long delay = msecs_to_jiffies(DCP_V27_IDLE_CACHE_DELAY_MS);
++	unsigned long delay = msecs_to_jiffies(DCP_V27_BLM_SETTLE_DELAY_MS);
+ 	struct drm_framebuffer *old_active = NULL;
+ 	unsigned long flags;
+ 
+@@ -1984,18 +2030,31 @@ void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp)
+ 		dcp->v27_blm_valid = true;
+ 		dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
+ 		dcp->v27_idle_gen++;
+-		dcp->v27_idle_deadline = jiffies + delay;
+-		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
+-				 delay);
++		dcp->v27_blm_deadline = jiffies + delay;
++		iomfb_v27_schedule_work_locked(dcp, false);
+ 	}
+ 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+ 	if (old_active)
+ 		drm_framebuffer_put(old_active);
+ }
+ 
+-void iomfb_v27_blm_kick(struct apple_dcp *dcp)
++void iomfb_v27_blm_rearm(struct apple_dcp *dcp)
+ {
+-	unsigned long delay = msecs_to_jiffies(DCP_V27_IDLE_CACHE_DELAY_MS);
++	unsigned long flags;
++
++	if (!dcp_v27_blm_settle_supported(dcp))
++		return;
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	if (iomfb_v27_blm_armed_locked(dcp) &&
++	    dcp->v27_idle_state == DCP_V27_IDLE_STATE_OFF &&
++	    !dcp->v27_idle_fences)
++		iomfb_v27_schedule_work_locked(dcp, false);
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++}
++
++void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm)
++{
++	unsigned long delay = msecs_to_jiffies(DCP_V27_BLM_SETTLE_DELAY_MS);
+ 	struct drm_framebuffer *old_pending;
+ 	unsigned long flags;
+ 
+@@ -2007,12 +2066,28 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp)
+ 	dcp->v27_blm_pending_fb = NULL;
+ 	dcp->v27_blm_pending_iova = 0;
+ 	dcp->v27_blm_pending_valid = false;
+-	dcp->v27_idle_deadline = jiffies + delay;
+-	if (!dcp->v27_idle_closed && dcp->v27_blm_valid && dcp->v27_blm_fb) {
++	/*
++	 * A visible target change (brightness or CTM) alters the mini-LED zone
++	 * targets for the standing primary surface and must re-arm a full
++	 * 9-swap settle after the 300 ms debounce (unless EDR is active). A
++	 * non-visible kick (e.g. clearing a secondary plane) leaves the
++	 * standing surface and zone targets unchanged: do not re-arm an
++	 * already converged settle (v27_blm_rem == 0) or reset an in-progress
++	 * settle back to 9; only push an unstarted settle by the BLM delay or
++	 * pace the next in-progress step by one frame period.
++	 */
++	if (rearm && dcp->v27_blm_valid && dcp->v27_blm_fb &&
++	    !READ_ONCE(dcp->v27_blm_edr)) {
+ 		dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
+-		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
+-				 delay);
++		dcp->v27_blm_deadline = jiffies + delay;
++	} else if (iomfb_v27_blm_armed_locked(dcp)) {
++		if (dcp->v27_blm_rem == DCP_V27_PCC_STABILITY_THRESHOLD)
++			dcp->v27_blm_deadline = jiffies + delay;
++		else
++			dcp->v27_blm_next = jiffies +
++				msecs_to_jiffies(iomfb_v27_blm_step_ms(dcp));
+ 	}
++	iomfb_v27_schedule_work_locked(dcp, false);
+ 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+ 	if (old_pending)
+ 		drm_framebuffer_put(old_pending);
+@@ -2022,6 +2097,7 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+ 			      const struct drm_display_mode *mode,
+ 			      const struct drm_display_mode *phys_mode,
+ 			      bool primary_only,
++			      bool color_mgmt_changed,
+ 			      struct drm_framebuffer *primary_fb,
+ 			      const struct dcp_swap_submit_req_h17p *req)
+ {
+@@ -2071,7 +2147,7 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+ 						 drm_mode_vrefresh(mode),
+ 						 valid);
+ 		} else {
+-			iomfb_v27_blm_kick(dcp);
++			iomfb_v27_blm_kick(dcp, color_mgmt_changed);
+ 		}
+ 	}
+ }
+@@ -2140,23 +2216,9 @@ iomfb_v27_blm_retire_inflight_locked(struct apple_dcp *dcp)
+ 	return old;
+ }
+ 
+-static unsigned long iomfb_v27_delay_until(unsigned long target)
+-{
+-	unsigned long now = jiffies;
+-
+-	return time_before(now, target) ? target - now : 0;
+-}
+-
+ static void iomfb_v27_blm_rearm_locked(struct apple_dcp *dcp)
+ {
+-	lockdep_assert_held(&dcp->v27_idle_lock);
+-
+-	if ((dcp->v27_blm_rem && dcp->v27_blm_valid && dcp->v27_blm_fb) ||
+-	    (!dcp->v27_blm_rem && dcp_v27_idle_cache_supported(dcp) &&
+-	     dcp->v27_idle_template_valid &&
+-	     !READ_ONCE(dcp->v27_idle_unavailable)))
+-		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work,
+-				 iomfb_v27_delay_until(dcp->v27_blm_next));
++	iomfb_v27_schedule_work_locked(dcp, true);
+ }
+ 
+ static void iomfb_v27_idle_unwind_pin_locked(struct apple_dcp *dcp,
+@@ -2655,14 +2717,11 @@ static void iomfb_v27_idle_tx_release(struct iomfb_transaction *transaction)
+ 	dcp->v27_idle_submitting = false;
+ 	dcp->v27_idle_in_flight = false;
+ 	if (tx->requeue && !dcp->v27_idle_closed) {
+-		if (tx->blm_settle) {
+-			iomfb_v27_blm_rearm_locked(dcp);
+-		} else if (dcp->v27_idle_template_valid &&
+-			   !READ_ONCE(dcp->v27_idle_unavailable)) {
+-			mod_delayed_work(system_dfl_wq,
+-					 &dcp->v27_idle_cache_work,
+-					 iomfb_v27_delay_until(dcp->v27_idle_deadline));
+-		}
++		iomfb_v27_schedule_work_locked(dcp, tx->blm_settle);
++	} else if (!dcp->v27_idle_closed && !dcp->v27_idle_swap_pending &&
++		   tx->gen != dcp->v27_idle_gen &&
++		   !delayed_work_pending(&dcp->v27_idle_cache_work)) {
++		iomfb_v27_schedule_work_locked(dcp, false);
+ 	}
+ 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+ 	if (tx->blm_fb)
+@@ -2763,12 +2822,10 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
+ 	 * the DCP BLM/PCC2D sloper converges before entering idle cache (and
+ 	 * even when idle cache is disabled or unavailable).
+ 	 */
+-	if (dcp_v27_blm_settle_supported(dcp) && dcp->v27_blm_rem &&
+-	    dcp->v27_blm_valid && dcp->v27_blm_fb &&
+-	    !READ_ONCE(dcp->v27_blm_edr)) {
++	if (iomfb_v27_blm_armed_locked(dcp)) {
+ 		unsigned long target =
+ 			dcp->v27_blm_rem == DCP_V27_PCC_STABILITY_THRESHOLD ?
+-			dcp->v27_idle_deadline : dcp->v27_blm_next;
++			dcp->v27_blm_deadline : dcp->v27_blm_next;
+ 		unsigned long delay = iomfb_v27_delay_until(target);
+ 
+ 		if (delay) {
+@@ -9383,7 +9440,7 @@ static void iomfb_backlight_start(struct apple_dcp *dcp,
+ 		if (dcp_v27_idle_cache_supported(dcp))
+ 			iomfb_v27_idle_cache_kick(dcp);
+ 		if (dcp_v27_blm_settle_supported(dcp))
+-			iomfb_v27_blm_kick(dcp);
++			iomfb_v27_blm_kick(dcp, true);
+ 		iomfb_present_backlight_v27(dcp);
+ 	} else {
+ 		iomfb_present_backlight_h17p(dcp);
+diff --git a/drivers/gpu/drm/apple/iomfb_template.c b/drivers/gpu/drm/apple/iomfb_template.c
+index 499e0e09d4a8..0c0bba6985c1 100644
+--- a/drivers/gpu/drm/apple/iomfb_template.c
++++ b/drivers/gpu/drm/apple/iomfb_template.c
+@@ -5923,7 +5923,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
+ 	req->swap.swap_completed = req->swap.swap_enabled;
+ 
+ #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+-	iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode, in->primary_only, primary_fb, req);
++	iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode, in->primary_only,
++				 color_mgmt_changed, primary_fb, req);
+ #endif
+ 
+ #if DCP_FW_DESKTOP_26(DCP_FW_VER)
+diff --git a/drivers/gpu/drm/apple/iomfb_v27.c b/drivers/gpu/drm/apple/iomfb_v27.c
+index 43d21f807682..67096a554084 100644
+--- a/drivers/gpu/drm/apple/iomfb_v27.c
++++ b/drivers/gpu/drm/apple/iomfb_v27.c
+@@ -1030,11 +1030,16 @@ static bool dcpep_cb_idle_fence_complete_v27(struct apple_dcp *dcp, int tag,
+ 					     void *out, void *in)
+ {
+ 	unsigned long flags;
++	bool rearm;
+ 
+ 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+ 	if (dcp->v27_idle_fences)
+ 		dcp->v27_idle_fences--;
++	rearm = !dcp->v27_idle_fences &&
++		dcp->v27_idle_state == DCP_V27_IDLE_STATE_OFF;
+ 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	if (rearm)
++		iomfb_v27_blm_rearm(dcp);
+ 	return true;
+ }
+ 
+diff --git a/drivers/gpu/drm/apple/iomfb_v27.h b/drivers/gpu/drm/apple/iomfb_v27.h
+index 5ada329811c3..e1b723956fee 100644
+--- a/drivers/gpu/drm/apple/iomfb_v27.h
++++ b/drivers/gpu/drm/apple/iomfb_v27.h
+@@ -225,11 +225,13 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
+ 			      const struct dcp_rect *dst_rect,
+ 			      u32 refresh_hz, bool valid);
+ void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp);
+-void iomfb_v27_blm_kick(struct apple_dcp *dcp);
++void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm);
++void iomfb_v27_blm_rearm(struct apple_dcp *dcp);
+ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+ 			      const struct drm_display_mode *mode,
+ 			      const struct drm_display_mode *phys_mode,
+ 			      bool primary_only,
++			      bool color_mgmt_changed,
+ 			      struct drm_framebuffer *primary_fb,
+ 			      const struct dcp_swap_submit_req_h17p *req);
+ void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root);
+diff --git a/drivers/gpu/drm/apple/iomfb_v27_test.c b/drivers/gpu/drm/apple/iomfb_v27_test.c
+index 28bcdc4af41f..4d50b779fd00 100644
+--- a/drivers/gpu/drm/apple/iomfb_v27_test.c
++++ b/drivers/gpu/drm/apple/iomfb_v27_test.c
+@@ -320,6 +320,7 @@ static void v27_idle_test_trigger_worker(struct apple_dcp *dcp)
+ 
+ 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+ 	dcp->v27_idle_deadline = jiffies;
++	dcp->v27_blm_deadline = jiffies;
+ 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+ 	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
+ 	flush_delayed_work(&dcp->v27_idle_cache_work);
+@@ -782,6 +783,323 @@ static void v27_blm_a407_replay_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
+ }
+ 
++static void v27_blm_drive_step(struct v27_idle_test *t)
++{
++	struct apple_dcp *dcp = &t->dcp;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_deadline = jiffies;
++	dcp->v27_blm_next = jiffies;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
++	flush_delayed_work(&dcp->v27_idle_cache_work);
++	flush_work(&dcp->iomfb.work);
++	flush_work(&t->ack_work);
++	flush_work(&t->ack_work);
++	/* Keep subsequent steps parked until the test explicitly drives them. */
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_next = jiffies + 60 * HZ;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID);
++}
++
++/*
++ * Mini-LED BLM 9-swap settle starts on its own 300 ms deadline while
++ * v27_idle_cache (applyProperty 138 = 2 and replay registration) still waits
++ * for the full 1000 ms v27_idle_deadline.
++ */
++static void v27_blm_decoupled_deadline_test(struct kunit *test)
++{
++	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
++	struct apple_dcp *dcp = &t->dcp;
++	unsigned long flags, idle_dl, blm_dl;
++	unsigned int i;
++
++	dcp->prc_cal_uploaded = true;
++
++	v27_idle_test_present_static(t);
++	v27_blm_arm_frame(t, 0xb000);
++
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	blm_dl = dcp->v27_blm_deadline;
++	idle_dl = dcp->v27_idle_deadline;
++	/* Push idle_deadline far out so only BLM's 300 ms deadline expires. */
++	dcp->v27_idle_deadline = jiffies + 60 * HZ;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++
++	KUNIT_EXPECT_TRUE(test, time_before(blm_dl, idle_dl));
++	KUNIT_EXPECT_GE(test, (long)(idle_dl - blm_dl),
++			(long)msecs_to_jiffies(650));
++
++	/* All 9 BLM settle swaps complete while idle cache stays blocked. */
++	for (i = 0; i < DCP_V27_PCC_STABILITY_THRESHOLD; i++)
++		v27_blm_drive_step(t);
++
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
++			(u64)DCP_V27_PCC_STABILITY_THRESHOLD);
++	KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
++	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_method_set);
++	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 0ULL);
++
++	/* Waking the worker before v27_idle_deadline must not negotiate replay. */
++	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
++	flush_delayed_work(&dcp->v27_idle_cache_work);
++	KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
++	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
++
++	/* Once v27_idle_deadline expires, idle cache negotiates and enters replay. */
++	v27_idle_test_trigger_worker(dcp);
++	flush_work(&dcp->iomfb.work);
++	flush_work(&t->ack_work);
++	KUNIT_ASSERT_TRUE(test, t->saw_negotiate);
++	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_method_set);
++
++	v27_replay_drive_submit(t);
++	KUNIT_EXPECT_EQ(test, dcp->v27_idle_entries, 1ULL);
++	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_registered);
++
++	iomfb_v27_idle_cache_cancel(dcp);
++	drm_framebuffer_put(&t->replay_fb);
++	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
++}
++
++/*
++ * Verify 1 Hz periodic primary updates finish BLM settling cleanly,
++ * visible-target kicks (brightness/CTM) re-arm a converged frame to 9 swaps
++ * with the 300 ms debounce, non-visible kicks neither re-arm an already
++ * converged frame nor starve an in-progress settle back to 9, and the EDR
++ * guard keeps skipping BLM settle.
++ */
++static void v27_blm_periodic_and_kick_no_starvation_test(struct kunit *test)
++{
++	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
++	struct apple_dcp *dcp = &t->dcp;
++	unsigned long flags, saved_idle_dl, now, blm_dl;
++	unsigned int cycle, i;
++
++	dcp->prc_cal_uploaded = true;
++
++	/* Two 1 Hz primary ticks: BLM completes 9 swaps each tick; idle never fires. */
++	for (cycle = 0; cycle < 2; cycle++) {
++		v27_idle_test_present_static(t);
++		v27_blm_arm_frame(t, 0xc000 + cycle * 0x1000);
++		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++		dcp->v27_idle_deadline = jiffies + 60 * HZ;
++		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++
++		for (i = 0; i < DCP_V27_PCC_STABILITY_THRESHOLD; i++)
++			v27_blm_drive_step(t);
++
++		KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
++		KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
++				(u64)(cycle + 1) * DCP_V27_PCC_STABILITY_THRESHOLD);
++		KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
++	}
++
++	/* Non-visible kick after convergence (rem == 0) must not re-arm 9 swaps. */
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	saved_idle_dl = jiffies + 60 * HZ;
++	dcp->v27_idle_deadline = saved_idle_dl;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	iomfb_v27_blm_kick(dcp, false);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
++	KUNIT_EXPECT_EQ(test, dcp->v27_idle_deadline, saved_idle_dl);
++
++	/* Visible-target kick (brightness/CTM) on converged frame re-arms 9 swaps. */
++	now = jiffies;
++	iomfb_v27_blm_kick(dcp, true);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	blm_dl = dcp->v27_blm_deadline;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
++	KUNIT_EXPECT_GE(test, (long)(blm_dl - now), (long)msecs_to_jiffies(250));
++	KUNIT_EXPECT_EQ(test, dcp->v27_idle_deadline, saved_idle_dl);
++	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
++	for (i = 0; i < DCP_V27_PCC_STABILITY_THRESHOLD; i++)
++		v27_blm_drive_step(t);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
++			(u64)3 * DCP_V27_PCC_STABILITY_THRESHOLD);
++
++	/* Non-visible kick mid-settle preserves remaining swaps instead of starving. */
++	v27_idle_test_present_static(t);
++	v27_blm_arm_frame(t, 0xe000);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_idle_deadline = jiffies + 60 * HZ;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	for (i = 0; i < 3; i++)
++		v27_blm_drive_step(t);
++	KUNIT_ASSERT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD - 3);
++
++	iomfb_v27_idle_cache_kick(dcp);
++	iomfb_v27_blm_kick(dcp, false);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD - 3);
++	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
++	for (i = 0; i < DCP_V27_PCC_STABILITY_THRESHOLD - 3; i++)
++		v27_blm_drive_step(t);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
++			(u64)4 * DCP_V27_PCC_STABILITY_THRESHOLD);
++
++	/* EDR frames keep skipping BLM settle while preserving 1000 ms idle cache. */
++	dcp->output_edr = true;
++	WRITE_ONCE(dcp->v27_blm_edr, true);
++	v27_idle_test_present_static(t);
++	v27_blm_arm_frame(t, 0xf000);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
++	iomfb_v27_blm_kick(dcp, false);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
++	iomfb_v27_blm_kick(dcp, true);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_deadline = jiffies;
++	dcp->v27_idle_deadline = jiffies + 60 * HZ;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
++	flush_delayed_work(&dcp->v27_idle_cache_work);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
++			(u64)4 * DCP_V27_PCC_STABILITY_THRESHOLD);
++	KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
++
++	/* Once v27_idle_deadline expires on the EDR frame, idle cache still runs. */
++	v27_idle_test_trigger_worker(dcp);
++	flush_work(&dcp->iomfb.work);
++	flush_work(&t->ack_work);
++	KUNIT_EXPECT_TRUE(test, t->saw_negotiate);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps,
++			(u64)4 * DCP_V27_PCC_STABILITY_THRESHOLD);
++
++	iomfb_v27_idle_cache_cancel(dcp);
++	drm_framebuffer_put(&t->replay_fb);
++	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
++}
++
++/*
++ * Verify 5 fps (200 ms) periodic primary updates produce zero synthetic BLM
++ * settle swaps while updates continue (300 ms debounce clears 4-5 fps).
++ */
++static void v27_blm_5fps_no_synthetic_swaps_test(struct kunit *test)
++{
++	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
++	struct apple_dcp *dcp = &t->dcp;
++	unsigned long flags;
++	unsigned int frame;
++
++	dcp->prc_cal_uploaded = true;
++
++	for (frame = 0; frame < 5; frame++) {
++		v27_idle_test_present_static(t);
++		v27_blm_arm_frame(t, 0x10000 + frame * 0x1000);
++
++		/* Simulate 200 ms (5 fps) elapsed before the next primary frame. */
++		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++		dcp->v27_blm_deadline -= msecs_to_jiffies(200);
++		dcp->v27_idle_deadline = jiffies + 60 * HZ;
++		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++
++		mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
++		flush_delayed_work(&dcp->v27_idle_cache_work);
++
++		KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 0ULL);
++		KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem,
++				DCP_V27_PCC_STABILITY_THRESHOLD);
++		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
++		KUNIT_EXPECT_FALSE(test, t->saw_negotiate);
++	}
++
++	iomfb_v27_idle_cache_cancel(dcp);
++	drm_framebuffer_put(&t->replay_fb);
++	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
++}
++
++/*
++ * Verify a late idle-cache OFF transition or fence completion immediately
++ * re-arms BLM settle work instead of stalling for the 10 s idle-cache retry
++ * or dropping the arm.
++ */
++static void v27_blm_late_idle_exit_and_fence_rearm_test(struct kunit *test)
++{
++	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
++	struct apple_dcp *dcp = &t->dcp;
++	unsigned long flags;
++
++	dcp->prc_cal_uploaded = true;
++
++	v27_idle_test_present_static(t);
++	v27_blm_arm_frame(t, 0x18000);
++
++	/*
++	 * Case A: worker fires while v27_idle_state is still ACTIVE; it exits
++	 * without submitting. The subsequent OFF callback via
++	 * iomfb_v27_idle_cache_retry() must re-arm immediately (delay 0), not
++	 * wait 10 s.
++	 */
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_idle_state = DCP_V27_IDLE_STATE_ACTIVE;
++	dcp->v27_blm_deadline = jiffies - 1;
++	dcp->v27_idle_deadline = jiffies + 60 * HZ;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
++	flush_delayed_work(&dcp->v27_idle_cache_work);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 0ULL);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
++
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_idle_state = DCP_V27_IDLE_STATE_OFF;
++	dcp->v27_idle_fences = 0;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	iomfb_v27_idle_cache_retry(dcp);
++	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
++	flush_delayed_work(&dcp->v27_idle_cache_work);
++	flush_work(&dcp->iomfb.work);
++	flush_work(&t->ack_work);
++	flush_work(&t->ack_work);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_next = jiffies + 60 * HZ;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 1ULL);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem,
++			DCP_V27_PCC_STABILITY_THRESHOLD - 1);
++
++	/*
++	 * Case B: worker fires while an idle fence is outstanding; it exits
++	 * without submitting. Fence completion via iomfb_v27_blm_rearm() must
++	 * immediately re-arm the next BLM settle step.
++	 */
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_idle_fences = 1;
++	dcp->v27_blm_next = jiffies - 1;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	mod_delayed_work(system_dfl_wq, &dcp->v27_idle_cache_work, 0);
++	flush_delayed_work(&dcp->v27_idle_cache_work);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 1ULL);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
++
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_idle_fences = 0;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	iomfb_v27_blm_rearm(dcp);
++	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
++	flush_delayed_work(&dcp->v27_idle_cache_work);
++	flush_work(&dcp->iomfb.work);
++	flush_work(&t->ack_work);
++	flush_work(&t->ack_work);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_next = jiffies + 60 * HZ;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 2ULL);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem,
++			DCP_V27_PCC_STABILITY_THRESHOLD - 2);
++
++	iomfb_v27_idle_cache_cancel(dcp);
++	drm_framebuffer_put(&t->replay_fb);
++	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
++}
++
+ static void v27_idle_a407_replay_test(struct kunit *test)
+ {
+ 	struct v27_idle_test *t = v27_replay_test_setup(test, true, false, false);
+@@ -2719,7 +3037,7 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+ 	req->surf_null[0] = 0;
+ 
+ 	/* Single primary plane arms both idle cache and BLM settle. */
+-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
+ 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
+ 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_pending_valid);
+ 	KUNIT_ASSERT_PTR_EQ(test, dcp->v27_blm_pending_fb, fb);
+@@ -2728,8 +3046,20 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+ 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+ 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
+ 
++	/*
++	 * Non-primary flush on a converged frame: non-visible kick preserves
++	 * rem == 0, while a CTM change re-arms rem = 9.
++	 */
++	dcp->v27_blm_rem = 0;
++	req->swap.swap_enabled = 0;
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, true, fb, req);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
++	req->swap.swap_enabled = BIT(0);
++
+ 	/* Multi-plane state (primary_only == false) disarms both idle cache and BLM settle. */
+-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, fb, req);
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, false, fb, req);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
+@@ -2738,14 +3068,14 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+ 	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+ 
+ 	/* Re-arm single-surface, then verify surf_null[2] == false disarms both. */
+-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
+ 	iomfb_v27_idle_cache_on_displayed(dcp);
+ 	iomfb_v27_blm_on_displayed(dcp);
+ 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+ 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
+ 
+ 	req->surf_null[2] = 0;
+-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, fb, req);
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
+@@ -3203,6 +3533,10 @@ static struct kunit_case v27_cases[] = {
+ 	KUNIT_CASE(v27_blm_reject_reply_unwind_test),
+ 	KUNIT_CASE(v27_blm_ambiguous_reply_retains_fb_test),
+ 	KUNIT_CASE(v27_blm_a407_replay_test),
++	KUNIT_CASE(v27_blm_decoupled_deadline_test),
++	KUNIT_CASE(v27_blm_periodic_and_kick_no_starvation_test),
++	KUNIT_CASE(v27_blm_5fps_no_synthetic_swaps_test),
++	KUNIT_CASE(v27_blm_late_idle_exit_and_fence_rearm_test),
+ 	KUNIT_CASE(v27_idle_a407_replay_test),
+ 	KUNIT_CASE(v27_idle_profile_default_off_test),
+ 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),

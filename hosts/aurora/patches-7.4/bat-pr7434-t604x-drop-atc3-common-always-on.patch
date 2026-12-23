@@ -1,0 +1,53 @@
+diff --git a/arch/arm64/boot/dts/apple/t6040-j773s.dts b/arch/arm64/boot/dts/apple/t6040-j773s.dts
+index 504fa62b2c..7cb40bdb66 100644
+--- a/arch/arm64/boot/dts/apple/t6040-j773s.dts
++++ b/arch/arm64/boot/dts/apple/t6040-j773s.dts
+@@ -666,10 +666,6 @@ &disp0_piodma {
+ /delete-node/ &atcphy3_mbox;
+ /delete-node/ &atcphy3_xbar;
+ 
+-&ps_atc3_common {
+-	/delete-property/ apple,always-on;
+-};
+-
+ &ps_atc3_usb_aon {
+ 	/delete-property/ apple,always-on;
+ };
+diff --git a/arch/arm64/boot/dts/apple/t604x-extdisp.dtsi b/arch/arm64/boot/dts/apple/t604x-extdisp.dtsi
+index 1cec4e06a6..952f5dc29d 100644
+--- a/arch/arm64/boot/dts/apple/t604x-extdisp.dtsi
++++ b/arch/arm64/boot/dts/apple/t604x-extdisp.dtsi
+@@ -313,10 +313,11 @@ atcphy3_xbar: mux@39b24c000 {
+ 	};
+ };
+ 
+-&ps_atc3_common {
+-	apple,always-on;
+-};
+-
++/*
++ * All ATC3 consumers (atcphy3, atcphy3_mbox, atcphy3_xbar, and USB/USB4
++ * where enabled) manage runtime PM; ps_atc3_usb_aon stays always-on for wake,
++ * matching ps_atc0..2_common / ps_atc0..2_usb_aon in t604x-pmgr.dtsi.
++ */
+ &ps_atc3_usb_aon {
+ 	apple,always-on;
+ };
+diff --git a/arch/arm64/boot/dts/apple/t604x-j575-j773.dtsi b/arch/arm64/boot/dts/apple/t604x-j575-j773.dtsi
+index ad0c8efb9e..5d6a449c56 100644
+--- a/arch/arm64/boot/dts/apple/t604x-j575-j773.dtsi
++++ b/arch/arm64/boot/dts/apple/t604x-j575-j773.dtsi
+@@ -92,12 +92,8 @@ &ps_isp_clr {
+ 
+ /*
+  * SoC-invariant ATC3 PMGR domain wiring matching t604x-extdisp.dtsi.
+- * All three domains remain disabled on J773s until ATC3 bring-up.
++ * Both domains remain disabled on J773s until ATC3 bring-up.
+  */
+-&ps_atc3_common {
+-	apple,always-on;
+-};
+-
+ &ps_atc3_usb_aon {
+ 	apple,always-on;
+ };

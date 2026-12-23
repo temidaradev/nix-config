@@ -1,0 +1,556 @@
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index 3a4192f81d4a..3530e68d32d4 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -3923,33 +3923,51 @@ static void brcmf_ps_nap_set_dtim(struct brcmf_cfg80211_info *cfg,
+ 	if (cfg->ps_nap.dtim_unsupported)
+ 		return;
+ 
+-	err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_bcn", 0, &fwerr);
+-	if (!err)
+-		err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_dtim", dtim,
++	if (cfg->ps_nap.applied_dtim != dtim) {
++		err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_bcn", 0,
+ 						    &fwerr);
++		if (!err)
++			err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_dtim",
++							    dtim, &fwerr);
++		if (err) {
++			if ((err == -EBADE &&
++			     fwerr == -BRCMF_FW_UNSUPPORTED) ||
++			    err == -EOPNOTSUPP) {
++				brcmf_dbg(INFO,
++					  "adaptive bcn_li_dtim=%u unsupported (%d, fw %d), disabling\n",
++					  dtim, err, fwerr);
++				cfg->ps_nap.dtim_unsupported = true;
++			} else {
++				brcmf_dbg(INFO,
++					  "adaptive bcn_li_dtim=%u failed (%d, fw %d), will retry\n",
++					  dtim, err, fwerr);
++			}
++			return;
++		}
++		cfg->ps_nap.applied_dtim = dtim;
++	}
++
++	if (cfg->ps_nap.bcn_ret_unsupported ||
++	    cfg->ps_nap.applied_bcn_ret_ms == bcn_ret)
++		return;
++
++	fwerr = 0;
++	err = brcmf_fil_iovar_int_set_fwerr(ifp, "pm2_bcn_sleep_ret", bcn_ret,
++					    &fwerr);
+ 	if (err) {
+ 		if ((err == -EBADE && fwerr == -BRCMF_FW_UNSUPPORTED) ||
+ 		    err == -EOPNOTSUPP) {
+ 			brcmf_dbg(INFO,
+-				  "adaptive bcn_li_dtim=%u unsupported (%d, fw %d), disabling\n",
+-				  dtim, err, fwerr);
+-			cfg->ps_nap.dtim_unsupported = true;
++				  "adaptive pm2_bcn_sleep_ret=%u unsupported (%d, fw %d), disabling\n",
++				  bcn_ret, err, fwerr);
++			cfg->ps_nap.bcn_ret_unsupported = true;
+ 		} else {
+ 			brcmf_dbg(INFO,
+-				  "adaptive bcn_li_dtim=%u failed (%d, fw %d), will retry\n",
+-				  dtim, err, fwerr);
++				  "adaptive pm2_bcn_sleep_ret=%u failed (%d, fw %d), will retry\n",
++				  bcn_ret, err, fwerr);
+ 		}
+ 		return;
+ 	}
+-	cfg->ps_nap.applied_dtim = dtim;
+-
+-	err = brcmf_fil_iovar_int_set(ifp, "pm2_bcn_sleep_ret", bcn_ret);
+-	if (err) {
+-		brcmf_dbg(INFO,
+-			  "adaptive pm2_bcn_sleep_ret=%u failed (%d), will retry\n",
+-			  bcn_ret, err);
+-		return;
+-	}
+ 	cfg->ps_nap.applied_bcn_ret_ms = bcn_ret;
+ }
+ 
+@@ -3984,6 +4002,8 @@ static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
+ 
+ 	cfg->ps_nap.idle_ticks = 0;
+ 	cfg->ps_nap.dtim_prd_valid = false;
++	cfg->ps_nap.applied_dtim = 0;
++	cfg->ps_nap.applied_bcn_ret_ms = 0;
+ 	brcmf_ps_nap_set_dtim(cfg, ifp, 1, BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+ 	if (brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
+ 				    BRCMF_PS_NAP_TIMEOUT_MS)) {
+@@ -4007,7 +4027,8 @@ static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg, bool disarm)
+ 	mutex_lock(&cfg->ps_nap.lock);
+ 	if (cfg->ps_nap.up &&
+ 	    (cfg->ps_nap.applied_dtim > 1 ||
+-	     (cfg->ps_nap.applied_bcn_ret_ms &&
++	     (!cfg->ps_nap.bcn_ret_unsupported &&
++	      cfg->ps_nap.applied_bcn_ret_ms &&
+ 	      cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS)))
+ 		restore_dtim = true;
+ 	if (disarm)
+@@ -4026,7 +4047,8 @@ static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg, bool disarm)
+ 		mutex_lock(&cfg->ps_nap.lock);
+ 		if (ifp && check_vif_up(ifp->vif) &&
+ 		    (cfg->ps_nap.applied_dtim > 1 ||
+-		     (cfg->ps_nap.applied_bcn_ret_ms &&
++		     (!cfg->ps_nap.bcn_ret_unsupported &&
++		      cfg->ps_nap.applied_bcn_ret_ms &&
+ 		      cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS)))
+ 			brcmf_ps_nap_set_dtim(cfg, ifp, 1,
+ 					      BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+@@ -4073,7 +4095,8 @@ static void brcmf_ps_nap_work(struct work_struct *work)
+ 		    test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
+ 			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_MS;
+ 			if (cfg->ps_nap.dtim_prd_valid &&
+-			    cfg->ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_MS) {
++			    (cfg->ps_nap.bcn_ret_unsupported ||
++			     cfg->ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_MS)) {
+ 				want_dtim = cfg->ps_nap.applied_dtim;
+ 			} else {
+ 				u32 dtim_prd = 1;
+@@ -4112,12 +4135,15 @@ static void brcmf_ps_nap_work(struct work_struct *work)
+ 		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+ 	}
+ 
+-	if (want_dtim != cfg->ps_nap.applied_dtim ||
+-	    want_bcn_ret != cfg->ps_nap.applied_bcn_ret_ms)
++	if (!cfg->ps_nap.dtim_unsupported &&
++	    (want_dtim != cfg->ps_nap.applied_dtim ||
++	     (!cfg->ps_nap.bcn_ret_unsupported &&
++	      want_bcn_ret != cfg->ps_nap.applied_bcn_ret_ms)))
+ 		brcmf_ps_nap_set_dtim(cfg, ifp, want_dtim, want_bcn_ret);
+ 
+ 	if (queried_dtim && cfg->ps_nap.applied_dtim == want_dtim &&
+-	    cfg->ps_nap.applied_bcn_ret_ms == want_bcn_ret)
++	    (cfg->ps_nap.bcn_ret_unsupported ||
++	     cfg->ps_nap.applied_bcn_ret_ms == want_bcn_ret))
+ 		cfg->ps_nap.dtim_prd_valid = true;
+ 
+ 	if (want_ret != cfg->ps_nap.applied_ret_ms &&
+@@ -10621,7 +10647,8 @@ s32 brcmf_cfg80211_up(struct net_device *ndev)
+ 		if (cfg->ps_nap.armed)
+ 			brcmf_ps_nap_resync(cfg, ifp);
+ 		else if (cfg->ps_nap.applied_dtim > 1 ||
+-			 (cfg->ps_nap.applied_bcn_ret_ms &&
++			 (!cfg->ps_nap.bcn_ret_unsupported &&
++			  cfg->ps_nap.applied_bcn_ret_ms &&
+ 			  cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS))
+ 			brcmf_ps_nap_set_dtim(cfg, ifp, 1,
+ 					      BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+@@ -11717,3 +11744,273 @@ static struct kunit_suite brcmf_ie_parse_suite = {
+ kunit_test_suites(&brcmf_escan_teardown_suite, &brcmf_ie_parse_suite,
+ 		  &brcmf_fwsup_roam_suite);
+ #endif
++
++#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && !defined(MODULE)
++#include <kunit/test.h>
++
++struct brcmf_ps_nap_test_ctx {
++	struct brcmf_cfg80211_info *cfg;
++	struct brcmf_pub *drvr;
++	struct brcmf_bus bus_if;
++	struct brcmf_proto proto;
++	struct brcmf_if *ifp;
++	struct brcmf_cfg80211_vif *vif;
++	struct net_device *ndev;
++	u32 dtim_prd;
++	int bcn_ret_err;
++	int bcn_ret_fwerr;
++	int bcn_ret_fail_once;
++	unsigned int get_dtimprd_calls;
++	unsigned int bcn_li_bcn_calls;
++	unsigned int bcn_li_dtim_calls;
++	unsigned int bcn_ret_calls;
++	unsigned int pm2_ret_calls;
++	u32 last_dtim;
++	u32 last_bcn_ret;
++	u32 last_pm2_ret;
++};
++
++static int brcmf_ps_nap_test_query_dcmd(struct brcmf_pub *drvr, int ifidx,
++					uint cmd, void *buf, uint len,
++					int *fwerr)
++{
++	struct brcmf_ps_nap_test_ctx *ctx = drvr->proto->pd;
++
++	if (fwerr)
++		*fwerr = 0;
++	if (cmd == BRCMF_C_GET_DTIMPRD && len >= sizeof(__le32)) {
++		ctx->get_dtimprd_calls++;
++		*(__le32 *)buf = cpu_to_le32(ctx->dtim_prd);
++		return 0;
++	}
++	return -EOPNOTSUPP;
++}
++
++static int brcmf_ps_nap_test_set_dcmd(struct brcmf_pub *drvr, int ifidx,
++				      uint cmd, void *buf, uint len, int *fwerr)
++{
++	struct brcmf_ps_nap_test_ctx *ctx = drvr->proto->pd;
++	const char *name = buf;
++	size_t nlen;
++	u32 val = 0;
++
++	if (fwerr)
++		*fwerr = 0;
++	if (cmd != BRCMF_C_SET_VAR || !buf)
++		return 0;
++
++	nlen = strnlen(name, len);
++	if (nlen + 1 + sizeof(__le32) <= len)
++		val = le32_to_cpup((const __le32 *)(name + nlen + 1));
++
++	if (!strcmp(name, "bcn_li_bcn")) {
++		ctx->bcn_li_bcn_calls++;
++		return 0;
++	}
++	if (!strcmp(name, "bcn_li_dtim")) {
++		ctx->bcn_li_dtim_calls++;
++		ctx->last_dtim = val;
++		return 0;
++	}
++	if (!strcmp(name, "pm2_bcn_sleep_ret")) {
++		ctx->bcn_ret_calls++;
++		if (ctx->bcn_ret_fail_once) {
++			ctx->bcn_ret_fail_once--;
++			return -ETIMEDOUT;
++		}
++		if (ctx->bcn_ret_err)
++			return ctx->bcn_ret_err;
++		if (ctx->bcn_ret_fwerr) {
++			if (fwerr)
++				*fwerr = ctx->bcn_ret_fwerr;
++			return 0;
++		}
++		ctx->last_bcn_ret = val;
++		return 0;
++	}
++	if (!strcmp(name, "pm2_sleep_ret")) {
++		ctx->pm2_ret_calls++;
++		ctx->last_pm2_ret = val;
++		return 0;
++	}
++	return 0;
++}
++
++static void brcmf_ps_nap_test_cancel(void *data)
++{
++	struct brcmf_cfg80211_info *cfg = data;
++
++	cancel_delayed_work_sync(&cfg->ps_nap.work);
++}
++
++static struct brcmf_ps_nap_test_ctx *
++brcmf_ps_nap_test_alloc(struct kunit *test)
++{
++	struct brcmf_ps_nap_test_ctx *ctx;
++
++	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, ctx);
++
++	ctx->cfg = kunit_kzalloc(test, sizeof(*ctx->cfg), GFP_KERNEL);
++	ctx->drvr = kunit_kzalloc(test, sizeof(*ctx->drvr), GFP_KERNEL);
++	ctx->ifp = kunit_kzalloc(test, sizeof(*ctx->ifp), GFP_KERNEL);
++	ctx->vif = kunit_kzalloc(test, sizeof(*ctx->vif), GFP_KERNEL);
++	ctx->ndev = kunit_kzalloc(test, sizeof(*ctx->ndev), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, ctx->cfg);
++	KUNIT_ASSERT_NOT_NULL(test, ctx->drvr);
++	KUNIT_ASSERT_NOT_NULL(test, ctx->ifp);
++	KUNIT_ASSERT_NOT_NULL(test, ctx->vif);
++	KUNIT_ASSERT_NOT_NULL(test, ctx->ndev);
++
++	mutex_init(&ctx->drvr->proto_block);
++	ctx->bus_if.state = BRCMF_BUS_UP;
++	ctx->drvr->bus_if = &ctx->bus_if;
++	ctx->proto.query_dcmd = brcmf_ps_nap_test_query_dcmd;
++	ctx->proto.set_dcmd = brcmf_ps_nap_test_set_dcmd;
++	ctx->proto.pd = ctx;
++	ctx->drvr->proto = &ctx->proto;
++	ctx->drvr->if2bss[0] = 0;
++	ctx->drvr->iflist[0] = ctx->ifp;
++
++	ctx->ifp->drvr = ctx->drvr;
++	ctx->ifp->vif = ctx->vif;
++	ctx->ifp->ndev = ctx->ndev;
++	ctx->ifp->bsscfgidx = 0;
++
++	set_bit(BRCMF_VIF_STATUS_READY, &ctx->vif->sme_state);
++	set_bit(BRCMF_VIF_STATUS_CONNECTED, &ctx->vif->sme_state);
++
++	ctx->cfg->pub = ctx->drvr;
++	INIT_DEFERRABLE_WORK(&ctx->cfg->ps_nap.work, brcmf_ps_nap_work);
++	mutex_init(&ctx->cfg->ps_nap.lock);
++	KUNIT_ASSERT_EQ(test,
++			kunit_add_action_or_reset(test,
++						  brcmf_ps_nap_test_cancel,
++						  ctx->cfg),
++			0);
++
++	ctx->cfg->ps_nap.armed = true;
++	ctx->cfg->ps_nap.up = true;
++	ctx->cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
++	ctx->cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
++	ctx->cfg->ps_nap.applied_dtim = 1;
++	ctx->cfg->ps_nap.stamp = jiffies - HZ;
++	ctx->dtim_prd = 1;
++	return ctx;
++}
++
++static void brcmf_ps_nap_test_tick(struct brcmf_ps_nap_test_ctx *ctx,
++				   unsigned long add_frames)
++{
++	ctx->ndev->stats.rx_packets += add_frames;
++	ctx->cfg->ps_nap.stamp = jiffies - HZ;
++	brcmf_ps_nap_work(&ctx->cfg->ps_nap.work.work);
++	cancel_delayed_work_sync(&ctx->cfg->ps_nap.work);
++}
++
++static void brcmf_ps_nap_bcn_ret_unsupported_no_poll_storm_test(struct kunit *test)
++{
++	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
++	unsigned int i;
++
++	ctx->bcn_ret_fwerr = -BRCMF_FW_UNSUPPORTED;
++
++	for (i = 0; i < BRCMF_PS_NAP_IDLE_TICKS + 4; i++)
++		brcmf_ps_nap_test_tick(ctx, 0);
++
++	/*
++	 * Adaptive bcn_li_dtim still engages, while unsupported
++	 * pm2_bcn_sleep_ret is latched once so steady idle stops issuing
++	 * repeated firmware/PCIe commands every second.
++	 */
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim,
++			(u8)BRCMF_PS_NAP_IDLE_DTIM);
++	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.dtim_prd_valid);
++	KUNIT_EXPECT_EQ(test, ctx->get_dtimprd_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->bcn_li_bcn_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->bcn_li_dtim_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->bcn_ret_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->pm2_ret_calls, 1U);
++
++	/* Active burst restores DTIM=1 without re-probing pm2_bcn_sleep_ret. */
++	brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_BULK_FPS + 50);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->bcn_ret_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret, (u32)BRCMF_PS_MAX_TIMEOUT_MS);
++}
++
++static void brcmf_ps_nap_supported_fw_unchanged_test(struct kunit *test)
++{
++	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
++	unsigned int i;
++
++	for (i = 0; i < BRCMF_PS_NAP_IDLE_TICKS + 3; i++)
++		brcmf_ps_nap_test_tick(ctx, 0);
++
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim,
++			(u8)BRCMF_PS_NAP_IDLE_DTIM);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_bcn_ret_ms,
++			(u32)BRCMF_PS_NAP_BCN_RET_MS);
++	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.dtim_prd_valid);
++	KUNIT_EXPECT_EQ(test, ctx->get_dtimprd_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->bcn_li_dtim_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->bcn_ret_calls, 1U);
++
++	/* Active bulk traffic immediately restores defaults and full wake window. */
++	brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_BULK_FPS + 50);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_bcn_ret_ms,
++			(u32)BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
++	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret, (u32)BRCMF_PS_MAX_TIMEOUT_MS);
++}
++
++static void brcmf_ps_nap_transient_bcn_ret_no_redundant_dtim_test(struct kunit *test)
++{
++	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
++	unsigned int i;
++
++	ctx->bcn_ret_fail_once = 1;
++
++	/* Enter idle: bcn_li_dtim succeeds, pm2_bcn_sleep_ret transiently fails. */
++	for (i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
++		brcmf_ps_nap_test_tick(ctx, 0);
++
++	KUNIT_EXPECT_EQ(test, ctx->bcn_li_dtim_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->bcn_ret_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim,
++			(u8)BRCMF_PS_NAP_IDLE_DTIM);
++
++	/* Next idle tick retries pm2_bcn_sleep_ret without rewriting bcn_li_dtim. */
++	brcmf_ps_nap_test_tick(ctx, 0);
++	KUNIT_EXPECT_EQ(test, ctx->bcn_li_dtim_calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->bcn_ret_calls, 2U);
++	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_bcn_ret_ms,
++			(u32)BRCMF_PS_NAP_BCN_RET_MS);
++	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.dtim_prd_valid);
++
++	/* Resync on resume/up still forces a fresh write of DTIM=1 and bcn_ret. */
++	mutex_lock(&ctx->cfg->ps_nap.lock);
++	brcmf_ps_nap_resync(ctx->cfg, ctx->ifp);
++	mutex_unlock(&ctx->cfg->ps_nap.lock);
++	cancel_delayed_work_sync(&ctx->cfg->ps_nap.work);
++	KUNIT_EXPECT_EQ(test, ctx->bcn_li_dtim_calls, 2U);
++	KUNIT_EXPECT_EQ(test, ctx->last_dtim, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->bcn_ret_calls, 3U);
++	KUNIT_EXPECT_EQ(test, ctx->last_bcn_ret,
++			(u32)BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
++}
++
++static struct kunit_case brcmf_ps_nap_cases[] = {
++	KUNIT_CASE(brcmf_ps_nap_bcn_ret_unsupported_no_poll_storm_test),
++	KUNIT_CASE(brcmf_ps_nap_supported_fw_unchanged_test),
++	KUNIT_CASE(brcmf_ps_nap_transient_bcn_ret_no_redundant_dtim_test),
++	{}
++};
++
++static struct kunit_suite brcmf_ps_nap_suite = {
++	.name = "brcmfmac-ps-nap",
++	.test_cases = brcmf_ps_nap_cases,
++};
++
++kunit_test_suite(brcmf_ps_nap_suite);
++#endif
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+index 1836f776bb05..26e60a5c8190 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -398,7 +398,8 @@ struct brcmf_cfg80211_wowl {
+  * @applied_bcn_ret_ms: last pm2_bcn_sleep_ret value written to firmware.
+  * @applied_dtim: last bcn_li_dtim value written to firmware.
+  * @idle_ticks: consecutive quiet samples at or below BRCMF_PS_NAP_IDLE_FPS.
+- * @dtim_unsupported: firmware rejected bcn_li_dtim/pm2_bcn_sleep_ret.
++ * @dtim_unsupported: firmware rejected bcn_li_bcn/bcn_li_dtim.
++ * @bcn_ret_unsupported: firmware rejected pm2_bcn_sleep_ret.
+  * @dtim_prd_valid: AP DTIM period was queried for the current association.
+  * @armed: power save is on with no user timeout, so the sampler runs. Kept
+  *	while the primary interface is down.
+@@ -414,6 +415,7 @@ struct brcmf_ps_nap {
+ 	u8 applied_dtim;
+ 	u8 idle_ticks;
+ 	bool dtim_unsupported;
++	bool bcn_ret_unsupported;
+ 	bool dtim_prd_valid;
+ 	bool armed;
+ 	bool up;
+diff --git a/tools/asahi/brcmf-ps-nap-tests.py b/tools/asahi/brcmf-ps-nap-tests.py
+index c54601085701..ca92a24d982f 100755
+--- a/tools/asahi/brcmf-ps-nap-tests.py
++++ b/tools/asahi/brcmf-ps-nap-tests.py
+@@ -111,7 +111,7 @@ def define(source, name):
+ struct brcmf_ps_nap { struct delayed_work work; struct mutex lock; unsigned long frames;
+ 		      unsigned long stamp; u32 applied_ret_ms; u32 applied_bcn_ret_ms;
+ 		      u8 applied_dtim; u8 idle_ticks; bool dtim_unsupported;
+-		      bool dtim_prd_valid; bool armed; bool up; };
++		      bool bcn_ret_unsupported; bool dtim_prd_valid; bool armed; bool up; };
+ struct wiphy { struct brcmf_cfg80211_info *cfg; };
+ struct brcmf_cfg80211_wowl { bool active, lpas, nd_enabled; int pre_pmmode; };
+ struct brcmf_cfg80211_info { struct wiphy *wiphy; struct brcmf_pub *pub; bool pwr_save;
+@@ -136,7 +136,8 @@ def define(source, name):
+ 
+ /* Firmware model. */
+ static int fw_pm = -1, fw_pm2 = 200, fw_dtim = 1, fw_bcn_ret = 50, fw_rxchain = -1;
+-static int fw_writes, fw_dtim_queries, fw_fail, fw_dtim_fail, fw_dtim_fwerr, fw_dtim_prd_fail, fw_bcn_ret_fail, fw_bad;
++static int fw_writes, fw_dtim_writes, fw_bcn_ret_writes, fw_dtim_queries, fw_fail;
++static int fw_dtim_fail, fw_dtim_fwerr, fw_dtim_prd_fail, fw_bcn_ret_fail, fw_bcn_ret_fwerr, fw_bad;
+ static u32 fw_ap_dtim_prd = 1;
+ static bool in_teardown;
+ static s32 brcmf_fil_iovar_int_get(struct brcmf_if *ifp, const char *name, s32 *v)
+@@ -159,12 +160,14 @@ def define(source, name):
+ 		return 0;
+ 	}
+ 	if (!strcmp(name, "bcn_li_dtim")) {
++		fw_dtim_writes++;
+ 		if (fw_dtim_fail)
+ 			return fw_dtim_fail;
+ 		fw_dtim = v;
+ 		return 0;
+ 	}
+ 	if (!strcmp(name, "pm2_bcn_sleep_ret")) {
++		fw_bcn_ret_writes++;
+ 		if (fw_bcn_ret_fail)
+ 			return fw_bcn_ret_fail;
+ 		fw_bcn_ret = v;
+@@ -186,8 +189,12 @@ def define(source, name):
+ {
+ 	s32 err = brcmf_fil_iovar_int_set(ifp, name, v);
+ 
+-	if (fwerr)
+-		*fwerr = err == -EBADE ? fw_dtim_fwerr : 0;
++	if (fwerr) {
++		if (err == -EBADE)
++			*fwerr = !strcmp(name, "pm2_bcn_sleep_ret") ? fw_bcn_ret_fwerr : fw_dtim_fwerr;
++		else
++			*fwerr = 0;
++	}
+ 	return err;
+ }
+ static s32 brcmf_fil_cmd_int_set(struct brcmf_if *ifp, u32 cmd, u32 v)
+@@ -284,8 +291,9 @@ def define(source, name):
+ 	mutex_init(&cfg.ps_nap.lock); mutex_init(&cfg.usr_sync);
+ 	nap_lock = &cfg.ps_nap.lock; nap_seen = &cfg.ps_nap;
+ 	fw_pm = -1; fw_pm2 = 200; fw_dtim = 1; fw_bcn_ret = 50; fw_rxchain = -1;
+-	fw_writes = 0; fw_dtim_queries = 0; fw_fail = 0; fw_dtim_fail = 0;
+-	fw_dtim_fwerr = 0; fw_dtim_prd_fail = 0; fw_bcn_ret_fail = 0; fw_bad = 0; fw_ap_dtim_prd = 1;
++	fw_writes = 0; fw_dtim_writes = 0; fw_bcn_ret_writes = 0; fw_dtim_queries = 0;
++	fw_fail = 0; fw_dtim_fail = 0; fw_dtim_fwerr = 0; fw_dtim_prd_fail = 0;
++	fw_bcn_ret_fail = 0; fw_bcn_ret_fwerr = 0; fw_bad = 0; fw_ap_dtim_prd = 1;
+ 	CHECK(brcmf_cfg80211_up(&ndev) == 0);
+ }
+ 
+@@ -462,21 +470,50 @@ def define(source, name):
+ 		run_work(&cfg.ps_nap.work);
+ 	CHECK(cfg.ps_nap.dtim_unsupported && fw_dtim == 1);
+ 
+-	/* Failed pm2_bcn_sleep_ret write is not cached and retries on next idle tick. */
++	/* Failed pm2_bcn_sleep_ret write (transient -EIO / -EBADE BUSY) is not cached,
++	 * does not latch bcn_ret_unsupported, skips redundant bcn_li_dtim writes, and retries. */
+ 	setup();
+ 	vif.sme_state |= 1UL << BRCMF_VIF_STATUS_CONNECTED;
+ 	fw_ap_dtim_prd = 3;
+ 	CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, true, -1) == 0);
+-	fw_bcn_ret_fail = -EIO;
++	fw_bcn_ret_fail = -EBADE;
++	fw_bcn_ret_fwerr = -BRCMF_FW_BUSY;
++	int dtim_writes_before = fw_dtim_writes;
+ 	for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
+ 		run_work(&cfg.ps_nap.work);
+-	CHECK(fw_dtim == 1 && fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
++	CHECK(!cfg.ps_nap.bcn_ret_unsupported && fw_dtim == 1 &&
++	      fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+ 	CHECK(cfg.ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
++	CHECK(fw_dtim_writes == dtim_writes_before);
+ 	fw_bcn_ret_fail = 0;
++	fw_bcn_ret_fwerr = 0;
+ 	run_work(&cfg.ps_nap.work);
++	CHECK(fw_dtim_writes == dtim_writes_before);
+ 	CHECK(fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_MS &&
+ 	      cfg.ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_MS);
+ 
++	/* Unsupported pm2_bcn_sleep_ret (-EBADE/-BRCMF_FW_UNSUPPORTED and -EOPNOTSUPP)
++	 * latches bcn_ret_unsupported and stops idle retry storms while keeping bcn_li_dtim. */
++	for (int mode = 0; mode < 2; mode++) {
++		setup();
++		vif.sme_state |= 1UL << BRCMF_VIF_STATUS_CONNECTED;
++		CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, true, -1) == 0);
++		fw_bcn_ret_fail = mode == 0 ? -EBADE : -EOPNOTSUPP;
++		fw_bcn_ret_fwerr = mode == 0 ? -BRCMF_FW_UNSUPPORTED : 0;
++		for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
++			run_work(&cfg.ps_nap.work);
++		CHECK(cfg.ps_nap.bcn_ret_unsupported && cfg.ps_nap.dtim_prd_valid);
++		CHECK(fw_dtim == BRCMF_PS_NAP_IDLE_DTIM && fw_dtim_queries == 1);
++		int bcn_writes_after = fw_bcn_ret_writes;
++		int dtim_writes_after = fw_dtim_writes;
++		for (int i = 0; i < 4; i++)
++			run_work(&cfg.ps_nap.work);
++		CHECK(fw_dtim_queries == 1 && fw_bcn_ret_writes == bcn_writes_after &&
++		      fw_dtim_writes == dtim_writes_after);
++		CHECK(brcmf_cfg80211_down(&ndev) == 0);
++		CHECK(fw_dtim == 1 && fw_bcn_ret_writes == bcn_writes_after);
++	}
++
+ 	/* Firmware roam while CONNECTED invalidates cached AP DTIM and re-caps listen interval. */
+ 	setup();
+ 	vif.sme_state |= 1UL << BRCMF_VIF_STATUS_CONNECTED;

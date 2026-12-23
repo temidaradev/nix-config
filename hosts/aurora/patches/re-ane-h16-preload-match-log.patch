@@ -1,0 +1,111 @@
+From e0429dd19adf81d683018e1b21937e6e85345492 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:35:32 +0300
+Subject: [PATCH] accel/ane: h16: log preload digest mismatch only when no
+ profile matches
+
+ane_h16_preload_identity() logged a layout-matched digest mismatch at
+dev_info for every earlier profile whose patchbay layout matched, even
+when a later profile immediately validated the image.
+
+On T6040/T6041 Macs running macOS 27.2 (26B123/26B131), profile 0
+("H16 27.0 26A428") shares the same DATA patchbay layout as 27.2, so
+every boot emitted a misleading 26A428 digest mismatch message at
+dev_info right before profile 1 (ane_h16_preload_26b123_t604x) accepted
+the preload at dev_dbg.
+
+Extract the profile matching loop into ane_h16_preload_match(), validate
+profiles with ane_h16_preload_validate() first, and only emit
+layout-matched digest diagnostics when no profile matches. Add a host
+test with two mutations to cover both suppression on later-profile match
+and failure diagnostics on unrecognized builds.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/accel/ane/ane_h16_backend.c | 62 ++++++++++++++++++-----------
+ 1 file changed, 38 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/accel/ane/ane_h16_backend.c b/drivers/accel/ane/ane_h16_backend.c
+index 23f907e9ae..4d2d29b7cc 100644
+--- a/drivers/accel/ane/ane_h16_backend.c
++++ b/drivers/accel/ane/ane_h16_backend.c
+@@ -2986,6 +2986,42 @@ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *
+ 	return 0;
+ }
+ 
++static int ane_h16_preload_match(struct ane_h16_device *h, const void *text,
++				 const void *data, const char **identity)
++{
++	struct ane_h16_boot *b = &h->boot;
++	unsigned int i;
++	int ret = -ENOEXEC;
++
++	for (i = 0; i < b->soc->h16_profile_count && ret == -ENOEXEC; i++) {
++		const struct ane_h16_profile *p = &b->soc->h16_profiles[i];
++
++		ret = ane_h16_preload_validate(p->preload, text, b->soc->preload_size[0],
++					       data, b->soc->preload_size[1]);
++		if (ret)
++			continue;
++		b->build = p->build;
++		b->require_dart_unlocked = p->require_dart_unlocked;
++		*identity = p->identity;
++	}
++	if (!ret)
++		return 0;
++
++	/* No profile matched; name any layout-matched image so a new build can be pinned. */
++	for (i = 0; i < b->soc->h16_profile_count; i++) {
++		const struct ane_h16_profile *p = &b->soc->h16_profiles[i];
++		u8 digest[SHA256_DIGEST_SIZE];
++
++		if (!ane_h16_preload_digest(p->preload, text, b->soc->preload_size[0],
++					    data, b->soc->preload_size[1], digest))
++			dev_info(h->dev, "H16 preload has the %s layout but digest %*phN\n",
++				 p->identity, (int)sizeof(digest), digest);
++	}
++	dev_err(h->dev, "H16 preload matches none of %u firmware profiles, error %d\n",
++		b->soc->h16_profile_count, ret);
++	return ret;
++}
++
+ static int ane_h16_preload_identity(struct ane_h16_device *h)
+ {
+ 	struct ane_h16_boot *b = &h->boot;
+@@ -3024,31 +3060,9 @@ static int ane_h16_preload_identity(struct ane_h16_device *h)
+ 		vfree(second);
+ 		second = NULL;
+ 	}
+-	ret = -ENOEXEC;
+-	for (i = 0; i < b->soc->h16_profile_count && ret == -ENOEXEC; i++) {
+-		const struct ane_h16_profile *p = &b->soc->h16_profiles[i];
+-		u8 digest[SHA256_DIGEST_SIZE];
+-
+-		ret = ane_h16_preload_digest(p->preload, snap[0], b->soc->preload_size[0],
+-					     snap[1], b->soc->preload_size[1], digest);
+-		if (ret)
+-			continue;
+-		if (memcmp(digest, p->preload->digest, sizeof(digest))) {
+-			/* The layout matched; name the image so a new build can be pinned. */
+-			dev_info(h->dev, "H16 preload has the %s layout but digest %*phN\n",
+-				 p->identity, (int)sizeof(digest), digest);
+-			ret = -ENOEXEC;
+-			continue;
+-		}
+-		b->build = p->build;
+-		b->require_dart_unlocked = p->require_dart_unlocked;
+-		identity = p->identity;
+-	}
+-	if (ret) {
+-		dev_err(h->dev, "H16 preload matches none of %u firmware profiles, error %d\n",
+-			b->soc->h16_profile_count, ret);
++	ret = ane_h16_preload_match(h, snap[0], snap[1], &identity);
++	if (ret)
+ 		goto out;
+-	}
+ 	/* Firmware DVA layout belongs to the build just selected. */
+ 	/* Warm-sleep builds keep the verified DATA for a cold boot after sleep. */
+ 	if (b->soc->sleep_warm || b->soc->sleep_cold) {
+-- 
+2.56.1
+

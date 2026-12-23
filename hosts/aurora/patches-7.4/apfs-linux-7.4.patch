@@ -1,0 +1,412 @@
+From 65e54ae3b0cdb7dc875172030b01d1988e84a5e5 Mon Sep 17 00:00:00 2001
+From: Ryan <81541646+RyanTheTide@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:51:49 +1100
+Subject: [PATCH] kmod: build on Linux 7.4 (#214)
+
+Build the apfs module on Linux 7.4 as well as 7.3: 7.4 makes the idmap argument const and replaces struct iomap_ops with a single next-mapping function.
+
+Signed-off-by: Ryan Murray <ryan@aurorasilicon.org>
+---
+ kmod/apfs.h   | 37 ++++++++++++++++++++++++++++---------
+ kmod/crypto.c |  8 ++++----
+ kmod/dir.c    | 12 ++++++------
+ kmod/file.c   | 41 +++++++++++++++++------------------------
+ kmod/inode.c  |  8 ++++----
+ kmod/xattr.c  |  6 +++---
+ 6 files changed, 62 insertions(+), 50 deletions(-)
+
+diff --git a/kmod/apfs.h b/kmod/apfs.h
+index 74cd554..72a51a7 100644
+--- a/kmod/apfs.h
++++ b/kmod/apfs.h
+@@ -20,13 +20,34 @@
+ #include <linux/spinlock.h>
+ #include <linux/time64.h>
+ #include <linux/wait.h>
++#include <linux/iomap.h>
++#include <linux/version.h>
+ #include <linux/workqueue.h>
+ 
+ #include "apfs_engine.h"
+ 
+-struct iomap_ops;
+ struct shrinker;
+ 
++/*
++ * Linux 7.4 made the idmap argument const and replaced struct iomap_ops with
++ * a function that finishes the last mapping and produces the next one.
++ */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++typedef const struct mnt_idmap apfs_idmap_t;
++typedef iomap_iter_next_fn apfs_iomap_t;
++#define APFS_DEFINE_IOMAP(name, begin, end)				\
++	static DEFINE_IOMAP_ITER_NEXT_END(name, begin, end)
++#else
++typedef struct mnt_idmap apfs_idmap_t;
++typedef const struct iomap_ops *apfs_iomap_t;
++#define APFS_DEFINE_IOMAP(name, begin, end)				\
++	static const struct iomap_ops name##_ops = {			\
++		.iomap_begin	= begin,				\
++		.iomap_end	= end,					\
++	};								\
++	static const apfs_iomap_t name = &name##_ops;
++#endif
++
+ #define APFS_SUPER_MAGIC	0x41504653	/* "APFS" */
+ #define APFS_ROOT_INO		2
+ #define EFSCORRUPTED		EUCLEAN
+@@ -153,12 +174,12 @@ void apfs_fill_inode(struct inode *inode, const struct apfs_inode_attr *attr);
+ void apfs_refresh(struct inode *inode, const struct apfs_inode_attr *attr);
+ void apfs_refresh_blocks(struct inode *inode, const struct apfs_inode_attr *attr);
+ void apfs_clear_no_xattrs(struct inode *inode);
+-int apfs_getattr(struct mnt_idmap *idmap, const struct path *path,
++int apfs_getattr(apfs_idmap_t *idmap, const struct path *path,
+ 		 struct kstat *stat, u32 request_mask, unsigned int flags);
+-int apfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
++int apfs_setattr(apfs_idmap_t *idmap, struct dentry *dentry,
+ 		 struct iattr *iattr);
+ int apfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa);
+-int apfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
++int apfs_fileattr_set(apfs_idmap_t *idmap, struct dentry *dentry,
+ 		      struct file_kattr *fa);
+ 
+ /* ioctl.c */
+@@ -170,7 +191,6 @@ extern const struct inode_operations apfs_dir_inode_operations;
+ extern const struct file_operations apfs_dir_operations;
+ 
+ /* file.c */
+-extern const struct iomap_ops apfs_iomap_ops;
+ extern const struct inode_operations apfs_file_inode_operations;
+ extern const struct file_operations apfs_file_operations;
+ extern const struct address_space_operations apfs_aops;
+@@ -208,7 +228,6 @@ struct apfs_crypt_map {
+ struct iomap;
+ struct iomap_iter;
+ struct iomap_writepage_ctx;
+-struct iomap_ops;
+ 
+ int apfs_crypto_init(void);
+ int apfs_keys_init(void);
+@@ -223,15 +242,15 @@ int apfs_crypt_read_range_sync(const struct iomap_iter *iter,
+ 			       struct folio *folio, loff_t pos, size_t len);
+ int apfs_crypt_submit_write(struct iomap_writepage_ctx *wpc,
+ 			    const struct apfs_key *key, u64 base_dun);
+-void apfs_crypt_read_folio(struct folio *folio, const struct iomap_ops *ops);
++void apfs_crypt_read_folio(struct folio *folio, apfs_iomap_t map_next);
+ void apfs_crypt_readahead(struct readahead_control *rac,
+-			  const struct iomap_ops *ops);
++			  apfs_iomap_t map_next);
+ 
+ /* xattr.c */
+ extern const struct xattr_handler * const apfs_xattr_handlers[];
+ ssize_t apfs_listxattr(struct dentry *dentry, char *buf, size_t size);
+ struct posix_acl *apfs_get_acl(struct inode *inode, int type, bool rcu);
+-int apfs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
++int apfs_set_acl(apfs_idmap_t *idmap, struct dentry *dentry,
+ 		 struct posix_acl *acl, int type);
+ 
+ #endif /* _APFS_H */
+diff --git a/kmod/crypto.c b/kmod/crypto.c
+index 8b1c8bc..fbe72c7 100644
+--- a/kmod/crypto.c
++++ b/kmod/crypto.c
+@@ -424,7 +424,7 @@ int apfs_crypt_map(struct iomap *iomap, const struct apfs_key *key, u64 dun)
+ 	return 0;
+ }
+ 
+-void apfs_crypt_read_folio(struct folio *folio, const struct iomap_ops *ops)
++void apfs_crypt_read_folio(struct folio *folio, apfs_iomap_t map_next)
+ {
+ 	struct apfs_crypt_map map = {};
+ 	struct iomap_read_folio_ctx ctx = {
+@@ -432,11 +432,11 @@ void apfs_crypt_read_folio(struct folio *folio, const struct iomap_ops *ops)
+ 		.cur_folio	= folio,
+ 	};
+ 
+-	iomap_read_folio(ops, &ctx, &map);
++	iomap_read_folio(map_next, &ctx, &map);
+ }
+ 
+ void apfs_crypt_readahead(struct readahead_control *rac,
+-			  const struct iomap_ops *ops)
++			  apfs_iomap_t map_next)
+ {
+ 	struct apfs_crypt_map map = {};
+ 	struct iomap_read_folio_ctx ctx = {
+@@ -444,7 +444,7 @@ void apfs_crypt_readahead(struct readahead_control *rac,
+ 		.rac	= rac,
+ 	};
+ 
+-	iomap_readahead(ops, &ctx, &map);
++	iomap_readahead(map_next, &ctx, &map);
+ }
+ 
+ /*
+diff --git a/kmod/dir.c b/kmod/dir.c
+index d9703c5..cec350b 100644
+--- a/kmod/dir.c
++++ b/kmod/dir.c
+@@ -370,25 +370,25 @@ static int apfs_make(struct inode *dir, struct dentry *dentry, umode_t mode,
+ 	return err;
+ }
+ 
+-static int apfs_create(struct mnt_idmap *idmap, struct inode *dir,
++static int apfs_create(apfs_idmap_t *idmap, struct inode *dir,
+ 		       struct dentry *dentry, umode_t mode)
+ {
+ 	return apfs_make(dir, dentry, mode | S_IFREG, 0, NULL);
+ }
+ 
+-static struct dentry *apfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
++static struct dentry *apfs_mkdir(apfs_idmap_t *idmap, struct inode *dir,
+ 				 struct dentry *dentry, umode_t mode)
+ {
+ 	return ERR_PTR(apfs_make(dir, dentry, mode | S_IFDIR, 0, NULL));
+ }
+ 
+-static int apfs_mknod(struct mnt_idmap *idmap, struct inode *dir,
++static int apfs_mknod(apfs_idmap_t *idmap, struct inode *dir,
+ 		      struct dentry *dentry, umode_t mode, dev_t rdev)
+ {
+ 	return apfs_make(dir, dentry, mode, rdev, NULL);
+ }
+ 
+-static int apfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
++static int apfs_symlink(apfs_idmap_t *idmap, struct inode *dir,
+ 			struct dentry *dentry, const char *target)
+ {
+ 	return apfs_make(dir, dentry, S_IFLNK | 0777, 0, target);
+@@ -469,7 +469,7 @@ static int apfs_rmdir(struct inode *dir, struct dentry *dentry)
+  * could deadlock against a task taking the two in the other order, and the
+  * engine orders what changes it.
+  */
+-static struct inode *apfs_respelled_victim(struct mnt_idmap *idmap,
++static struct inode *apfs_respelled_victim(apfs_idmap_t *idmap,
+ 					   struct inode *dir,
+ 					   struct dentry *dentry,
+ 					   struct inode *source,
+@@ -527,7 +527,7 @@ static bool apfs_same_entry(struct inode *old_dir, struct dentry *old_dentry,
+ 		       old_dentry->d_name.len);
+ }
+ 
+-static int apfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
++static int apfs_rename(apfs_idmap_t *idmap, struct inode *old_dir,
+ 		       struct dentry *old_dentry, struct inode *new_dir,
+ 		       struct dentry *new_dentry, unsigned int flags)
+ {
+diff --git a/kmod/file.c b/kmod/file.c
+index 7dd27ef..8c537b7 100644
+--- a/kmod/file.c
++++ b/kmod/file.c
+@@ -148,9 +148,7 @@ static int apfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
+ 	return 0;
+ }
+ 
+-const struct iomap_ops apfs_iomap_ops = {
+-	.iomap_begin	= apfs_iomap_begin,
+-};
++APFS_DEFINE_IOMAP(apfs_iomap_next, apfs_iomap_begin, NULL)
+ 
+ static bool apfs_iomap_valid(struct inode *inode, const struct iomap *iomap)
+ {
+@@ -335,7 +333,7 @@ int apfs_zero_tail(struct inode *inode, loff_t from, loff_t to)
+ 	err = apfs_reserve_hold(inode, &hold, from, end - from);
+ 	if (err)
+ 		return err;
+-	err = iomap_zero_range(inode, from, end - from, &did_zero, &apfs_iomap_ops,
++	err = iomap_zero_range(inode, from, end - from, &did_zero, apfs_iomap_next,
+ 			       &apfs_write_ops, &(struct apfs_crypt_map){});
+ 	if (err || !did_zero) {
+ 		apfs_unreserve_release(inode, &hold, round_down(from, bs), end);
+@@ -356,18 +354,18 @@ static bool apfs_compressed(const struct inode *inode);
+ static int apfs_read_folio(struct file *file, struct folio *folio)
+ {
+ 	if (apfs_encrypted(folio->mapping->host))
+-		apfs_crypt_read_folio(folio, &apfs_iomap_ops);
++		apfs_crypt_read_folio(folio, apfs_iomap_next);
+ 	else
+-		iomap_bio_read_folio(folio, &apfs_iomap_ops);
++		iomap_bio_read_folio(folio, apfs_iomap_next);
+ 	return 0;
+ }
+ 
+ static void apfs_readahead(struct readahead_control *rac)
+ {
+ 	if (apfs_encrypted(rac->mapping->host))
+-		apfs_crypt_readahead(rac, &apfs_iomap_ops);
++		apfs_crypt_readahead(rac, apfs_iomap_next);
+ 	else
+-		iomap_bio_readahead(rac, &apfs_iomap_ops);
++		iomap_bio_readahead(rac, apfs_iomap_next);
+ }
+ 
+ /* An encrypted file's blocks are of no use to anything that reads them raw. */
+@@ -375,7 +373,7 @@ static sector_t apfs_bmap(struct address_space *mapping, sector_t block)
+ {
+ 	if (apfs_encrypted(mapping->host))
+ 		return 0;
+-	return iomap_bmap(mapping, block, &apfs_iomap_ops);
++	return iomap_bmap(mapping, block, apfs_iomap_next);
+ }
+ 
+ /*
+@@ -713,9 +711,7 @@ static int apfs_swap_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
+ 	return ret;
+ }
+ 
+-static const struct iomap_ops apfs_swap_iomap_ops = {
+-	.iomap_begin	= apfs_swap_iomap_begin,
+-};
++APFS_DEFINE_IOMAP(apfs_swap_iomap_next, apfs_swap_iomap_begin, NULL)
+ 
+ /*
+  * Swap writes directly to the block device, bypassing APFS encryption and
+@@ -736,7 +732,7 @@ static int apfs_swap_activate(struct swap_info_struct *sis, struct file *file,
+ 		return -EINVAL;
+ 	apfs_flush_reaps(inode->i_sb);
+ 	guard(rwsem_read)(&sbi->swap_lock);
+-	ret = iomap_swapfile_activate(sis, file, span, &apfs_swap_iomap_ops);
++	ret = iomap_swapfile_activate(sis, file, span, apfs_swap_iomap_next);
+ 	if (ret >= 0)
+ 		atomic_inc(&sbi->swapfiles);
+ 	return ret;
+@@ -918,7 +914,7 @@ static ssize_t apfs_buffered_write(struct kiocb *iocb, struct iov_iter *from)
+ 	if (err)
+ 		return err;
+ 	iov_iter_truncate(from, len);
+-	ret = iomap_file_buffered_write(iocb, from, &apfs_iomap_ops, &apfs_write_ops,
++	ret = iomap_file_buffered_write(iocb, from, apfs_iomap_next, &apfs_write_ops,
+ 					&(struct apfs_crypt_map){});
+ 	iov_iter_reexpand(from, iov_iter_count(from) + count - len);
+ 	if (ret < 0 || (size_t)ret < len) {
+@@ -1077,10 +1073,7 @@ static int apfs_dio_write_end(struct inode *inode, loff_t pos, loff_t length,
+ 	return 0;
+ }
+ 
+-static const struct iomap_ops apfs_dio_write_iomap_ops = {
+-	.iomap_begin	= apfs_dio_write_begin,
+-	.iomap_end	= apfs_dio_write_end,
+-};
++APFS_DEFINE_IOMAP(apfs_dio_write_iomap_next, apfs_dio_write_begin, apfs_dio_write_end)
+ 
+ static void apfs_dio_finish_inflight(struct super_block *sb,
+ 				     struct apfs_dio_ctx *ctx)
+@@ -1186,7 +1179,7 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
+ 
+ 	iov_iter_truncate(from, len);
+ 	ai->dio_ctx = &ctx;
+-	ret = iomap_dio_rw(iocb, from, &apfs_dio_write_iomap_ops,
++	ret = iomap_dio_rw(iocb, from, apfs_dio_write_iomap_next,
+ 			   &apfs_dio_ops,
+ 			   IOMAP_DIO_FORCE_WAIT | IOMAP_DIO_FSBLOCK_ALIGNED,
+ 			   NULL, 0);
+@@ -1220,7 +1213,7 @@ static ssize_t apfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 	if (apfs_can_direct_io(inode)) {
+ 		file_accessed(iocb->ki_filp);
+ 		inode_lock_shared(inode);
+-		ret = iomap_dio_rw(iocb, to, &apfs_iomap_ops, NULL,
++		ret = iomap_dio_rw(iocb, to, apfs_iomap_next, NULL,
+ 				   IOMAP_DIO_FORCE_WAIT, NULL, 0);
+ 		inode_unlock_shared(inode);
+ 		return ret;
+@@ -1326,7 +1319,7 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
+ 			     round_up(size, i_blocksize(inode)) - pos);
+ 		err = apfs_reserve_hold(inode, &hold, pos, rlen);
+ 	}
+-	ret = err ? vmf_fs_error(err) : iomap_page_mkwrite(vmf, &apfs_iomap_ops,
++	ret = err ? vmf_fs_error(err) : iomap_page_mkwrite(vmf, apfs_iomap_next,
+ 							    &(struct apfs_crypt_map){});
+ 	if (!err && rlen) {
+ 		if (ret != VM_FAULT_LOCKED)
+@@ -1578,7 +1571,7 @@ static int apfs_fiemap(struct inode *inode, struct fiemap_extent_info *fi,
+ {
+ 	if (apfs_compressed(inode))
+ 		return -EOPNOTSUPP;
+-	return iomap_fiemap(inode, fi, start, len, &apfs_iomap_ops);
++	return iomap_fiemap(inode, fi, start, len, apfs_iomap_next);
+ }
+ 
+ /*
+@@ -1599,9 +1592,9 @@ static loff_t apfs_llseek(struct file *file, loff_t offset, int whence)
+ 		if (whence == SEEK_HOLE)
+ 			offset = size;
+ 	} else if (whence == SEEK_HOLE) {
+-		offset = iomap_seek_hole(inode, offset, &apfs_iomap_ops);
++		offset = iomap_seek_hole(inode, offset, apfs_iomap_next);
+ 	} else {
+-		offset = iomap_seek_data(inode, offset, &apfs_iomap_ops);
++		offset = iomap_seek_data(inode, offset, apfs_iomap_next);
+ 	}
+ 	if (offset < 0)
+ 		return offset;
+diff --git a/kmod/inode.c b/kmod/inode.c
+index 448dac7..f35ff28 100644
+--- a/kmod/inode.c
++++ b/kmod/inode.c
+@@ -197,7 +197,7 @@ int apfs_write_inode(struct inode *inode, struct writeback_control *wbc)
+ }
+ 
+ /* `statx` can report when a file was made, and APFS records it in every inode. */
+-int apfs_getattr(struct mnt_idmap *idmap, const struct path *path,
++int apfs_getattr(apfs_idmap_t *idmap, const struct path *path,
+ 		 struct kstat *stat, u32 request_mask, unsigned int flags)
+ {
+ 	struct inode *inode = d_inode(path->dentry);
+@@ -271,7 +271,7 @@ int apfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
+  * `chattr`: the immutable, append-only and no-dump flags, which APFS keeps as
+  * BSD flags. Compression can be reported but not asked for.
+  */
+-int apfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
++int apfs_fileattr_set(apfs_idmap_t *idmap, struct dentry *dentry,
+ 		      struct file_kattr *fa)
+ {
+ 	struct inode *inode = d_inode(dentry);
+@@ -367,7 +367,7 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
+  * operation, so that a volume with no room for the list's new stream keeps
+  * the mode it had, and the list.
+  */
+-static int apfs_chmod(struct mnt_idmap *idmap, struct dentry *dentry,
++static int apfs_chmod(apfs_idmap_t *idmap, struct dentry *dentry,
+ 		      struct iattr *iattr, struct apfs_setattr *attr)
+ {
+ 	const char *name = XATTR_NAME_POSIX_ACL_ACCESS;
+@@ -417,7 +417,7 @@ static int apfs_chmod(struct mnt_idmap *idmap, struct dentry *dentry,
+ 	return err;
+ }
+ 
+-int apfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
++int apfs_setattr(apfs_idmap_t *idmap, struct dentry *dentry,
+ 		 struct iattr *iattr)
+ {
+ 	struct inode *inode = d_inode(dentry);
+diff --git a/kmod/xattr.c b/kmod/xattr.c
+index 3760279..196d066 100644
+--- a/kmod/xattr.c
++++ b/kmod/xattr.c
+@@ -79,7 +79,7 @@ static int apfs_xattr_get(const struct xattr_handler *handler,
+  * off while that may happen.
+  */
+ static int apfs_xattr_set(const struct xattr_handler *handler,
+-			  struct mnt_idmap *idmap, struct dentry *unused,
++			  apfs_idmap_t *idmap, struct dentry *unused,
+ 			  struct inode *inode, const char *name,
+ 			  const void *value, size_t size, int flags)
+ {
+@@ -136,7 +136,7 @@ static int apfs_xattr_set(const struct xattr_handler *handler,
+  * directories, symlinks, or special files.
+  */
+ static int apfs_xattr_other_set(const struct xattr_handler *handler,
+-				struct mnt_idmap *idmap, struct dentry *dentry,
++				apfs_idmap_t *idmap, struct dentry *dentry,
+ 				struct inode *inode, const char *name,
+ 				const void *value, size_t size, int flags)
+ {
+@@ -248,7 +248,7 @@ struct posix_acl *apfs_get_acl(struct inode *inode, int type, bool rcu)
+  * A new access ACL can change the mode, and the two are stored in one
+  * change, so neither is ever seen without the other.
+  */
+-int apfs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
++int apfs_set_acl(apfs_idmap_t *idmap, struct dentry *dentry,
+ 		 struct posix_acl *acl, int type)
+ {
+ 	struct inode *inode = d_inode(dentry);

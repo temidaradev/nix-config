@@ -1,0 +1,394 @@
+diff --git a/drivers/gpu/drm/aurora/shim.c b/drivers/gpu/drm/aurora/shim.c
+index 90803c178d..813b561720 100644
+--- a/drivers/gpu/drm/aurora/shim.c
++++ b/drivers/gpu/drm/aurora/shim.c
+@@ -4329,8 +4329,8 @@ static void aurora_clpc_clear_busy(struct aurora_clpc_ctx *ctx, bool put_pmgr)
+ {
+ 	lockdep_assert_held(&ctx->lock);
+ 	if (ctx->gpu) {
+-		apple_clpc_gpu_clear_busy(ctx->gpu);
+ 		apple_clpc_gpu_set_active(ctx->gpu, false);
++		apple_clpc_gpu_clear_busy(ctx->gpu);
+ 	}
+ 	if (put_pmgr)
+ 		apple_pmgr_gpu_busy_put();
+@@ -4747,8 +4747,8 @@ void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
+ 	aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0);
+ 	WRITE_ONCE(ctx->effort_ptr, NULL);
+ 	if (ctx->gpu) {
+-		apple_clpc_gpu_clear_busy(ctx->gpu);
+ 		apple_clpc_gpu_set_active(ctx->gpu, false);
++		apple_clpc_gpu_clear_busy(ctx->gpu);
+ 		apple_clpc_gpu_put(ctx->gpu);
+ 	}
+ 	if (READ_ONCE(ctx->pmgr_busy)) {
+diff --git a/drivers/soc/apple/clpc-test.c b/drivers/soc/apple/clpc-test.c
+index 6f1b5d8d65..7588d830e3 100644
+--- a/drivers/soc/apple/clpc-test.c
++++ b/drivers/soc/apple/clpc-test.c
+@@ -2992,6 +2992,112 @@ static void apple_clpc_ecluster_map_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t8152_e_cl.request[APPLE_CLPC_SOC], 4u);
+ }
+ 
++static void apple_clpc_gpu_noop_wake_test(struct kunit *test)
++{
++	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
++	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
++	struct apple_clpc_hw hw = apple_clpc_hw_t6041;
++	struct apple_clpc_ane ane = {};
++	struct apple_clpc_wake_test wake;
++
++	KUNIT_ASSERT_NOT_NULL(test, clpc);
++	KUNIT_ASSERT_NOT_NULL(test, gpu);
++	kref_init(&gpu->ref);
++	spin_lock_init(&gpu->lock);
++	spin_lock_init(&ane.lock);
++	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
++	init_completion(&wake.done);
++
++	hw.gpu_busy[APPLE_CLPC_DCS][0] = 0;
++	hw.gpu_busy[APPLE_CLPC_DCS][1] = 2;
++	hw.gpu_busy[APPLE_CLPC_DCS][2] = 4;
++	hw.gpu_busy[APPLE_CLPC_DCS][3] = 5;
++	hw.gpu_busy[APPLE_CLPC_SOC][3] = 3;
++	hw.gpu_busy_mid = 160;
++	hw.gpu_busy_high = 500;
++	hw.gpu_busy_top = 800;
++
++	clpc->has_pmc = true;
++	clpc->hw = &hw;
++	clpc->gpu = gpu;
++	clpc->ane = &ane;
++	apple_clpc_gpu_wake_init(clpc);
++	gpu->wake = &wake.work;
++
++	/* Cold boot (!busy_valid) still wakes immediately. */
++	apple_clpc_gpu_set_active(gpu, true);
++	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
++	cancel_delayed_work_sync(&wake.work);
++
++	/* Light paced submit (busy < mid, level == 0, ANE idle) skips no-op wake. */
++	apple_clpc_gpu_set_busy(gpu, 20);
++	gpu->level = 0;
++	apple_clpc_gpu_set_active(gpu, false);
++	reinit_completion(&wake.done);
++	apple_clpc_gpu_set_active(gpu, true);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wake.work));
++	KUNIT_EXPECT_EQ(test, wait_for_completion_timeout(&wake.done,
++							  msecs_to_jiffies(20)), 0ul);
++
++	/* Crossing busy >= mid while already active wakes the sampler at once. */
++	apple_clpc_gpu_set_busy(gpu, 200);
++	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
++	cancel_delayed_work_sync(&wake.work);
++
++	/* Clearing busy_valid while already active after a skipped wake also wakes. */
++	apple_clpc_gpu_set_busy(gpu, 20);
++	gpu->level = 0;
++	apple_clpc_gpu_set_active(gpu, false);
++	reinit_completion(&wake.done);
++	apple_clpc_gpu_set_active(gpu, true);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wake.work));
++	apple_clpc_gpu_clear_busy(gpu);
++	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
++	cancel_delayed_work_sync(&wake.work);
++
++	/* Non-zero hysteresis level still wakes on cold active edge. */
++	apple_clpc_gpu_set_busy(gpu, 20);
++	gpu->level = 1;
++	apple_clpc_gpu_set_active(gpu, false);
++	reinit_completion(&wake.done);
++	apple_clpc_gpu_set_active(gpu, true);
++	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
++	cancel_delayed_work_sync(&wake.work);
++
++	/* Active ANE overlap still wakes on cold active edge. */
++	gpu->level = 0;
++	apple_clpc_gpu_set_active(gpu, false);
++	apple_clpc_ane_set_active(&ane, true);
++	reinit_completion(&wake.done);
++	apple_clpc_gpu_set_active(gpu, true);
++	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
++	cancel_delayed_work_sync(&wake.work);
++	apple_clpc_ane_set_active(&ane, false);
++
++	/* Non-zero level-0 ladder (e.g. DCS 1) never skips cold active wake. */
++	hw.gpu_busy[APPLE_CLPC_DCS][0] = 1;
++	apple_clpc_gpu_wake_init(clpc);
++	gpu->wake = &wake.work;
++	apple_clpc_gpu_set_active(gpu, false);
++	reinit_completion(&wake.done);
++	apple_clpc_gpu_set_active(gpu, true);
++	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
++	cancel_delayed_work_sync(&wake.work);
++
++	/* Without a DT ladder, cold active wake is never skipped. */
++	clpc->hw = &apple_clpc_hw_t6041;
++	apple_clpc_gpu_wake_init(clpc);
++	gpu->wake = &wake.work;
++	apple_clpc_gpu_set_active(gpu, false);
++	reinit_completion(&wake.done);
++	apple_clpc_gpu_set_active(gpu, true);
++	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
++
++	gpu->wake = NULL;
++	cancel_delayed_work_sync(&wake.work);
++	apple_clpc_gpu_put(gpu);
++}
++
+ static struct kunit_case apple_clpc_policy_cases[] = {
+ 	KUNIT_CASE(apple_clpc_step_khz_test),
+ 	KUNIT_CASE(apple_clpc_steps_first_test),
+@@ -3019,6 +3125,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
+ 	KUNIT_CASE(apple_clpc_adapter_cap_policy_test),
+ 	KUNIT_CASE(apple_clpc_adapter_profile_limit_test),
+ 	KUNIT_CASE(apple_clpc_ecluster_map_test),
++	KUNIT_CASE(apple_clpc_gpu_noop_wake_test),
+ 	{}
+ };
+ 
+diff --git a/drivers/soc/apple/clpc.c b/drivers/soc/apple/clpc.c
+index 00c10b054c..4efb52c691 100644
+--- a/drivers/soc/apple/clpc.c
++++ b/drivers/soc/apple/clpc.c
+@@ -280,6 +280,8 @@ struct apple_clpc_vote {
+ 	unsigned long last_demand;
+ };
+ 
++struct apple_clpc_ane;
++
+ /* Independent lifetime: a late consumer put never dereferences a removed provider. */
+ struct apple_clpc_gpu {
+ 	struct kref ref;
+@@ -295,6 +297,16 @@ struct apple_clpc_gpu {
+ 	unsigned long level_since;
+ 	struct delayed_work *wake;
+ 	unsigned long wake_delay;
++	/*
++	 * Zero-demand fast-path state populated by apple_clpc_gpu_wake_init()
++	 * while @wake is non-NULL: when the DT busy-share ladder requests
++	 * (0, 0) at level 0 and ANE is idle, a cold active edge below
++	 * @wake_busy_mid at level 0 changes no floor and skips waking the
++	 * sampler. @ane is only read while @wake is non-NULL under @lock.
++	 */
++	unsigned int wake_busy_mid;
++	bool wake_zero_l0;
++	struct apple_clpc_ane *ane;
+ 	/* Power cap in mW for the GPU's own budget, 0 for none (READ_ONCE) */
+ 	unsigned int cap_mw;
+ 	/* Live GPU power draw in mW reported by the GPU driver (READ_ONCE) */
+@@ -494,6 +506,22 @@ static void apple_clpc_gpu_free(struct kref *ref)
+ 	kfree(container_of(ref, struct apple_clpc_gpu, ref));
+ }
+ 
++/*
++ * True when an active GPU publication would evaluate to a (0, 0) ladder floor
++ * and ANE is idle (so GPU+ANE overlap cannot lift fabric either), making an
++ * immediate sampler wake a no-op. Called with gpu->lock held and gpu->wake set.
++ */
++static bool apple_clpc_gpu_wake_noop(const struct apple_clpc_gpu *gpu)
++{
++	if (!gpu->wake_zero_l0)
++		return false;
++	if (!gpu->busy_valid || gpu->busy >= gpu->wake_busy_mid || gpu->level)
++		return false;
++	if (gpu->ane && READ_ONCE(gpu->ane->active))
++		return false;
++	return true;
++}
++
+ void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
+ {
+ 	unsigned long flags;
+@@ -508,11 +536,13 @@ void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
+ 	 * submit edge: queue_delayed_work() is a no-op if sampling is already
+ 	 * queued, avoids catching a frame-paced client's submit burst as busy
+ 	 * CPU work, and still wakes sampling for low-CPU GPU streams or dense
+-	 * submissions.
++	 * submissions. When wake_delay is 0 and the busy-share ladder demands
++	 * (0, 0) at level 0 with ANE idle, skip the no-op wake until demand
++	 * becomes non-zero.
+ 	 */
+ 	if (active && gpu->wake) {
+ 		if (!gpu->wake_delay) {
+-			if (!gpu->active)
++			if (!gpu->active && !apple_clpc_gpu_wake_noop(gpu))
+ 				mod_delayed_work(system_freezable_power_efficient_wq,
+ 						 gpu->wake, 0);
+ 		} else {
+@@ -537,12 +567,18 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_active);
+ void apple_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille)
+ {
+ 	unsigned long flags;
++	bool was_noop;
+ 
+ 	if (!gpu)
+ 		return;
+ 	spin_lock_irqsave(&gpu->lock, flags);
++	was_noop = gpu->active && gpu->wake && !gpu->wake_delay &&
++		   apple_clpc_gpu_wake_noop(gpu);
+ 	gpu->busy = min(permille, 1000U);
+ 	gpu->busy_valid = true;
++	if (was_noop && !apple_clpc_gpu_wake_noop(gpu))
++		mod_delayed_work(system_freezable_power_efficient_wq,
++				 gpu->wake, 0);
+ 	spin_unlock_irqrestore(&gpu->lock, flags);
+ }
+ EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_busy);
+@@ -557,11 +593,17 @@ EXPORT_SYMBOL_GPL(apple_clpc_gpu_set_busy);
+ void apple_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu)
+ {
+ 	unsigned long flags;
++	bool was_noop;
+ 
+ 	if (!gpu)
+ 		return;
+ 	spin_lock_irqsave(&gpu->lock, flags);
++	was_noop = gpu->active && gpu->wake && !gpu->wake_delay &&
++		   apple_clpc_gpu_wake_noop(gpu);
+ 	gpu->busy_valid = false;
++	if (was_noop)
++		mod_delayed_work(system_freezable_power_efficient_wq,
++				 gpu->wake, 0);
+ 	spin_unlock_irqrestore(&gpu->lock, flags);
+ }
+ EXPORT_SYMBOL_GPL(apple_clpc_gpu_clear_busy);
+@@ -906,7 +948,7 @@ void apple_clpc_ane_set_active(struct apple_clpc_ane *ane, bool active)
+ 		if (ane->wake)
+ 			mod_delayed_work(system_freezable_power_efficient_wq, ane->wake, 0);
+ 	}
+-	ane->active = active;
++	WRITE_ONCE(ane->active, active);
+ 	ane->updated_ns = ktime_get_mono_fast_ns();
+ 	ane->sequence++;
+ 	spin_unlock_irqrestore(&ane->lock, flags);
+@@ -4260,15 +4302,28 @@ static void apple_clpc_init_energy_monitor(struct apple_clpc *clpc, struct devic
+  */
+ static void apple_clpc_gpu_wake_init(struct apple_clpc *clpc)
+ {
++	const struct apple_clpc_hw *hw = clpc->hw;
++
+ 	if (!clpc->has_pmc || !clpc->gpu)
+ 		return;
+-	if (!clpc->hw->gpu_demand) {
++	if (!hw->gpu_demand) {
++		bool has_busy = hw->gpu_busy[APPLE_CLPC_DCS][APPLE_CLPC_LEVELS - 1];
++		bool zero_l0 = has_busy &&
++			       !hw->gpu_busy[APPLE_CLPC_DCS][0] &&
++			       !hw->gpu_busy[APPLE_CLPC_SOC][0];
++
+ 		clpc->gpu->wake = &clpc->work;
+ 		clpc->gpu->wake_delay = 0;
++		clpc->gpu->wake_zero_l0 = zero_l0;
++		clpc->gpu->wake_busy_mid = zero_l0 ? hw->gpu_busy_mid : 0;
++		clpc->gpu->ane = clpc->ane;
+ 	} else if (clpc->idle_timers) {
+ 		clpc->gpu->wake = &clpc->work;
+ 		clpc->gpu->wake_delay = max_t(unsigned long,
+ 					      msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS), 1);
++		clpc->gpu->wake_zero_l0 = false;
++		clpc->gpu->wake_busy_mid = 0;
++		clpc->gpu->ane = NULL;
+ 	}
+ }
+ 
+diff --git a/tools/asahi/clpc-gpu-demand-tests.py b/tools/asahi/clpc-gpu-demand-tests.py
+index e68c51df04..27a5e4345f 100644
+--- a/tools/asahi/clpc-gpu-demand-tests.py
++++ b/tools/asahi/clpc-gpu-demand-tests.py
+@@ -351,6 +351,7 @@ def main():
+         'static const struct { unsigned long ms; int permille; } g17_paced_events[] = {'
+         + ', '.join(f'{{{t}, {p}}}' for t, p in g17_paced_events) + '};\n')
+     methods = '\n'.join(item(source, s) for s in [
++        'static bool apple_clpc_gpu_wake_noop(',
+         'void apple_clpc_gpu_set_active(',
+         'void apple_clpc_gpu_set_busy(',
+         'void apple_clpc_gpu_clear_busy(',
+@@ -445,11 +446,13 @@ static int warned, dt_warned;
+ #define dev_warn(d, ...) ((void)(d), dt_warned++)
+ enum apple_clpc_rail { APPLE_CLPC_DCS, APPLE_CLPC_SOC, APPLE_CLPC_RAILS };
+ ''' + types + r'''
++struct apple_clpc_ane;
+ struct apple_clpc_gpu {
+  int lock; bool active; u64 updated_ns; u64 sequence;
+  unsigned int busy; bool busy_valid; unsigned int level; unsigned long level_since;
+  void *wake; unsigned int power_mw;
+  unsigned long wake_delay;
++ unsigned int wake_busy_mid; bool wake_zero_l0; struct apple_clpc_ane *ane;
+ };
+ #define WRITE_ONCE(x, v) ((x) = (v))
+ struct apple_clpc_ane { int lock; bool active, pending; };
+@@ -1398,6 +1401,50 @@ static void check_board_ceiling(void) {
+  jiffies=3012; apple_clpc_sample(&c); assert(published==0 && queued_idle);
+ }
+ 
++static void check_gpu_noop_wake(void) {
++ struct apple_clpc_gpu gpu={0};
++ struct apple_clpc_ane ane={0};
++ struct apple_clpc c={.hw=&t6041_dt_hw,.has_pmc=true,.agent=1,.mask=3,.gpu=&gpu,.ane=&ane};
++ apple_clpc_gpu_wake_init(&c);
++ assert(gpu.wake_zero_l0 && gpu.wake_busy_mid == t6041_dt_hw.gpu_busy_mid);
++ wake_mod_calls=0; wake_queue_calls=0; wake_pending=false;
++ // Cold active with invalid share wakes immediately.
++ apple_clpc_gpu_set_active(&gpu, true);
++ assert(wake_mod_calls == 1);
++ // Light share below mid at level 0 with ANE idle skips cold active wake.
++ apple_clpc_gpu_set_busy(&gpu, 20);
++ gpu.level = 0;
++ apple_clpc_gpu_set_active(&gpu, false);
++ wake_mod_calls = 0;
++ apple_clpc_gpu_set_active(&gpu, true);
++ assert(wake_mod_calls == 0);
++ // Rising share into a non-zero band while active wakes immediately.
++ apple_clpc_gpu_set_busy(&gpu, t6041_dt_hw.gpu_busy_mid);
++ assert(wake_mod_calls == 1);
++ // Clearing busy_valid while active after a skipped wake also wakes immediately.
++ apple_clpc_gpu_set_busy(&gpu, 20);
++ gpu.level = 0;
++ apple_clpc_gpu_set_active(&gpu, false);
++ wake_mod_calls = 0;
++ apple_clpc_gpu_set_active(&gpu, true);
++ assert(wake_mod_calls == 0);
++ apple_clpc_gpu_clear_busy(&gpu);
++ assert(wake_mod_calls == 1);
++ // Active ANE prevents skipping cold active wake.
++ apple_clpc_gpu_set_busy(&gpu, 20);
++ apple_clpc_gpu_set_active(&gpu, false);
++ ane.active = true;
++ wake_mod_calls = 0;
++ apple_clpc_gpu_set_active(&gpu, true);
++ assert(wake_mod_calls == 1);
++ // Inactive before clear_busy avoids spurious wake on idle teardown.
++ ane.active = false;
++ apple_clpc_gpu_set_active(&gpu, false);
++ wake_mod_calls = 0;
++ apple_clpc_gpu_clear_busy(&gpu);
++ assert(wake_mod_calls == 0);
++}
++
+ int main(void) {
+  // T6040's supplier is always powered: it must NEVER substitute for work.
+  struct apple_clpc_gpu gpu={0};
+@@ -1450,6 +1497,7 @@ int main(void) {
+  check_board_ceiling();
+  check_t6050_cold_wake();
+  check_t6040_ane();
++ check_gpu_noop_wake();
+  puts("PASS: T6040, T6041 and T8132 host demand; DT GPU busy share and down-step hold; T8140/T604x ANE, T6050 GPU beside running ANE, streaming, dense work, read errors and PMP backoff; idle release; T6050 cold wake");
+ }
+ '''
+@@ -1523,6 +1571,14 @@ int main(void) {
+                                                       'clpc->gpu->wake_delay = 0;')),
+             ('t8140-dense-streak-drops-idle', code.replace('!clpc->gpu_on && !clpc->gpu_dense_streak &&',
+                                                            '!clpc->gpu_on &&')),
++            ('gpu-noop-wake-never', code.replace('if (!gpu->active && !apple_clpc_gpu_wake_noop(gpu))',
++                                                 'if (!gpu->active)')),
++            ('gpu-noop-wake-ignores-ane', code.replace('if (gpu->ane && READ_ONCE(gpu->ane->active))',
++                                                       'if (false && gpu->ane && READ_ONCE(gpu->ane->active))')),
++            ('gpu-noop-wake-ignores-busy-rise', code.replace('if (was_noop && !apple_clpc_gpu_wake_noop(gpu))',
++                                                             'if (false && was_noop && !apple_clpc_gpu_wake_noop(gpu))')),
++            ('gpu-noop-wake-ignores-clear-busy', code.replace('\tif (was_noop)\n\t\tmod_delayed_work(',
++                                                              '\tif (false && was_noop)\n\t\tmod_delayed_work(')),
+         ]:
+             # A mutation that no longer matches the driver tests nothing.
+             assert name == 'fixed' or text != code, 'stale mutation: ' + name

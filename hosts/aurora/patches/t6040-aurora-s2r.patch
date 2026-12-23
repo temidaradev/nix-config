@@ -1,0 +1,336 @@
+diff --git a/drivers/gpu/drm/aurora/aurora_core.rs b/drivers/gpu/drm/aurora/aurora_core.rs
+--- a/drivers/gpu/drm/aurora/aurora_core.rs
++++ b/drivers/gpu/drm/aurora/aurora_core.rs
+@@ -9828,6 +9828,10 @@ fn test_stage_a_eligibility() {
+         );
+         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
+         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
++        for id in [0x6040, 0x6041] {
++            checks!(ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(id))), quiet, 0).is_ok());
++            ok!(ctl.cancel());
++        }
+         for spec in chip::CHIPS
+             .iter()
+             .filter(|s| s.is_m5_family() && !s.has_flag(chip::CHIP_F_PSD_POWER))
+@@ -9873,11 +9877,14 @@ fn test_stage_b_capabilities() {
+             ok!(chip::lookup_by_id(0x8122)), ok!(chip::lookup_by_id(0x6030)),
+             ok!(chip::lookup_by_id(0x6031)),
+         );
++        let (t6040, t6041) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x6041)));
+         checks!(sleep::supported(&classic), sleep::supported(&dual),
+                 sleep::supported(t8122), !sleep::supported(t6031),
+-                !sleep::supported(ok!(chip::lookup_by_id(0x6040))),
+-                !sleep::supported(ok!(chip::lookup_by_id(0x6041))),
++                sleep::supported(t6040), sleep::supported(t6041),
+                 sleep::supported(t6030));
++        let mut t6040_dual = *t6040;
++        t6040_dual.flags |= CHIP_F_DUAL_ASC;
++        checks!(!sleep::supported(&t6040_dual));
+         let mut t6030_no_sram = *t6030;
+         t6030_no_sram.sleep_sram = None;
+         checks!(!sleep::supported(&t6030_no_sram));
+@@ -9912,6 +9919,10 @@ fn test_stage_b_capabilities() {
+                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
+             sleep::policy_flags(chip::select_t8142(true)) =>
+                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
++            sleep::policy_flags(t6040) => 0,
++            sleep::policy_flags(t6041) => sleep::SLEEP_F_PREPARE_DISABLE_AUTO,
++            fw::sksm_recovery_phase_off(t6040) => t6040_v26b123::STATUS_B_OFF + 0x4900,
++            fw::sksm_recovery_phase_off(t6041) => t6040_v26b123::STATUS_B_OFF + 0x4900,
+         );
+     }
+ 
+@@ -9939,6 +9950,7 @@ fn test_stage_b_mmio_bounds() {
+         let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
+         let t8122 = ok!(chip::lookup_by_id(0x8122));
+         let (m5, t8142) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8142)));
++        let (t6040, t6041) = (ok!(chip::lookup_by_id(0x6040)), ok!(chip::lookup_by_id(0x6041)));
+         let (asc, fab) = ((regs::ASC_CPU_STATUS + 4) as u64, 0x0100_1000);
+         let br = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
+         let gate = (regs::SGX_G17_GATING_CTRL + 4) as u64;
+@@ -9948,6 +9960,8 @@ fn test_stage_b_mmio_bounds() {
+                 !sleep::mmio_supported(dual, 0, br - 1), !sleep::mmio_supported(dual, asc, 0),
+                 sleep::mmio_supported(m5, 0, gate), !sleep::mmio_supported(m5, 0, gate - 1),
+                 sleep::mmio_supported(t8142, 0, gate), !sleep::mmio_supported(t8142, 0, gate - 1),
++                sleep::mmio_supported(t6040, 0, gate), !sleep::mmio_supported(t6040, 0, gate - 1),
++                sleep::mmio_supported(t6041, 0, gate), !sleep::mmio_supported(t6041, 0, gate - 1),
+                 sleep::mmio_supported(t8122, asc, 0), !sleep::mmio_supported(t8122, asc - 1, fab));
+     }
+ 
+@@ -10009,6 +10023,17 @@ fn test_stage_a_dual_asc_order_and_failures() {
+             }));
+             eqs!(m5_count => m5_expected.len(), &m5_seen[..m5_count] => &m5_expected.map(Some)[..]);
+         }
++        let v26_expected = [Raise, Auto, Pmp, Gating, Restart(Gfx)];
++        for id in [0x6040, 0x6041] {
++            let (mut v26_seen, mut v26_count) = ([None; 10], 0);
++            ok!(sleep::wake_sksm(ok!(chip::lookup_by_id(id)), |step| {
++                if let Some(slot) = v26_seen.get_mut(v26_count) { *slot = Some(step); }
++                v26_count += 1;
++                Ok(())
++            }));
++            eqs!(v26_count => v26_expected.len(),
++                 &v26_seen[..v26_count] => &v26_expected.map(Some)[..]);
++        }
+     }
+ 
+     #[test]
+@@ -10227,7 +10252,9 @@ fn test_stage_c_classic_live_client_s2r() {
+         }
+         checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6050))),
+                 sleep::live_clients_supported(chip::select_t8142(false)),
+-                sleep::live_clients_supported(chip::select_t8142(true)));
++                sleep::live_clients_supported(chip::select_t8142(true)),
++                sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6040))),
++                sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6041))));
+         let live = Q { open_files: 6, live_vms: 2, healthy: true, ..Default::default() };
+         checks!(!live.is_quiescent(), live.is_quiescent_live());
+         let mut ctl = Ctl::new();
+diff --git a/drivers/gpu/drm/aurora/fw.rs b/drivers/gpu/drm/aurora/fw.rs
+--- a/drivers/gpu/drm/aurora/fw.rs
++++ b/drivers/gpu/drm/aurora/fw.rs
+@@ -11801,12 +11801,14 @@ fn stage_a_register_stop(&self, allow_live: bool) -> Result<*mut c_void> {
+         if data.priv_cluster.cpu.is_null() || phase_off + 4 > data.priv_cluster.size {
+             return Err(ENODEV);
+         }
+-        // SAFETY: `phase_off + 4 <= priv_cluster.size` and both event states live for
++        let dual = self.spec.has_flag(CHIP_F_DUAL_ASC);
++        // SAFETY: `phase_off + 4 <= priv_cluster.size` and active event states live for
+         // the device lifetime. Neither event consumer runs while parked.
+         unsafe {
+             let phase = data.priv_cluster.cpu.add(phase_off).cast::<u32>();
+             if core::ptr::read_volatile(phase) != 0 { return Err(EBUSY); }
+-            for st in [data.event_state, data.sec_event_state] {
++            let ev_count = if dual { 2 } else { 1 };
++            for st in [data.event_state, data.sec_event_state].into_iter().take(ev_count) {
+                 if st.is_null() || core::ptr::read_volatile(&raw const (*st).consumer)
+                         != core::ptr::read_volatile(&raw const (*st).producer) {
+                     return Err(EBUSY);
+@@ -11819,8 +11821,9 @@ fn stage_a_register_stop(&self, allow_live: bool) -> Result<*mut c_void> {
+         let tx = self.sksm_tx.lock();
+         if tx.work_reserved != [0; 12] { return Err(EBUSY); }
+         let work = tx.work_states.iter().copied().zip(tx.work_prod);
+-        let control = [(primary, tx.devctl_prod), (secondary, 1)];
+-        for (st, prod) in Iterator::chain(control.into_iter(), work) {
++        let ctrl_count = if dual { 2 } else { 1 };
++        let control = [(primary, tx.devctl_prod), (secondary, 1)].into_iter().take(ctrl_count);
++        for (st, prod) in Iterator::chain(control, work) {
+             if st.is_null() { return Err(ENODEV); }
+             // SAFETY: init_store owns these WC states throughout the warm session.
+             let (cons, done, published) = unsafe {
+@@ -11962,10 +11965,14 @@ fn stage_a_sksm_rings(&self, restore: bool) -> Result {
+     }
+ 
+     fn stage_a_park_sksm(&self, allow_live: bool) -> Result {
+-        for mbox in [self.mbox_sec, self.mbox_pri] {
+-            // SAFETY: the provider owns this live mailbox and commit stopped its CPU.
+-            to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(mbox.cast()) })?;
++        if self.spec.has_flag(CHIP_F_DUAL_ASC) {
++            // SAFETY: the provider owns this live secondary mailbox and commit stopped its CPU.
++            to_result(unsafe {
++                bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_sec.cast())
++            })?;
+         }
++        // SAFETY: the provider owns this live primary mailbox and commit stopped its CPU.
++        to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox_pri.cast()) })?;
+         self.clear_idle_fl_slots();
+         self.sksm_comp_graphs.lock().clear();
+         self.sksm_render_graphs.lock().graphs.clear();
+@@ -11981,8 +11988,9 @@ fn stage_a_warm_restart_sksm(&self, saved: u32) -> Result {
+         use crate::sleep::WakeStep;
+         if !self.stage_a_supported() || !self.is_healthy() || self.stopped() { return Err(ENODEV); }
+         let _guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
++        let dual = self.spec.has_flag(CHIP_F_DUAL_ASC);
+         let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
+-        if peers.iter().any(|peer| peer.rtk.is_null()) { return Err(ENODEV); }
++        if peers[0].rtk.is_null() || (dual && peers[1].rtk.is_null()) { return Err(ENODEV); }
+         let peer_for = |role| match role {
+             crate::sleep::Asc::Gfx => peers[0],
+             crate::sleep::Asc::Gfx1 => peers[1],
+diff --git a/drivers/gpu/drm/aurora/shim.c b/drivers/gpu/drm/aurora/shim.c
+--- a/drivers/gpu/drm/aurora/shim.c
++++ b/drivers/gpu/drm/aurora/shim.c
+@@ -5166,11 +5166,13 @@ static bool aurora_sleep_g17_resources(struct device_node *ps, struct device_nod
+ 		return false;
+ 	}
+ 
+-	return (flags & AURORA_SLEEP_F_DUAL_ASC) && peers[1].rtk &&
+-	       peers[0].rtk != peers[1].rtk && peers[0].mbox && peers[1].mbox &&
+-	       peers[0].mbox != peers[1].mbox &&
+-	       apple_mbox_ascwrap_v6_cpu_control(peers[0].mbox) &&
+-	       apple_mbox_ascwrap_v6_cpu_control(peers[1].mbox);
++	if (!peers[0].mbox || !apple_mbox_ascwrap_v6_cpu_control(peers[0].mbox))
++		return false;
++	if (flags & AURORA_SLEEP_F_DUAL_ASC)
++		return peers[1].rtk && peers[0].rtk != peers[1].rtk &&
++		       peers[1].mbox && peers[0].mbox != peers[1].mbox &&
++		       apple_mbox_ascwrap_v6_cpu_control(peers[1].mbox);
++	return !peers[1].rtk && !peers[1].mbox;
+ }
+ 
+ bool aurora_shim_stage_a_supported(struct device *dev, u32 flags,
+@@ -5230,10 +5232,18 @@ struct aurora_sleep_commit {
+ 	int request_ret;
+ 	int lower_ret;
+ 	bool lower_busy_latched;
++	bool auto_disabled;
+ };
+ 
+ static void aurora_sleep_commit_free(struct aurora_sleep_commit *c)
+ {
++	if (c->auto_disabled && !c->ran && c->ps) {
++		u32 val = readl(c->ps);
++
++		if (val != U32_MAX)
++			writel(aurora_sleep_ps_on(c->dev, val, c->saved) |
++			       (c->saved & AURORA_PS_AUTO_ENABLE), c->ps);
++	}
+ 	if (c->request) {
+ 		apple_pmp_report_entry_commit_owned(c->request, false);
+ 		of_node_put(c->request);
+@@ -5303,6 +5313,8 @@ static void aurora_sleep_commit_error_test(struct kunit *test)
+ static void aurora_sleep_topology_test(struct kunit *test)
+ {
+ 	KUNIT_EXPECT_TRUE(test, aurora_sleep_topology_supported(true, false, 1, 1));
++	KUNIT_EXPECT_TRUE(test, aurora_sleep_topology_supported(false, false, 1, 1));
++	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported(false, false, 1, 2));
+ 	KUNIT_EXPECT_TRUE(test, aurora_sleep_topology_supported(false, true, 1, 2));
+ 	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported(true, true, 1, 2));
+ 	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported(true, false, 1, 2));
+@@ -5481,7 +5493,8 @@ static int aurora_sleep_commit_stop(void *data)
+ 		val = c->saved;
+ 	} else {
+ 		val = readl(c->ps);
+-		c->saved = val;
++		if (!c->auto_disabled)
++			c->saved = val;
+ 	}
+ 	if (!aurora_sleep_mmio_valid(val)) {
+ 		c->lower_ret = -EIO;
+@@ -5554,21 +5567,50 @@ void *aurora_shim_sleep_commit_prepare(struct device *dev, u32 flags,
+ 	of_node_put(ps);
+ 	if (!c->ps)
+ 		goto err;
+-	if (flags & AURORA_SLEEP_F_DUAL_ASC) {
+-		c->count = 2;
++	if (!(flags & AURORA_SLEEP_F_CLASSIC)) {
++		c->count = (flags & AURORA_SLEEP_F_DUAL_ASC) ? 2 : 1;
+ 		if (flags & AURORA_SLEEP_F_FABRIC_BRIDGE) {
+ 			if (!bridge || !gating || !req)
+ 				goto err;
+ 			c->bridge = bridge;
+ 			c->gating = gating;
+ 		}
+-		if (!peers[1].rtk)
++		if (c->count > 1 && !peers[1].rtk)
+ 			goto err;
+ 		for (i = 0; i < c->count; i++) {
+ 			c->cpu[i] = apple_mbox_ascwrap_v6_cpu_control(peers[i].mbox);
+ 			if (!c->cpu[i])
+ 				goto err;
+ 		}
++		if (flags & AURORA_SLEEP_F_PREPARE_DISABLE_AUTO) {
++			u32 val = readl(c->ps), cur;
++
++			if (!aurora_sleep_mmio_valid(val)) {
++				ret = -EIO;
++				goto err;
++			}
++			c->saved = val;
++			if ((val & AURORA_PS_AUTO_ENABLE) ||
++			    FIELD_GET(AURORA_PS_ACTUAL, val) != AURORA_PS_ACTIVE) {
++				writel(aurora_sleep_ps_on(dev, val, val), c->ps);
++				ret = readl_poll_timeout(c->ps, cur,
++							 !aurora_sleep_mmio_valid(cur) ||
++							 (FIELD_GET(AURORA_PS_ACTUAL, cur) ==
++							  AURORA_PS_ACTIVE &&
++							  !(cur & AURORA_PS_BUSY)),
++							 AURORA_PS_POLL_US,
++							 AURORA_PS_TIMEOUT_US);
++				if (ret || !aurora_sleep_mmio_valid(cur)) {
++					if (aurora_sleep_mmio_valid(cur) &&
++					    (val & AURORA_PS_AUTO_ENABLE))
++						writel(aurora_sleep_ps_on(dev, cur, val) |
++						       AURORA_PS_AUTO_ENABLE, c->ps);
++					ret = ret ?: -EIO;
++					goto err;
++				}
++				c->auto_disabled = true;
++			}
++		}
+ 		if (req) {
+ 			ret = apple_pmp_report_entry_commit_owned(req, true);
+ 			if (ret)
+diff --git a/drivers/gpu/drm/aurora/sleep.h b/drivers/gpu/drm/aurora/sleep.h
+--- a/drivers/gpu/drm/aurora/sleep.h
++++ b/drivers/gpu/drm/aurora/sleep.h
+@@ -13,6 +13,7 @@ struct apple_mbox;
+ #define AURORA_SLEEP_F_COMMIT_RAISES		BIT(3)
+ #define AURORA_SLEEP_F_STRICT_RAISE_POLL	BIT(4)
+ #define AURORA_SLEEP_F_BUSY_TOLERANT_LOWER	BIT(5)
++#define AURORA_SLEEP_F_PREPARE_DISABLE_AUTO	BIT(6)
+ #define AURORA_SLEEP_F_IDLE_OFF			BIT(9)
+ 
+ struct aurora_sleep_peer {
+diff --git a/drivers/gpu/drm/aurora/sleep.rs b/drivers/gpu/drm/aurora/sleep.rs
+--- a/drivers/gpu/drm/aurora/sleep.rs
++++ b/drivers/gpu/drm/aurora/sleep.rs
+@@ -22,6 +22,7 @@
+ pub(crate) const SLEEP_F_COMMIT_RAISES: u32 = 1 << 3;
+ pub(crate) const SLEEP_F_STRICT_RAISE_POLL: u32 = 1 << 4;
+ pub(crate) const SLEEP_F_BUSY_TOLERANT_LOWER: u32 = 1 << 5;
++pub(crate) const SLEEP_F_PREPARE_DISABLE_AUTO: u32 = 1 << 6;
+ // Firmware has already idled the GPU. Only the ASC needs a commit-time stop.
+ pub(crate) const SLEEP_F_IDLE_OFF: u32 = 1 << 9;
+ 
+@@ -45,6 +46,9 @@ pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
+         } else if spec.is_m5_family() {
+             flags |= SLEEP_F_COMMIT_RAISES;
+         }
++        if spec.chip_id == 0x6041 {
++            flags |= SLEEP_F_PREPARE_DISABLE_AUTO;
++        }
+     }
+     flags
+ }
+@@ -75,6 +79,10 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
+             && (spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+                 || spec.is_g17p_silicon())
+             && spec.has_flag(CHIP_F_DUAL_ASC)
++    } else if spec.is_sksm_v26b123() {
++        spec.hal_gen == 200
++            && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
++            && !spec.has_flag(CHIP_F_DUAL_ASC)
+     } else {
+         spec.is_m5_family()
+             && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300
+@@ -141,6 +149,8 @@ pub(crate) enum WakeStep {
+ pub(crate) fn wake_sksm(spec: &ChipSpec, mut run: impl FnMut(WakeStep) -> Result) -> Result {
+     use WakeStep::*;
+     let bridge = spec.has_flag(CHIP_F_FABRIC_BRIDGE);
++    let dual = spec.has_flag(CHIP_F_DUAL_ASC);
++    let power_on_done = !spec.is_sksm_v26b123();
+ 
+     run(Raise)?;
+     if bridge {
+@@ -152,10 +162,17 @@ pub(crate) fn wake_sksm(spec: &ChipSpec, mut run: impl FnMut(WakeStep) -> Result
+     if bridge {
+         run(Rings)?;
+     }
+-    run(Restart(Asc::Gfx1))?;
++    if dual {
++        run(Restart(Asc::Gfx1))?;
++    }
+     run(Restart(Asc::Gfx))?;
+-    run(PowerOnDone(Asc::Gfx))?;
+-    run(PowerOnDone(Asc::Gfx1))
++    if power_on_done {
++        run(PowerOnDone(Asc::Gfx))?;
++        if dual {
++            run(PowerOnDone(Asc::Gfx1))?;
++        }
++    }
++    Ok(())
+ }
+ 
+ const FABRIC_BASE: usize = 0x0100_0000;

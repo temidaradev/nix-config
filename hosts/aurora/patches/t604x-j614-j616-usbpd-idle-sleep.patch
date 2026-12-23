@@ -1,0 +1,44 @@
+diff --git a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+index 777ec2450..6b2666b94 100644
+--- a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
++++ b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+@@ -3007,6 +3007,9 @@ hpm0: usb-pd@c {
+ 			     <17 IRQ_TYPE_EDGE_RISING>,
+ 			     <19 IRQ_TYPE_EDGE_RISING>;
+ 		interrupt-names = "irq", "select", "sleep", "wake";
++		apple,event-irq-in-sleep;
++		wakeup-source;
++		apple,sleep-ssps;
+ 
+ 		typec0: connector {
+ 			compatible = "usb-c-connector";
+@@ -3043,6 +3046,9 @@ hpm1: usb-pd@a {
+ 			     <43 IRQ_TYPE_EDGE_RISING>,
+ 			     <45 IRQ_TYPE_EDGE_RISING>;
+ 		interrupt-names = "irq", "select", "sleep", "wake";
++		apple,event-irq-in-sleep;
++		wakeup-source;
++		apple,sleep-ssps;
+ 
+ 		typec1: connector {
+ 			compatible = "usb-c-connector";
+@@ -3080,6 +3086,9 @@ hpm5: usb-pd@8 {
+ 			     <69 IRQ_TYPE_EDGE_RISING>,
+ 			     <71 IRQ_TYPE_EDGE_RISING>;
+ 		interrupt-names = "irq", "select", "sleep", "wake";
++		apple,event-irq-in-sleep;
++		apple,no-liquid-detection;
++		apple,sleep-ssps;
+ 	};
+ };
+ 
+@@ -3094,6 +3103,9 @@ hpm2: usb-pd@c {
+ 			     <17 IRQ_TYPE_EDGE_RISING>,
+ 			     <19 IRQ_TYPE_EDGE_RISING>;
+ 		interrupt-names = "irq", "select", "sleep", "wake";
++		apple,event-irq-in-sleep;
++		wakeup-source;
++		apple,sleep-ssps;
+ 
+ 		typec2: connector {
+ 			compatible = "usb-c-connector";

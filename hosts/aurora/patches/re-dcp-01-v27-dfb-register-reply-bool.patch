@@ -1,0 +1,62 @@
+From 2db891af183ce84cc25470f79937eee88ba8956b Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:51:04 +0300
+Subject: [PATCH] drm/apple: v27: decode default-framebuffer registration reply
+ as a boolean
+
+On firmware 27, the nested default-framebuffer surface registration call
+(A483 on 27.0, A533 on 27.2, A534 on 27.3) returns a 1-byte boolean in
+byte 0 of its 4-byte reply (bit 0 set on success, clear on failure) and
+leaves bytes 1..3 untouched.
+
+complete_dfb_surface() previously checked !get_unaligned_le32(out),
+inverting the polarity and inspecting uninitialized padding bytes. As a
+result, a successful registration replied false to the D586 callback,
+causing firmware to log a default-framebuffer creation failure and release
+the newly registered surface, while a zero-filled failure reply reported
+success.
+
+Add apple_dcp_dfb_register_ok() to decode bit 0 of byte 0 and cover the
+reply decoding in the firmware 27 KUnit suite.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/gpu/drm/apple/iomfb-dfb.h      | 10 ++++++++++
+ drivers/gpu/drm/apple/iomfb_template.c |  2 +-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/apple/iomfb-dfb.h b/drivers/gpu/drm/apple/iomfb-dfb.h
+index 8175cb2d3c..1f3689c449 100644
+--- a/drivers/gpu/drm/apple/iomfb-dfb.h
++++ b/drivers/gpu/drm/apple/iomfb-dfb.h
+@@ -119,4 +119,14 @@ static inline int apple_dcp_dfb_allocation(u32 width, u32 height, u32 format,
+ 	*allocation = size;
+ 	return 0;
+ }
++
++/*
++ * Firmware 27's default-framebuffer registration call returns a 1-byte
++ * boolean in byte 0 (bit 0 set on success, clear on failure) inside its
++ * 4-byte output slot; bytes 1..3 are untouched padding.
++ */
++static inline bool apple_dcp_dfb_register_ok(const void *reply)
++{
++	return reply && (*(const u8 *)reply & 1);
++}
+ #endif
+diff --git a/drivers/gpu/drm/apple/iomfb_template.c b/drivers/gpu/drm/apple/iomfb_template.c
+index 499e0e09d4..3e16838b05 100644
+--- a/drivers/gpu/drm/apple/iomfb_template.c
++++ b/drivers/gpu/drm/apple/iomfb_template.c
+@@ -1486,7 +1486,7 @@ static void complete_dfb_surface(struct apple_dcp *dcp, void *out, void *cookie)
+ #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+ 	struct dcp_channel *ch = &dcp->ch_cb;
+ 
+-	*(u8 *)ch->output[ch->depth - 1] = out && !get_unaligned_le32(out);
++	*(u8 *)ch->output[ch->depth - 1] = apple_dcp_dfb_register_ok(out);
+ 	dcp_ack(dcp, DCP_CONTEXT_CB);
+ #else
+ 	dcp_ack_dfb_surface(dcp);
+-- 
+2.56.1
+

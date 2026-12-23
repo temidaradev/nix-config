@@ -1,0 +1,322 @@
+diff --git a/drivers/mmc/host/Kconfig b/drivers/mmc/host/Kconfig
+index 8ec0c8a14fa22..190e079d15377 100644
+--- a/drivers/mmc/host/Kconfig
++++ b/drivers/mmc/host/Kconfig
+@@ -129,6 +129,15 @@ config MMC_SDHCI_PCI_GLI_PWRSEQ_KUNIT_TEST
+ 	  platform adapter with an always-on insertion wake source is needed.
+ 	  These tests run without a PCI controller or an attached SD card.
+ 
++config MMC_SDHCI_PCI_GLI_TUNE_KUNIT_TEST
++	tristate "KUnit tests for the GL9755 SDR104 tuning fallback" if !KUNIT_ALL_TESTS
++	depends on KUNIT && MMC
++	default KUNIT_ALL_TESTS
++	help
++	  Test the decisions the GL9755 takes after SDR104 tuning fails:
++	  205 MHz with SSC, then 200 MHz without SSC, then SDR50, and when
++	  what was learned about a card is forgotten. No hardware needed.
++
+ config MMC_SDHCI_PCI
+ 	tristate "SDHCI support on PCI bus"
+ 	depends on MMC_SDHCI && PCI
+diff --git a/drivers/mmc/host/Makefile b/drivers/mmc/host/Makefile
+index a065b54b4bbe5..d88b6960b25ee 100644
+--- a/drivers/mmc/host/Makefile
++++ b/drivers/mmc/host/Makefile
+@@ -118,3 +118,4 @@ sdhci-xenon-driver-y		+= sdhci-xenon.o sdhci-xenon-phy.o
+ 
+ obj-$(CONFIG_MMC_SDHCI_PCI_GLI_PWRSEQ_KUNIT_TEST) += gli-pwrseq-test.o
+ gli-pwrseq-test-y := sdhci-pci-gli-pwrseq.o sdhci-pci-gli-pwrseq-test.o
++obj-$(CONFIG_MMC_SDHCI_PCI_GLI_TUNE_KUNIT_TEST) += sdhci-pci-gli-tune-test.o
+diff --git a/drivers/mmc/host/sdhci-pci-gli-tune-test.c b/drivers/mmc/host/sdhci-pci-gli-tune-test.c
+new file mode 100644
+index 0000000000000..a36020bcc45ed
+--- /dev/null
++++ b/drivers/mmc/host/sdhci-pci-gli-tune-test.c
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for the GL9755 SDR104 tuning fallback (sdhci-pci-gli-tune.h).
++ */
++#include <kunit/test.h>
++#include <linux/errno.h>
++
++#include "sdhci-pci-gli-tune.h"
++
++static void gl9755_tune_success_test(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, gl9755_tune_next(MMC_TIMING_UHS_SDR104, false, true),
++			GL9755_TUNE_DONE);
++	KUNIT_EXPECT_EQ(test, gl9755_tune_next(MMC_TIMING_UHS_SDR104, false, false),
++			GL9755_TUNE_DONE);
++}
++
++/* linux#4809: 205 MHz SSC fails, 200 MHz flat is tried next. */
++static void gl9755_tune_ssc_fail_test(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, gl9755_tune_next(MMC_TIMING_UHS_SDR104, true, true),
++			GL9755_TUNE_RETRY_200MHZ);
++}
++
++/* linux#6519: 200 MHz flat fails too, so SDR104 is left for this card. */
++static void gl9755_tune_flat_fail_test(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, gl9755_tune_next(MMC_TIMING_UHS_SDR104, true, false),
++			GL9755_TUNE_DROP_SDR104);
++}
++
++/* Other modes keep sdhci's fixed-sampling fallback, as before. */
++static void gl9755_tune_other_modes_test(struct kunit *test)
++{
++	static const unsigned char timings[] = {
++		MMC_TIMING_UHS_SDR50, MMC_TIMING_UHS_DDR50,
++		MMC_TIMING_SD_HS, MMC_TIMING_MMC_HS200,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(timings); i++) {
++		KUNIT_EXPECT_EQ(test, gl9755_tune_next(timings[i], true, false),
++				GL9755_TUNE_DONE);
++		KUNIT_EXPECT_EQ(test, gl9755_tune_next(timings[i], true, true),
++				GL9755_TUNE_DONE);
++	}
++}
++
++static void gl9755_forget_card_test(struct kunit *test)
++{
++	/* The card left: the next one starts at SDR104 205 MHz again. */
++	KUNIT_EXPECT_TRUE(test, gl9755_forget_card(false, 0));
++	/* A failed attach of a card still in the slot: keep the step-down. */
++	KUNIT_EXPECT_FALSE(test, gl9755_forget_card(false, 1));
++	/* Power cycles of an attached card (reset, suspend). */
++	KUNIT_EXPECT_FALSE(test, gl9755_forget_card(true, 1));
++	KUNIT_EXPECT_FALSE(test, gl9755_forget_card(true, 0));
++	/* Presence unknown: keep it, as for a card still there. */
++	KUNIT_EXPECT_FALSE(test, gl9755_forget_card(false, -EOPNOTSUPP));
++}
++
++static struct kunit_case gl9755_tune_cases[] = {
++	KUNIT_CASE(gl9755_tune_success_test),
++	KUNIT_CASE(gl9755_tune_ssc_fail_test),
++	KUNIT_CASE(gl9755_tune_flat_fail_test),
++	KUNIT_CASE(gl9755_tune_other_modes_test),
++	KUNIT_CASE(gl9755_forget_card_test),
++	{}
++};
++
++static struct kunit_suite gl9755_tune_suite = {
++	.name = "sdhci-gli-gl9755-tune",
++	.test_cases = gl9755_tune_cases,
++};
++
++kunit_test_suite(gl9755_tune_suite);
++
++MODULE_DESCRIPTION("KUnit tests for the GL9755 SDR104 tuning fallback");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/mmc/host/sdhci-pci-gli-tune.h b/drivers/mmc/host/sdhci-pci-gli-tune.h
+new file mode 100644
+index 0000000000000..3381fda074718
+--- /dev/null
++++ b/drivers/mmc/host/sdhci-pci-gli-tune.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SDHCI_PCI_GLI_TUNE_H
++#define SDHCI_PCI_GLI_TUNE_H
++
++#include <linux/mmc/host.h>
++#include <linux/types.h>
++
++/*
++ * What the GL9755 does after an SDR104 tuning run (gl9755_execute_tuning()).
++ * sdhci falls back to a fixed sampling clock when tuning finds no sampling
++ * point; at SDR104 such a card fails every transfer, so that is not an end:
++ *
++ * - failed at 205 MHz with SSC: tune again at 200 MHz without SSC;
++ * - failed at 200 MHz without SSC: leave SDR104 for this card, so the core
++ *   initialises it again in the next mode down (SDR50 at 100 MHz).
++ */
++enum gl9755_tune_step {
++	GL9755_TUNE_DONE,
++	GL9755_TUNE_RETRY_200MHZ,
++	GL9755_TUNE_DROP_SDR104,
++};
++
++static inline enum gl9755_tune_step gl9755_tune_next(unsigned char timing,
++						     bool tuning_failed,
++						     bool at_ssc_clock)
++{
++	if (!tuning_failed || timing != MMC_TIMING_UHS_SDR104)
++		return GL9755_TUNE_DONE;
++	return at_ssc_clock ? GL9755_TUNE_RETRY_200MHZ : GL9755_TUNE_DROP_SDR104;
++}
++
++/*
++ * Whether a power-off forgets what was learned about the card's clock: only
++ * once the card has left the slot. A failed attach powers the slot off with
++ * no card attached too, and the core then tries the same card again; it has
++ * to come back in the lower mode, not at the clock that just failed.
++ */
++static inline bool gl9755_forget_card(bool card_attached, int card_present)
++{
++	return !card_attached && card_present == 0;
++}
++
++#endif /* SDHCI_PCI_GLI_TUNE_H */
+diff --git a/drivers/mmc/host/sdhci-pci-gli-tune.kunitconfig b/drivers/mmc/host/sdhci-pci-gli-tune.kunitconfig
+new file mode 100644
+index 0000000000000..f80368785adeb
+--- /dev/null
++++ b/drivers/mmc/host/sdhci-pci-gli-tune.kunitconfig
+@@ -0,0 +1,3 @@
++CONFIG_KUNIT=y
++CONFIG_MMC=y
++CONFIG_MMC_SDHCI_PCI_GLI_TUNE_KUNIT_TEST=y
+diff --git a/drivers/mmc/host/sdhci-pci-gli.c b/drivers/mmc/host/sdhci-pci-gli.c
+index 7d661010c6596..30beb2ae7f5dd 100644
+--- a/drivers/mmc/host/sdhci-pci-gli.c
++++ b/drivers/mmc/host/sdhci-pci-gli.c
+@@ -19,6 +19,7 @@
+ #include "sdhci-pci.h"
+ #include "cqhci.h"
+ #include "sdhci-uhs2.h"
++#include "sdhci-pci-gli-tune.h"
+ 
+ /*  Genesys Logic extra registers */
+ #define SDHCI_GLI_9750_WT         0x800
+@@ -807,6 +808,7 @@ static void gl9755_set_ssc_pll_50mhz(struct pci_dev *pdev)
+ struct gl9755_host {
+ 	unsigned int	sdr104_ssc_errs;	/* failed transfers in a row at 205 MHz */
+ 	bool		sdr104_no_ssc;		/* run SDR104 at 200 MHz flat */
++	bool		sdr104_off;		/* SDR104 taken off the host caps */
+ };
+ 
+ static struct gl9755_host *gl9755_priv(struct sdhci_host *host)
+@@ -831,6 +833,24 @@ static void gl9755_drop_ssc_clock(struct sdhci_host *host, const char *why)
+ 		mmc_hostname(host->mmc), why);
+ }
+ 
++/* What gl9755_set_power() undoes once the card is gone (gl9755_forget_card()). */
++static void gl9755_forget_clock(struct sdhci_host *host)
++{
++	struct gl9755_host *gl9755 = gl9755_priv(host);
++	struct mmc_host *mmc = host->mmc;
++
++	if (!gl9755_forget_card(mmc->card, mmc->ops->get_cd ?
++				mmc->ops->get_cd(mmc) : -EOPNOTSUPP))
++		return;
++
++	gl9755->sdr104_no_ssc = false;
++	gl9755->sdr104_ssc_errs = 0;
++	if (gl9755->sdr104_off) {
++		gl9755->sdr104_off = false;
++		mmc->caps |= MMC_CAP_UHS_SDR104;
++	}
++}
++
+ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
+ {
+ 	struct sdhci_pci_slot *slot = sdhci_priv(host);
+@@ -864,28 +884,66 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
+ 	sdhci_enable_clk(host, clk);
+ }
+ 
++/*
++ * SDR104 failed tuning at 200 MHz without SSC as well: take SDR104 off the
++ * host's modes until the card leaves the slot (gl9755_forget_clock()) and
++ * fail the tuning, so that the core initialises the card again (card reset,
++ * or the next attach attempt) and picks SDR50 instead of running SDR104 on
++ * a fixed sampling clock that fails every transfer.
++ */
++static int gl9755_drop_sdr104(struct sdhci_host *host)
++{
++	struct gl9755_host *gl9755 = gl9755_priv(host);
++
++	if (!gl9755->sdr104_off) {
++		gl9755->sdr104_off = true;
++		host->mmc->caps &= ~MMC_CAP_UHS_SDR104;
++		pr_warn("%s: tuning failed at 200 MHz without SSC too, leaving SDR104 for this card\n",
++			mmc_hostname(host->mmc));
++	}
++	return -EIO;
++}
++
++/* sdhci_execute_tuning(), and what gl9755_tune_next() makes of its result. */
++static enum gl9755_tune_step gl9755_tune_once(struct mmc_host *mmc, u32 opcode,
++					      int *err)
++{
++	struct sdhci_host *host = mmc_priv(mmc);
++
++	/* sdhci leaves it as it was when it does not tune */
++	host->tuning_err = 0;
++	*err = sdhci_execute_tuning(mmc, opcode);
++	if (*err)
++		return GL9755_TUNE_DONE;
++	return gl9755_tune_next(mmc->ios.timing, host->tuning_err,
++				gl9755_at_ssc_clock(host));
++}
++
+ static int gl9755_execute_tuning(struct mmc_host *mmc, u32 opcode)
+ {
+ 	struct sdhci_host *host = mmc_priv(mmc);
++	enum gl9755_tune_step step;
+ 	int err;
+ 
+ 	/* Move off 205 MHz SSC before tuning if transfer errors asked for it */
+ 	if (gl9755_at_ssc_clock(host) && gl9755_priv(host)->sdr104_no_ssc)
+ 		sdhci_gl9755_set_clock(host, host->clock);
+ 
+-	err = sdhci_execute_tuning(mmc, opcode);
+-	if (err || !host->tuning_err || !gl9755_at_ssc_clock(host))
+-		return err;
+-
+-	/*
+-	 * Tuning failed at 205 MHz SSC (no sampling point, or the card did not
+-	 * answer the tuning command) and sdhci fell back to a fixed sampling
+-	 * clock, which such a card cannot work with: try 200 MHz.
+-	 */
+-	gl9755_drop_ssc_clock(host, "tuning failed");
+-	sdhci_gl9755_set_clock(host, host->clock);
+-
+-	return sdhci_execute_tuning(mmc, opcode);
++	step = gl9755_tune_once(mmc, opcode, &err);
++	if (step == GL9755_TUNE_RETRY_200MHZ) {
++		/*
++		 * Tuning failed at 205 MHz SSC (no sampling point, or the card
++		 * did not answer the tuning command) and sdhci fell back to a
++		 * fixed sampling clock, which such a card cannot work with:
++		 * try 200 MHz.
++		 */
++		gl9755_drop_ssc_clock(host, "tuning failed");
++		sdhci_gl9755_set_clock(host, host->clock);
++		step = gl9755_tune_once(mmc, opcode, &err);
++	}
++	if (step == GL9755_TUNE_DROP_SDR104)
++		return gl9755_drop_sdr104(host);
++	return err;
+ }
+ 
+ /* A CRC error or a timeout: what a clock the card cannot follow gives */
+@@ -1052,18 +1110,16 @@ static void sdhci_gli_overcurrent_event_enable(struct sdhci_host *host, bool ena
+ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
+ 			     unsigned short vdd)
+ {
+-	struct gl9755_host *gl9755 = gl9755_priv(host);
+ 	u8 pwr = 0;
+ 
+ 	/*
+-	 * Power off with no card attached: the card left, so the next one
+-	 * starts at the default clock again. Power cycles of an attached card
+-	 * (reset, suspend) keep what was learned about it.
++	 * Power off once the card has left the slot: the next one starts at
++	 * the default clock and mode again. Power cycles of an attached card
++	 * (reset, suspend) and of a card whose attach failed keep what was
++	 * learned about it.
+ 	 */
+-	if (mode == MMC_POWER_OFF && !host->mmc->card) {
+-		gl9755->sdr104_no_ssc = false;
+-		gl9755->sdr104_ssc_errs = 0;
+-	}
++	if (mode == MMC_POWER_OFF)
++		gl9755_forget_clock(host);
+ 
+ 	if (mode != MMC_POWER_OFF) {
+ 		pwr = sdhci_get_vdd_value(vdd);

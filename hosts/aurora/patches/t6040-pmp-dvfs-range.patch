@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:45:00 +0300
+Subject: [PATCH] pmdomain: apple: pmp-report: add T6040/T6041 SOC-DEV-DVFS range
+
+The T6040/T6041 PMP ptd-range table places SOC-DEV-DVFS at PTD entries
+496..543 (0x1f0, count 48), with the 8-byte update aperture at base +
+0x10000, matching T8132 and T8142. Populate .update, .dvfs_first and
+.dvfs_count on apple_pmp_offsets_t6041 so SOC-DEV-DVFS entries and
+replay work on T6040/T6041/T6050.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/pmdomain/apple/pmp-report.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/pmdomain/apple/pmp-report.c b/drivers/pmdomain/apple/pmp-report.c
+index c48d09446..50f5d8458 100644
+--- a/drivers/pmdomain/apple/pmp-report.c
++++ b/drivers/pmdomain/apple/pmp-report.c
+@@ -2524,13 +2524,16 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8140 = {
+ 
+ /*
+  * T6040 (M4 Pro, "t6041" die): PTD entries 1 (PMP-STATUS), 480
+- * (SOC-DEV-PS-REQ), 488 (SOC-DEV-PS-ACK) and 600 (fast die-temperature
+- * effort: E, P0, P1). Reads are 16 bytes per entry from the base, writes 8
+- * bytes per entry from base + 0x10000. macOS treats any set bit of
+- * PMP-STATUS as running, and writes no request before the PMP starts.
++ * (SOC-DEV-PS-REQ), 488 (SOC-DEV-PS-ACK), 496..543 (SOC-DEV-DVFS) and 600
++ * (fast die-temperature effort: E, P0, P1). Reads are 16 bytes per entry from
++ * the base, writes 8 bytes per entry from base + 0x10000. Any set bit of
++ * PMP-STATUS indicates running, and no request is written before the PMP starts.
+  */
+ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
+ 	PMP_PTD_OFFSETS(480, 488),
++	.update = PMP_FLOOR_UPDATE_BASE,
++	.dvfs_first = 496,
++	.dvfs_count = 48,
+ 	.fast_die = PMP_FLOOR_READ(600),
+ 	.fast_die_lanes = 3,
+ 	.running_any = true,
+-- 
+2.52.0

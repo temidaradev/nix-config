@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:25:00 +0300
+Subject: [PATCH] drm/aurora: use live hardware pstate fallback in SKSM agx_stats
+
+agx_stats_snapshot() already reads the live hardware pstate via
+observe_stats_power() before returning, but only passed it into
+classic_snapshot() on Classic GPUs. On SKSM GPUs, when the cores are
+powered before a 0x1b transition record arrives in the current epoch,
+pstate and achieved_frequency_hz stayed unavailable instead of reflecting
+the live hardware pstate.
+
+Use the same live-pstate fallback path for SKSM snapshots (with
+requested_frequency_hz kept None), while still deferring to any 0x1b
+transition or conflict recorded in the current epoch.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/gpu/drm/aurora/fw.rs | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/aurora/fw.rs b/drivers/gpu/drm/aurora/fw.rs
+--- a/drivers/gpu/drm/aurora/fw.rs
++++ b/drivers/gpu/drm/aurora/fw.rs
+@@ -7162,13 +7162,15 @@ impl Fw {
+                 self.observe_stats_power();
+                 self.drain_stats_rings_now(now_ns);
+                 let live = self.observe_stats_power();
+-                if self.spec.is_classic() {
+-                    let requested = {
++                let requested = self
++                    .spec
++                    .is_classic()
++                    .then(|| {
+                         let power = self.classic_power.lock();
+                         power.ready.then_some(power.effective)
+-                    };
+-                    return self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
+-                }
++                    })
++                    .flatten();
++                return self.agx_stats.lock().classic_snapshot(now_ns, &mhz[..len], live, requested);
+             }
+         }
+         let pstate_view = self.pstate.view.load(Ordering::Acquire);
+-- 
+2.52.0

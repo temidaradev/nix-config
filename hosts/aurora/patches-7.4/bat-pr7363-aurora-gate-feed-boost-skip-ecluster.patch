@@ -1,0 +1,582 @@
+diff --git a/drivers/gpu/drm/aurora/aurora_core.rs b/drivers/gpu/drm/aurora/aurora_core.rs
+index e068deadff..5773836050 100644
+--- a/drivers/gpu/drm/aurora/aurora_core.rs
++++ b/drivers/gpu/drm/aurora/aurora_core.rs
+@@ -13398,6 +13398,157 @@ fn test_feed_detector_no_mod16_eviction() {
+         assert!(!det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
+     }
+ 
++    #[test]
++    fn test_feed_detector_turnaround_busy_share_gate() {
++        const HZ: u64 = 24_000_000;
++        const US: u64 = HZ / 1_000_000;
++
++        /*
++         * 1. Light 60 Hz scrolling/compositor bursts (~270 and ~540 permille):
++         * must stay off without falsely marking the GPU as bound.
++         */
++        let light = fw::FeedDetector::new_gated(HZ);
++        let mut t = 1_000_000u64;
++        let mut now = 1_000_000_000u64;
++        for _ in 0..30 {
++            for _ in 0..5 {
++                light.note(6, t, t + 900 * US, now);
++                t += 1_000 * US;
++                now += 1_000_000;
++            }
++            assert!(!light.wanted(now));
++            assert!(!light.bound(now));
++            t += 11_700 * US;
++            now += 11_700_000;
++        }
++
++        let scroll = fw::FeedDetector::new_gated(HZ);
++        let mut t = 1_000_000u64;
++        let mut now = 1_500_000_000u64;
++        for _ in 0..30 {
++            for _ in 0..10 {
++                scroll.note(7, t, t + 900 * US, now);
++                t += 1_000 * US;
++                now += 1_000_000;
++            }
++            assert!(!scroll.wanted(now));
++            assert!(!scroll.bound(now));
++            t += 6_700 * US;
++            now += 6_700_000;
++        }
++
++        /*
++         * 2. Heavy continuous turnaround-exposed workload (~900 permille):
++         * engages once busy share reaches 600 permille and holds across rollovers.
++         */
++        let heavy = fw::FeedDetector::new_gated(HZ);
++        let mut t = 1_000_000u64;
++        let mut now = 2_000_000_000u64;
++        for step in 0..600u32 {
++            heavy.note(9, t, t + 900 * US, now);
++            if step >= 145 {
++                assert!(heavy.wanted(now));
++            }
++            t += 1_000 * US;
++            now += 1_000_000;
++        }
++        let last_heavy = now - 1_000_000;
++        assert!(heavy.wanted(last_heavy));
++        assert!(!heavy.wanted(last_heavy + fw::FeedDetector::FEED_LINGER_NS));
++
++        /* After 100 ms idle, a 12 ms scroll burst must not re-trigger turnaround_exposed. */
++        t += 100_000 * US;
++        now += 100_000_000;
++        for _ in 0..12 {
++            heavy.note(9, t, t + 900 * US, now);
++            t += 1_000 * US;
++            now += 1_000_000;
++        }
++        assert!(!heavy.wanted(now));
++
++        /*
++         * 3. Genuine refill_bound (50% busy, idle*4 >= busy) still engages
++         * immediately after 8 ms without waiting for a 200 ms busy window.
++         */
++        let refill = fw::FeedDetector::new_gated(HZ);
++        let mut t = 1_000_000u64;
++        let mut now = 3_000_000_000u64;
++        for _ in 0..20 {
++            refill.note(11, t, t + 300 * US, now);
++            t += 600 * US;
++            now += 600_000;
++        }
++        assert!(refill.wanted(now - 600_000));
++
++        /*
++         * 4. Uncapped ~69 fps CPU-limited game (12 x 900 us passes at 1 ms
++         * spacing + 2.4 ms CPU gap, ~750 permille) still engages turnaround
++         * boost and lingers across the CPU gap.
++         */
++        let cpu_limited = fw::FeedDetector::new_gated(HZ);
++        let mut t = 1_000_000u64;
++        let mut now = 4_000_000_000u64;
++        for frame in 0..25u32 {
++            for _ in 0..12 {
++                cpu_limited.note(13, t, t + 900 * US, now);
++                t += 1_000 * US;
++                now += 1_000_000;
++            }
++            let frame_end = now - 1_000_000;
++            if frame >= 15 {
++                assert!(cpu_limited.wanted(frame_end));
++                assert!(cpu_limited.wanted(frame_end + 2_400_000));
++            }
++            t += 2_400 * US;
++            now += 2_400_000;
++        }
++
++        /*
++         * 5. 25 ms shader-compile hitch at 85% duty must re-engage promptly
++         * once work resumes instead of staying off for 100-300 ms.
++         */
++        let hitch = fw::FeedDetector::new_gated(HZ);
++        let mut t = 1_000_000u64;
++        let mut now = 5_000_000_000u64;
++        for step in 0..400u32 {
++            hitch.note(15, t, t + 850 * US, now);
++            if step >= 160 {
++                assert!(hitch.wanted(now));
++            }
++            t += 1_000 * US;
++            now += 1_000_000;
++        }
++        t += 25_000 * US;
++        now += 25_000_000;
++        for _ in 0..10 {
++            hitch.note(15, t, t + 850 * US, now);
++            t += 1_000 * US;
++            now += 1_000_000;
++        }
++        assert!(hitch.wanted(now - 1_000_000));
++
++        /*
++         * 6. Hysteresis around 600 permille: an active detector dipping to
++         * ~500 permille holds boost cleanly through turnaround passes without
++         * thrashing (cold ~540 permille suppression is covered in case 1).
++         */
++        let hold = fw::FeedDetector::new_gated(HZ);
++        let mut t = 1_000_000u64;
++        let mut now = 6_000_000_000u64;
++        for _ in 0..200 {
++            hold.note(17, t, t + 500 * US, now);
++            t += 1_000 * US;
++            now += 1_000_000;
++        }
++        assert!(hold.wanted(now - 1_000_000));
++        for _ in 0..100 {
++            hold.note(17, t, t + 900 * US, now);
++            assert!(hold.wanted(now));
++            t += 1_000 * US;
++            now += 1_000_000;
++        }
++    }
++
+     #[test]
+     fn test_footprint_same_vm_aliases_and_overflow() {
+         let att = |start: u64, end: u64| {
+diff --git a/drivers/gpu/drm/aurora/fw.rs b/drivers/gpu/drm/aurora/fw.rs
+index 3891314af9..395b6ea710 100644
+--- a/drivers/gpu/drm/aurora/fw.rs
++++ b/drivers/gpu/drm/aurora/fw.rs
+@@ -4046,7 +4046,11 @@ pub(crate) struct FeedDetector {
+     max_refill_ticks: u64,
+     min_run_ticks: u64,
+     turnaround_busy_sum_ticks: u64,
++    busy_window_ticks: u64,
+     last_end: AtomicU64,
++    busy_win_start: AtomicU64,
++    busy_win_prev: AtomicU64,
++    busy_win_cur: AtomicU64,
+     context_tag: [AtomicU32; crate::chip::MAX_ASIDS],
+     context_end: [AtomicU64; crate::chip::MAX_ASIDS],
+     context_streak: [AtomicU32; crate::chip::MAX_ASIDS],
+@@ -4065,6 +4069,9 @@ pub(crate) struct FeedDetector {
+ impl FeedDetector {
+     const MAX_REFILL_PER_SEC: u64 = 500;
+     const FEED_MIN_RUN_PER_SEC: u64 = 125;
++    const BUSY_WINDOW_PER_SEC: u64 = 5;
++    const TURNAROUND_ENTER_BUSY_PERMILLE: u32 = 600;
++    const TURNAROUND_HOLD_BUSY_PERMILLE: u32 = 450;
+     const EWMA_WINDOW: u64 = 8;
+     const STREAK_ON: u32 = 8;
+     const STREAK_MAX: u32 = 64;
+@@ -4080,7 +4087,11 @@ const fn new_inner(counter_hz: u64, min_run_ticks: u64) -> Self {
+             max_refill_ticks: counter_hz / Self::MAX_REFILL_PER_SEC, min_run_ticks,
+             turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
+                 * Self::EWMA_WINDOW,
++            busy_window_ticks: counter_hz / Self::BUSY_WINDOW_PER_SEC,
+             last_end: AtomicU64::new(0),
++            busy_win_start: AtomicU64::new(0),
++            busy_win_prev: AtomicU64::new(0),
++            busy_win_cur: AtomicU64::new(0),
+             context_tag: [const { AtomicU32::new(u32::MAX) }; crate::chip::MAX_ASIDS],
+             context_end: [const { AtomicU64::new(0) }; crate::chip::MAX_ASIDS],
+             context_streak: [const { AtomicU32::new(0) }; crate::chip::MAX_ASIDS],
+@@ -4113,11 +4124,104 @@ fn decay_add(sum: &AtomicU64, add: u64) -> u64 {
+         next
+     }
+ 
++    fn busy_share_permille(prev: u64, cur: u64, offset: u64, w: u64) -> u32 {
++        if w == 0 {
++            return 0;
++        }
++        let prev = prev.min(w);
++        let cur = cur.min(w);
++        let prev_weight = w.saturating_sub(offset.min(w));
++        let prev_contrib = match prev.checked_mul(prev_weight) {
++            Some(prod) => prod / w,
++            None => (prev / 1000).saturating_mul(prev_weight) / (w / 1000).max(1),
++        };
++        crate::power::permille_of(cur.saturating_add(prev_contrib).min(w), w)
++    }
++
++    fn note_busy_window(&self, eff_start: u64, end: u64) -> u32 {
++        let w = self.busy_window_ticks;
++        if w == 0 || end <= eff_start {
++            return 0;
++        }
++        let global_busy = end - eff_start;
++        let mut win_start = self.busy_win_start.load(Ordering::Acquire);
++        if win_start == 0 {
++            win_start = match self.busy_win_start.compare_exchange(
++                0,
++                eff_start,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            ) {
++                Ok(_) => eff_start,
++                Err(actual) => actual,
++            };
++        }
++        let elapsed = end.saturating_sub(win_start);
++        if elapsed < w {
++            let cur = self
++                .busy_win_cur
++                .fetch_add(global_busy, Ordering::AcqRel)
++                .saturating_add(global_busy);
++            let prev = self.busy_win_prev.load(Ordering::Acquire);
++            return Self::busy_share_permille(prev, cur, elapsed, w);
++        }
++        let steps = elapsed / w;
++        let (new_start, in_old, in_prev, in_new) = if steps == 1 {
++            let boundary = win_start.saturating_add(w);
++            let in_old = boundary.saturating_sub(eff_start.max(win_start));
++            let in_new = end.saturating_sub(eff_start.max(boundary));
++            (boundary, in_old, 0, in_new)
++        } else if eff_start >= win_start.saturating_add(w.saturating_mul(2)) {
++            let pass_span = end.saturating_sub(eff_start);
++            if pass_span >= w {
++                let rem = pass_span % w;
++                (end.saturating_sub(rem), 0, w, rem)
++            } else {
++                (eff_start, 0, 0, pass_span)
++            }
++        } else {
++            let boundary = win_start.saturating_add(steps.saturating_mul(w));
++            let prev_start = boundary.saturating_sub(w);
++            let in_prev = boundary.saturating_sub(eff_start.max(prev_start));
++            let in_new = end.saturating_sub(eff_start.max(boundary));
++            (boundary, 0, in_prev, in_new)
++        };
++        let new_cur = in_new.min(w);
++        if self
++            .busy_win_start
++            .compare_exchange(win_start, new_start, Ordering::AcqRel, Ordering::Acquire)
++            .is_ok()
++        {
++            let old_cur = self.busy_win_cur.swap(new_cur, Ordering::AcqRel);
++            let new_prev = if steps == 1 {
++                old_cur.saturating_add(in_old).min(w)
++            } else {
++                in_prev.min(w)
++            };
++            self.busy_win_prev.store(new_prev, Ordering::Release);
++            return Self::busy_share_permille(
++                new_prev,
++                new_cur,
++                end.saturating_sub(new_start),
++                w,
++            );
++        }
++        let cur = self
++            .busy_win_cur
++            .fetch_add(global_busy, Ordering::AcqRel)
++            .saturating_add(global_busy);
++        let cur_start = self.busy_win_start.load(Ordering::Acquire);
++        let prev = self.busy_win_prev.load(Ordering::Acquire);
++        Self::busy_share_permille(prev, cur, end.saturating_sub(cur_start), w)
++    }
++
+     pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
+         if start == 0 || end <= start || self.max_refill_ticks == 0 { return; }
+         let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
+         let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
+         if global_prev != 0 && end <= global_prev { return; }
++        let eff_start = if global_prev == 0 || start >= global_prev { start } else { global_prev };
++        let busy_permille = self.note_busy_window(eff_start, end);
+         let prev_tag = self.context_tag[slot].swap(context, Ordering::AcqRel);
+         let ctx_prev = if prev_tag == context {
+             self.context_end[slot].fetch_max(end, Ordering::AcqRel)
+@@ -4184,11 +4288,16 @@ pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
+         };
+         if streak < Self::STREAK_ON { return; }
+         let refill_bound = idle_sum.saturating_mul(4) >= busy_sum;
+-        let turnaround_div = if self.active.load(Ordering::Acquire) {
+-            Self::TURNAROUND_HOLD_DIV
+-        } else { Self::TURNAROUND_ENTER_DIV };
+-        let turnaround_exposed = busy_sum <= self.turnaround_busy_sum_ticks
++        let hold = self.active.load(Ordering::Acquire)
++            && now_ns < self.until.load(Ordering::Acquire);
++        let (turnaround_div, turnaround_busy_min) = if hold {
++            (Self::TURNAROUND_HOLD_DIV, Self::TURNAROUND_HOLD_BUSY_PERMILLE)
++        } else {
++            (Self::TURNAROUND_ENTER_DIV, Self::TURNAROUND_ENTER_BUSY_PERMILLE)
++        };
++        let turnaround_candidate = busy_sum <= self.turnaround_busy_sum_ticks
+             && idle_sum.saturating_mul(turnaround_div) >= busy_sum;
++        let turnaround_exposed = turnaround_candidate && busy_permille >= turnaround_busy_min;
+         if refill_bound || turnaround_exposed {
+             if ctx_sustained {
+                 self.until.fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
+@@ -4196,7 +4305,7 @@ pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
+                     self.pending.store(true, Ordering::Release);
+                 }
+             }
+-        } else {
++        } else if !turnaround_candidate {
+             self.bound_until
+                 .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
+         }
+diff --git a/drivers/gpu/drm/aurora/shim.c b/drivers/gpu/drm/aurora/shim.c
+index e22a086c64..2859b2229a 100644
+--- a/drivers/gpu/drm/aurora/shim.c
++++ b/drivers/gpu/drm/aurora/shim.c
+@@ -5363,25 +5363,84 @@ struct aurora_feed_qos {
+ 	atomic_t stopping;
+ };
+ 
+-static u32 aurora_feed_target_floor(u32 maximum, unsigned int floor_pct, bool enabled)
++static unsigned long aurora_feed_top_cpu_capacity(void)
+ {
+-	if (enabled)
++	unsigned long top = 0;
++	unsigned int cpu;
++
++	for_each_possible_cpu(cpu)
++		top = max(top, arch_scale_cpu_capacity(cpu));
++	return top;
++}
++
++static unsigned long aurora_feed_policy_capacity(struct cpufreq_policy *policy)
++{
++	const struct cpumask *cpus = NULL;
++	unsigned long cap = 0;
++	unsigned int cpu;
++
++	if (!policy)
++		return 0;
++	if (cpumask_available(policy->related_cpus) &&
++	    !cpumask_empty(policy->related_cpus))
++		cpus = policy->related_cpus;
++	else if (cpumask_available(policy->cpus) &&
++		 !cpumask_empty(policy->cpus))
++		cpus = policy->cpus;
++	if (cpus) {
++		for_each_cpu(cpu, cpus)
++			cap = max(cap, arch_scale_cpu_capacity(cpu));
++	} else if (policy->cpu < nr_cpu_ids) {
++		cap = arch_scale_cpu_capacity(policy->cpu);
++	}
++	return cap;
++}
++
++/*
++ * Floor high-capacity (P- and M-cluster) policies while skipping true
++ * efficiency (E-cluster) policies. Across Apple Silicon DTs, normalized
++ * E-cluster capacities span ~37% to ~56% of the top P-cluster (383/1024 on
++ * T604x M4 Pro/Max up to 576/1024 on T6030 M3 Pro), whereas T6050 M5 Pro/Max
++ * M-cores normalize to ~74% (754/1024, raw 794 at 4380 MHz vs P 1024 at
++ * 4608 MHz) and run overflow renderer/submit threads. A 2/3 (66.7%) cutoff
++ * keeps P- and M-clusters floored while leaving true E-clusters unfloored.
++ */
++static bool aurora_feed_policy_eligible(unsigned long policy_cap,
++					unsigned long top_cap)
++{
++	if (!top_cap || !policy_cap)
++		return true;
++	return policy_cap * 3 >= top_cap * 2;
++}
++
++static u32 aurora_feed_target_floor(u32 maximum, unsigned int floor_pct,
++				    bool enabled, unsigned long policy_cap,
++				    unsigned long top_cap)
++{
++	if (enabled && aurora_feed_policy_eligible(policy_cap, top_cap))
+ 		return (u32)(((u64)maximum * floor_pct) / 100ULL);
+ 	return FREQ_QOS_MIN_DEFAULT_VALUE;
+ }
+ 
+-static bool aurora_feed_apply_locked(struct aurora_feed_qos *q, bool enabled)
++static bool aurora_feed_apply_caps_locked(struct aurora_feed_qos *q,
++					  bool enabled,
++					  const unsigned long *caps,
++					  unsigned long top_cap)
+ {
+ 	bool active = enabled && !atomic_read(&q->stopping);
+ 	bool applied_any = false;
+ 	int i;
+ 
+ 	for (i = 0; i < AURORA_FEED_MAX_POLICIES; i++) {
++		unsigned long policy_cap;
+ 		u32 value;
+ 
+ 		if (!q->policies[i])
+ 			continue;
+-		value = aurora_feed_target_floor(q->maxima[i], q->floor_pct, active);
++		policy_cap = caps ? caps[i] :
++				    aurora_feed_policy_capacity(q->policies[i]);
++		value = aurora_feed_target_floor(q->maxima[i], q->floor_pct,
++						 active, policy_cap, top_cap);
+ 		if (q->applied[i] != value) {
+ 			if (freq_qos_update_request(&q->reqs[i], (s32)value) >= 0)
+ 				q->applied[i] = value;
+@@ -5392,6 +5451,12 @@ static bool aurora_feed_apply_locked(struct aurora_feed_qos *q, bool enabled)
+ 	return applied_any;
+ }
+ 
++static bool aurora_feed_apply_locked(struct aurora_feed_qos *q, bool enabled)
++{
++	return aurora_feed_apply_caps_locked(q, enabled, NULL,
++					     aurora_feed_top_cpu_capacity());
++}
++
+ static void aurora_feed_add_locked(struct aurora_feed_qos *q,
+ 				   struct cpufreq_policy *policy)
+ {
+@@ -5533,6 +5598,140 @@ void aurora_shim_feed_qos_destroy(void *ctx)
+ 	mutex_unlock(&q->lock);
+ 	kfree(q);
+ }
++
++#if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
++static void aurora_feed_qos_eligibility_test(struct kunit *test)
++{
++	/* Asymmetric P/E topology: true E-clusters (37%-56% of P) stay unfloored. */
++	KUNIT_EXPECT_FALSE(test, aurora_feed_policy_eligible(383, 1024));
++	KUNIT_EXPECT_FALSE(test, aurora_feed_policy_eligible(576, 1024));
++	KUNIT_EXPECT_FALSE(test, aurora_feed_policy_eligible(682, 1024));
++	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(683, 1024));
++	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(1024, 1024));
++	KUNIT_EXPECT_EQ(test,
++			aurora_feed_target_floor(2592000, 100, true, 383, 1024),
++			(u32)FREQ_QOS_MIN_DEFAULT_VALUE);
++	KUNIT_EXPECT_EQ(test,
++			aurora_feed_target_floor(4512000, 100, true, 1024, 1024),
++			4512000U);
++	KUNIT_EXPECT_EQ(test,
++			aurora_feed_target_floor(4512000, 50, true, 1024, 1024),
++			2256000U);
++	KUNIT_EXPECT_EQ(test,
++			aurora_feed_target_floor(4512000, 100, false, 1024, 1024),
++			(u32)FREQ_QOS_MIN_DEFAULT_VALUE);
++
++	/* T6050 M-cores (~74% normalized, 754/1024; raw 794/1024) stay floored. */
++	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(754, 1024));
++	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(794, 1024));
++	KUNIT_EXPECT_EQ(test,
++			aurora_feed_target_floor(4380000, 100, true, 754, 1024),
++			4380000U);
++	KUNIT_EXPECT_EQ(test,
++			aurora_feed_target_floor(4380000, 100, true, 794, 1024),
++			4380000U);
++
++	/* Symmetric SMP or uninitialized capacity allows all policies. */
++	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(1024, 1024));
++	KUNIT_EXPECT_TRUE(test, aurora_feed_policy_eligible(0, 0));
++	KUNIT_EXPECT_EQ(test,
++			aurora_feed_target_floor(3000000, 100, true, 0, 0),
++			3000000U);
++}
++
++static void aurora_feed_qos_cluster_apply_test(struct kunit *test)
++{
++	struct aurora_feed_qos *q;
++	struct cpufreq_policy *pols[3];
++	const u32 maxima[3] = { 4512000, 2592000, 4512000 };
++	unsigned long asym_caps[AURORA_FEED_MAX_POLICIES] = { 1024, 383, 1024 };
++	unsigned long sym_caps[AURORA_FEED_MAX_POLICIES] = { 1024, 1024, 1024 };
++	int i;
++
++	q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, q);
++	mutex_init(&q->lock);
++	q->floor_pct = 100;
++
++	for (i = 0; i < 3; i++) {
++		pols[i] = kunit_kzalloc(test, sizeof(*pols[i]), GFP_KERNEL);
++		KUNIT_ASSERT_NOT_NULL(test, pols[i]);
++		freq_constraints_init(&pols[i]->constraints);
++		KUNIT_ASSERT_EQ(test,
++				freq_qos_add_request(&pols[i]->constraints,
++						     &q->reqs[i],
++						     FREQ_QOS_MIN,
++						     FREQ_QOS_MIN_DEFAULT_VALUE),
++				0);
++		q->policies[i] = pols[i];
++		q->maxima[i] = maxima[i];
++		q->applied[i] = FREQ_QOS_MIN_DEFAULT_VALUE;
++	}
++
++	/* Asymmetric P0/E/P1: both P-clusters floored, E-cluster stays at 0. */
++	KUNIT_EXPECT_TRUE(test,
++			  aurora_feed_apply_caps_locked(q, true, asym_caps, 1024));
++	KUNIT_EXPECT_EQ(test, q->applied[0], 4512000U);
++	KUNIT_EXPECT_EQ(test, q->applied[1], (u32)FREQ_QOS_MIN_DEFAULT_VALUE);
++	KUNIT_EXPECT_EQ(test, q->applied[2], 4512000U);
++	KUNIT_EXPECT_EQ(test,
++			freq_qos_read_value(&pols[0]->constraints, FREQ_QOS_MIN),
++			4512000);
++	KUNIT_EXPECT_EQ(test,
++			freq_qos_read_value(&pols[1]->constraints, FREQ_QOS_MIN),
++			FREQ_QOS_MIN_DEFAULT_VALUE);
++	KUNIT_EXPECT_EQ(test,
++			freq_qos_read_value(&pols[2]->constraints, FREQ_QOS_MIN),
++			4512000);
++
++	/* Disable drops both P-cluster floors cleanly. */
++	KUNIT_EXPECT_FALSE(test,
++			   aurora_feed_apply_caps_locked(q, false, asym_caps, 1024));
++	for (i = 0; i < 3; i++) {
++		KUNIT_EXPECT_EQ(test, q->applied[i],
++				(u32)FREQ_QOS_MIN_DEFAULT_VALUE);
++		KUNIT_EXPECT_EQ(test,
++				freq_qos_read_value(&pols[i]->constraints,
++						    FREQ_QOS_MIN),
++				FREQ_QOS_MIN_DEFAULT_VALUE);
++	}
++
++	/* Symmetric SMP floors every policy; subsequent asymmetric normalization drops E. */
++	KUNIT_EXPECT_TRUE(test,
++			  aurora_feed_apply_caps_locked(q, true, sym_caps, 1024));
++	KUNIT_EXPECT_EQ(test, q->applied[1], 2592000U);
++	KUNIT_EXPECT_TRUE(test,
++			  aurora_feed_apply_caps_locked(q, true, asym_caps, 1024));
++	KUNIT_EXPECT_EQ(test, q->applied[0], 4512000U);
++	KUNIT_EXPECT_EQ(test, q->applied[1], (u32)FREQ_QOS_MIN_DEFAULT_VALUE);
++	KUNIT_EXPECT_EQ(test, q->applied[2], 4512000U);
++
++	/* Stopping prevents any floor from being held. */
++	atomic_set(&q->stopping, 1);
++	KUNIT_EXPECT_FALSE(test,
++			   aurora_feed_apply_caps_locked(q, true, asym_caps, 1024));
++	for (i = 0; i < 3; i++)
++		KUNIT_EXPECT_EQ(test, q->applied[i],
++				(u32)FREQ_QOS_MIN_DEFAULT_VALUE);
++
++	for (i = 0; i < 3; i++)
++		freq_qos_remove_request(&q->reqs[i]);
++}
++
++static struct kunit_case aurora_feed_qos_cases[] = {
++	KUNIT_CASE(aurora_feed_qos_eligibility_test),
++	KUNIT_CASE(aurora_feed_qos_cluster_apply_test),
++	{}
++};
++
++static struct kunit_suite aurora_feed_qos_suite = {
++	.name = "aurora_feed_qos",
++	.test_cases = aurora_feed_qos_cases,
++};
++
++kunit_test_suite(aurora_feed_qos_suite);
++MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
++#endif
+ #else
+ void *aurora_shim_feed_qos_alloc(unsigned int floor_pct)
+ {

@@ -1,0 +1,507 @@
+--- a/sound/soc/apple/aop_spkr.rs
++++ b/sound/soc/apple/aop_spkr.rs
+@@ -66,7 +66,8 @@
+     ffi::c_void,
+     mem, ptr, slice,
+     sync::atomic::{
+-        fence, AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering,
++        fence, AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
++        Ordering,
+     },
+ };
+ 
+@@ -100,6 +101,32 @@
+ /// The same for an input stream (the microphones' `pwrd` request uses 1).
+ const PWRD_INPUT: u32 = 1;
+ 
++/// AOP audio device property 701 describes the serializer clocks, frame sync and serializers.
++/// The frame rate is MCLK / divider / (sync count + 1). For the jack the firmware reports
++/// `mck2` from `anco` at 3.072 MHz, divider 1 and sync count 63, giving 48 kHz.
++const PROP_MCA_CONFIG: u32 = 701;
++const MCA_CONFIG_LEN: usize = 109;
++const MCA_MCLK_FREQ: usize = 0x0c;
++const MCA_CLKGEN_DIV: usize = 0x1c;
++const MCA_SYNC_COUNT: usize = 0x2f;
++/// The jack's rates: the codec and the bit clock (64 per frame) take both.
++const JACK_RATES: u32 = bindings::SNDRV_PCM_RATE_48000 | bindings::SNDRV_PCM_RATE_96000;
++const JACK_RATE_MAX: u32 = 96000;
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct McaConfig([u8; MCA_CONFIG_LEN]);
++
++impl Default for McaConfig {
++    fn default() -> Self {
++        Self([0; MCA_CONFIG_LEN])
++    }
++}
++
++fn le32_at(b: &[u8], off: usize) -> Option<u32> {
++    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
++}
++
+ /// Property read (0xc3000004): the same header as the property write, with a trailing 1.
+ #[repr(C, packed(4))]
+ #[derive(Clone, Copy, Default)]
+@@ -192,11 +221,16 @@
+     /// The speaker service's sense ring; `None` for the jack's services or a speaker stream
+     /// without V/I sense.
+     ring: Option<SenseRing>,
+-    /// The speaker playback channel a stop left running on silence (see `defer_tx_stop`), until
++    /// The playback channel a stop left running on silence (see `defer_tx_stop`), until
+     /// the serializer is down to `pw1 `.
+     deferred_tx: AtomicPtr<bindings::dma_chan>,
+-    /// The speaker playback channel was started (a START succeeded) and not stopped since.
++    /// The playback channel was started (a START succeeded) and not stopped since.
+     tx_started: AtomicBool,
++    /// The jack output's frame rate for its next start (from the stream, at prepare).
++    rate: AtomicU32,
++    /// A clock record change took the serializer down to idle, and with it the ADMAC registers
++    /// of the front-end's channel: its prepare has the channel restored before the start.
++    chan_lost: AtomicBool,
+     #[pin]
+     state: Mutex<ServiceState>,
+ }
+@@ -218,6 +252,8 @@
+                 ring: ring.then(SenseRing::new),
+                 deferred_tx: AtomicPtr::new(ptr::null_mut()),
+                 tx_started: AtomicBool::new(false),
++                rate: AtomicU32::new(48000),
++                chan_lost: AtomicBool::new(false),
+                 state <- new_mutex!(ServiceState {
+                     attached: false,
+                     users: 0,
+@@ -339,7 +375,7 @@
+         st.running = false;
+     }
+ 
+-    /// Playback stop for the speakers, from the trigger (atomic): the firmware crashes when its
++    /// Playback stop (atomic). On speakers the firmware can crash when its
+     /// serializer runs (`pwrd`) with the playback DMA stopped for a while
+     /// (aurora-silicon/linux#2188), and the serializer only goes down to `pw1 ` much later, after
+     /// the amps muted (or at the next prepare, after an xrun). So the channel keeps running, on
+@@ -353,7 +389,7 @@
+     ///
+     /// # Safety
+     ///
+-    /// `substream` is the live speaker playback front-end with a dmaengine runtime, under its
++    /// `substream` is the live playback front-end with a dmaengine runtime, under its
+     /// stream lock.
+     unsafe fn defer_tx_stop(&self, substream: *mut bindings::snd_pcm_substream) {
+         // SAFETY: by the caller's contract.
+@@ -558,9 +594,89 @@
+         }
+     }
+ 
++    /// Sets the jack serializer's clock record (property 701) for `rate` unless it already is:
++    /// the MCLK frequency is the rate times the bit-clock divider and the frame length (the sync
++    /// count plus one). The firmware refuses the record while the serializer is up, `pw1 `
++    /// included, so it is written at idle; idle powers the ADMAC down under the front-end's
++    /// channel, and the front-end's prepare, which DPCM runs after this one, has the channel
++    /// programmed again (`chan_lost`).
++    fn set_clock_rate(&self, st: &mut ServiceState, rate: u32) -> Result<()> {
++        let read = || -> Result<McaConfig> {
++            let ret = self.call_ret(
++                &AudioGetDeviceProp::new(self.dev_id, PROP_MCA_CONFIG),
++                4 + MCA_CONFIG_LEN,
++            )?;
++            if le32_at(&ret, 0) != Some(MCA_CONFIG_LEN as u32) || ret.len() < 4 + MCA_CONFIG_LEN {
++                dev_err!(
++                    self.aop.dev,
++                    "{} malformed clock record ({} bytes)\n",
++                    self.tag,
++                    ret.len()
++                );
++                return Err(EIO);
++            }
++            let mut cfg = McaConfig::default();
++            cfg.0.copy_from_slice(&ret[4..4 + MCA_CONFIG_LEN]);
++            Ok(cfg)
++        };
++        let mut cfg = read()?;
++        let div = u32::from(cfg.0[MCA_CLKGEN_DIV]);
++        let count = le32_at(&cfg.0, MCA_SYNC_COUNT).ok_or(EIO)?;
++        let freq = count
++            .checked_add(1)
++            .and_then(|n| n.checked_mul(div))
++            .and_then(|n| n.checked_mul(rate))
++            .filter(|&f| f != 0)
++            .ok_or(EINVAL)?;
++        if le32_at(&cfg.0, MCA_MCLK_FREQ) == Some(freq) {
++            return Ok(());
++        }
++        cfg.0[MCA_MCLK_FREQ..MCA_MCLK_FREQ + 4].copy_from_slice(&freq.to_le_bytes());
++
++        self.set_power(st, STATE_IDLE, 0)?;
++        self.chan_lost.store(true, Ordering::Release);
++        let ret =
++            self.aop
++                .epic_wrapped_call(&AudioSetDeviceProp::new(self.dev_id, PROP_MCA_CONFIG, cfg));
++        // Back to `pw1 ` whatever the write did: the stream's startup left the serializer there.
++        self.set_power(st, STATE_PW1, 0)?;
++        match ret? {
++            0 => {}
++            rc => {
++                dev_err!(
++                    self.aop.dev,
++                    "{} clock record for {} Hz refused: {:#x}\n",
++                    self.tag,
++                    rate,
++                    rc
++                );
++                return Err(EINVAL);
++            }
++        }
++        let now = le32_at(&read()?.0, MCA_MCLK_FREQ);
++        if now != Some(freq) {
++            dev_err!(
++                self.aop.dev,
++                "{} clock record reads back {:?} Hz, not {} Hz\n",
++                self.tag,
++                now,
++                freq
++            );
++            return Err(EIO);
++        }
++        dev_dbg!(
++            self.aop.dev,
++            "{}: {} Hz frames, MCLK {} Hz\n",
++            self.tag,
++            rate,
++            freq
++        );
++        Ok(())
++    }
++
+     /// `pwrd`: the firmware starts the serializer clocks (before the amps or the codec unmute).
+     ///
+-    /// The speaker service starts a fresh serializer every time, whether or not a sense ring is
++    /// Each playback service starts a fresh serializer every time, whether or not a sense ring is
+     /// present: a running one goes down to `pw1 ` first (if present, the sense ring sees a gap of
+     /// the two firmware round trips; the playback DMA is stopped, or still runs on silence after a
+     /// stop and stops after the `pw1 `), then the sense ring (if any) is armed and `pwrd` starts
+@@ -579,6 +695,9 @@
+             |st| match &self.ring {
+                 Some(ring) => self.start_with_ring(st, ring),
+                 None => {
++                    if self.dev_id == AUDIO_DEV_COUT {
++                        self.set_clock_rate(st, self.rate.load(Ordering::Relaxed))?;
++                    }
+                     self.set_power(st, STATE_PWRD, self.pwrd_param)?;
+                     st.running = true;
+                     Ok(())
+@@ -654,10 +773,9 @@
+ }
+ 
+ /// Whether `Service::run` restarts a running serializer through `pw1 ` and finishes any deferred
+-/// TX stop before `pwrd`. Only the speaker service defers TX stop and aligns playback slots on a
+-/// fresh serializer, whether or not it carries a V/I sense ring.
++/// TX stop before `pwrd`. Both playback services keep feeding silence until the serializer stops.
+ const fn service_restarts_on_run(dev_id: u32) -> bool {
+-    dev_id == AUDIO_DEV_SPKR
++    matches!(dev_id, AUDIO_DEV_SPKR | AUDIO_DEV_COUT)
+ }
+ 
+ /// Executes `Service::run`'s serializer state transition under `st`.
+@@ -1499,7 +1617,7 @@
+     // A stop still deferred (no hw_free ran) ends before the channel is released, after the
+     // serializer is down.
+     // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+-    if stream.svc == Svc::Spkr
++    if matches!(stream.svc, Svc::Spkr | Svc::Cout)
+         && !stream.ring
+         && svc.tx_stop_deferred(unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) })
+     {
+@@ -1550,12 +1668,12 @@
+     }
+ }
+ 
+-/// The speaker service behind the speaker playback front-end, `None` for every other stream.
++/// The service behind the playback front-end, `None` for every other stream.
+ ///
+ /// # Safety
+ ///
+ /// As for `fe_stream`, and `component` must be this module's registered component.
+-unsafe fn speaker_tx<'a>(
++unsafe fn playback_tx<'a>(
+     component: *mut bindings::snd_soc_component,
+     substream: *mut bindings::snd_pcm_substream,
+ ) -> Option<&'a Service> {
+@@ -1567,7 +1685,7 @@
+     }
+     // SAFETY: as above.
+     let (_, stream) = unsafe { fe_stream(rtd, substream) }?;
+-    (stream.svc == Svc::Spkr && !stream.ring).then(|| ctx.service(Svc::Spkr))
++    (matches!(stream.svc, Svc::Spkr | Svc::Cout) && !stream.ring).then(|| ctx.service(stream.svc))
+ }
+ 
+ /// # Safety
+@@ -1603,15 +1721,15 @@
+         }
+         return 0;
+     }
+-    // The speakers' playback channel stops only once the serializer is down (`defer_tx_stop`).
++    // The playback channel stops only once the serializer is down (`defer_tx_stop`).
+     // SAFETY: as above.
+-    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
++    if let Some(svc) = unsafe { playback_tx(component, substream) } {
+         match cmd as u32 {
+             bindings::SNDRV_PCM_TRIGGER_STOP | bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
+                 // Only a channel that runs is left running (a START refused further up the
+                 // chain is undone with a STOP of a channel that never started).
+                 if svc.tx_started.swap(false, Ordering::AcqRel) {
+-                    // SAFETY: the speaker playback front-end, under its stream lock.
++                    // SAFETY: the playback front-end, under its stream lock.
+                     unsafe { svc.defer_tx_stop(substream) };
+                     return 0;
+                 }
+@@ -1646,8 +1764,16 @@
+     substream: *mut bindings::snd_pcm_substream,
+ ) -> i32 {
+     // SAFETY: as for `pcm_open`.
+-    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
++    if let Some(svc) = unsafe { playback_tx(component, substream) } {
+         svc.finish_tx_stop_if_down();
++        // DPCM prepares the back-end first. Only cout can idle for a clock change.
++        if svc.chan_lost.swap(false, Ordering::AcqRel) {
++            // SAFETY: the dmaengine runtime was set up by `pcm_open`.
++            let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
++            // SAFETY: a live channel of the ADMAC, held by this stream; the next start
++            // programs its registers again.
++            unsafe { bindings::apple_admac_chan_lost(chan) };
++        }
+     }
+     0
+ }
+@@ -1665,7 +1791,7 @@
+     }
+     // A deferred stop is still running its channel: the back-end's prepare or hw_free ends it.
+     // SAFETY: as above.
+-    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
++    if let Some(svc) = unsafe { playback_tx(component, substream) } {
+         // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+         let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+         if svc.tx_stop_deferred(chan) {
+@@ -1760,6 +1886,11 @@
+     if !runs {
+         return 0;
+     }
++    if svc.dev_id == AUDIO_DEV_COUT {
++        // SAFETY: the substream's runtime holds the hw_params ASoC applied before prepare.
++        let rate = unsafe { (*(*substream).runtime).rate };
++        svc.rate.store(rate, Ordering::Relaxed);
++    }
+     // SAFETY: the back-end runtime of this substream is live for the call.
+     match svc.run(|| unsafe { mute_codecs(rtd_of(substream)) }) {
+         Ok(()) => 0,
+@@ -1846,6 +1977,15 @@
+     }
+ }
+ 
++/// A jack playback stream: 48 or 96 kHz (`Service::set_clock_rate`).
++fn jack_out_stream(name: &'static CStr) -> bindings::snd_soc_pcm_stream {
++    bindings::snd_soc_pcm_stream {
++        rates: JACK_RATES,
++        rate_max: JACK_RATE_MAX,
++        ..stream(name, PLAYBACK_FORMATS, JACK_CHANNELS)
++    }
++}
++
+ fn stream(name: &'static CStr, formats: u64, channels: u32) -> bindings::snd_soc_pcm_stream {
+     bindings::snd_soc_pcm_stream {
+         stream_name: name.as_char_ptr(),
+@@ -1910,7 +2050,7 @@
+             name: c_str!("j616-jack-pcm-0").as_char_ptr(),
+             id: FE_DAI_ID_BASE + 3,
+             ops: &ops.fe,
+-            playback: stream(c_str!("PCM0 TX"), PLAYBACK_FORMATS, JACK_CHANNELS),
++            playback: jack_out_stream(c_str!("PCM0 TX")),
+             capture: stream(c_str!("PCM0 RX"), PLAYBACK_FORMATS, HEADSET_CHANNELS),
+             ..Default::default()
+         },
+@@ -1926,7 +2066,7 @@
+             name: c_str!("jack").as_char_ptr(),
+             id: BE_DAI_ID_JACK,
+             ops: &ops.be,
+-            playback: stream(c_str!("JACK TX"), PLAYBACK_FORMATS, JACK_CHANNELS),
++            playback: jack_out_stream(c_str!("JACK TX")),
+             capture: stream(c_str!("JACK RX"), PLAYBACK_FORMATS, HEADSET_CHANNELS),
+             ..Default::default()
+         },
+@@ -2244,7 +2384,7 @@
+         use core::cell::Cell;
+ 
+         assert!(service_restarts_on_run(AUDIO_DEV_SPKR));
+-        assert!(!service_restarts_on_run(AUDIO_DEV_COUT));
++        assert!(service_restarts_on_run(AUDIO_DEV_COUT));
+         assert!(!service_restarts_on_run(AUDIO_DEV_CIN));
+ 
+         let seq: [Cell<u8>; 8] = [
+@@ -2301,44 +2441,46 @@
+ 
+         // Stop without hw_free (e.g. XRUN or snd_pcm_drop) leaves st.running == true and
+         // deferred_tx armed. Re-prepare must quiesce -> pw1 -> finish_tx_stop -> pwrd.
+-        deferred_tx.set(true);
+-        len.set(0);
+-        let res = run_service_step(
+-            &mut st,
+-            service_restarts_on_run(AUDIO_DEV_SPKR),
+-            || push(1),
+-            |_| {
+-                push(2);
+-                Ok(())
+-            },
+-            || {
+-                if deferred_tx.replace(false) {
+-                    push(3);
+-                }
+-            },
+-            |st| {
+-                assert!(!st.running);
+-                assert!(!deferred_tx.get());
+-                push(4);
+-                st.running = true;
+-                Ok(())
+-            },
+-        );
+-        assert!(res.is_ok());
+-        assert!(st.running);
+-        assert!(!deferred_tx.get());
+-        assert!(st.stop_state == StopState::Clean);
+-        assert_eq!(len.get(), 4);
+-        assert_eq!(
+-            [seq[0].get(), seq[1].get(), seq[2].get(), seq[3].get()],
+-            [1, 2, 3, 4]
+-        );
++        for dev_id in [AUDIO_DEV_SPKR, AUDIO_DEV_COUT] {
++            deferred_tx.set(true);
++            len.set(0);
++            let res = run_service_step(
++                &mut st,
++                service_restarts_on_run(dev_id),
++                || push(1),
++                |_| {
++                    push(2);
++                    Ok(())
++                },
++                || {
++                    if deferred_tx.replace(false) {
++                        push(3);
++                    }
++                },
++                |st| {
++                    assert!(!st.running);
++                    assert!(!deferred_tx.get());
++                    push(4);
++                    st.running = true;
++                    Ok(())
++                },
++            );
++            assert!(res.is_ok());
++            assert!(st.running);
++            assert!(!deferred_tx.get());
++            assert!(st.stop_state == StopState::Clean);
++            assert_eq!(len.get(), 4);
++            assert_eq!(
++                [seq[0].get(), seq[1].get(), seq[2].get(), seq[3].get()],
++                [1, 2, 3, 4]
++            );
++        }
+ 
+-        // Jack services (cout/cin) keep a running serializer up without quiesce or restart.
++        // Jack capture keeps a running serializer up without quiesce or restart.
+         len.set(0);
+         let res = run_service_step(
+             &mut st,
+-            service_restarts_on_run(AUDIO_DEV_COUT),
++            service_restarts_on_run(AUDIO_DEV_CIN),
+             || push(1),
+             |_| {
+                 push(2);
+diff --git a/drivers/dma/apple-admac.c b/drivers/dma/apple-admac.c
+index 1effa42..a9d33c0 100644
+--- a/drivers/dma/apple-admac.c
++++ b/drivers/dma/apple-admac.c
+@@ -25,6 +25,8 @@
+ #include <linux/suspend.h>
+ #include <linux/interrupt.h>
+ 
++#include <linux/dma/apple-admac.h>
++
+ #include "dmaengine.h"
+ 
+ #define NCHANNELS_MAX	64
+@@ -1696,6 +1698,34 @@ static int admac_restore_early(struct device *dev)
+ }
+ #endif
+ 
++/**
++ * apple_admac_chan_lost() - have a channel's registers programmed again
++ * @chan: a channel of this driver, held by the caller
++ *
++ * For a client whose firmware powered the controller down under its channel
++ * (an AOP serializer taken to idle): the channel's next start programs it
++ * from the configuration it was given, as after a system resume. Call it
++ * with the channel stopped.
++ */
++void apple_admac_chan_lost(struct dma_chan *chan)
++{
++	struct admac_chan *adchan;
++	unsigned long flags;
++
++	if (!chan || chan->device->device_issue_pending != admac_issue_pending)
++		return;
++	adchan = to_admac_chan(chan);
++
++	mutex_lock(&adchan->host->cache_alloc_lock);
++	adchan->host->ctl_programmed = false;
++	mutex_unlock(&adchan->host->cache_alloc_lock);
++
++	spin_lock_irqsave(&adchan->lock, flags);
++	adchan->lost = true;
++	spin_unlock_irqrestore(&adchan->lock, flags);
++}
++EXPORT_SYMBOL_GPL(apple_admac_chan_lost);
++
+ /* Allocated channels must stay powered, including paused cyclic transfers. */
+ static const struct dev_pm_ops admac_pm_ops = {
+ 	.resume_early = pm_sleep_ptr(admac_resume_early),
+diff --git a/include/linux/dma/apple-admac.h b/include/linux/dma/apple-admac.h
+new file mode 100644
+index 0000000..067b089
+--- /dev/null
++++ b/include/linux/dma/apple-admac.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
++#ifndef _LINUX_DMA_APPLE_ADMAC_H
++#define _LINUX_DMA_APPLE_ADMAC_H
++
++#include <linux/dmaengine.h>
++
++void apple_admac_chan_lost(struct dma_chan *chan);
++
++#endif /* _LINUX_DMA_APPLE_ADMAC_H */
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 3080867..635636b 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -57,6 +57,7 @@
+ #include <linux/cred.h>
+ #include <linux/debugfs.h>
+ #include <linux/device/faux.h>
++#include <linux/dma/apple-admac.h>
+ #include <linux/dma-direction.h>
+ #include <linux/dma-fence.h>
+ #include <linux/dma-fence-chain.h>
+diff --git a/sound/soc/apple/Kconfig b/sound/soc/apple/Kconfig
+index 7fcb533..6b11c98 100644
+--- a/sound/soc/apple/Kconfig
++++ b/sound/soc/apple/Kconfig
+@@ -6,6 +6,7 @@ config SND_SOC_APPLE_AOP_AUDIO
+ 	depends on ARCH_APPLE || COMPILE_TEST
+ 	depends on INPUT
+ 	depends on RUST
++	depends on APPLE_ADMAC
+ 	select APPLE_AOP
+ 	select CAPTURE_PRIVACY
+ 	select SND_DMAENGINE_PCM

@@ -1,0 +1,66 @@
+diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
+--- a/drivers/gpu/drm/apple/dcp-internal.h
++++ b/drivers/gpu/drm/apple/dcp-internal.h
+@@ -1614,6 +1614,8 @@ struct apple_dcp {
+ 	bool s2r_13_5_stopped;
+ 	/* hw.sleep_13_5 on an external processor: its link was released and its route parked. */
+ 	bool sleep_13_5_ext_released;
++	/* A direct Type-C display's link released and its route parked for an s2idle. */
++	bool s2idle_typec_released;
+ 	/* The 13.5 link sleep's answer; outlives a timed-out wait (a late ACK). */
+ 	struct completion s2r_13_5_a500_done;
+ 	/* The sleep engine stops it after its last refusal, see dcp_commit_stop_arm(). */
+diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
+--- a/drivers/gpu/drm/apple/dcp.c
++++ b/drivers/gpu/drm/apple/dcp.c
+@@ -17021,6 +17021,29 @@ static void dcp_sleep_dp2hdmi_off(struct apple_dcp *dcp)
+ 	dcp->dp2hdmi_sleep_off = true;
+ }
+ 
++/*
++ * An s2idle can take the ATC power domain down, and the crossbar with it, while the
++ * firmware runs on: the crossbar wakes with its route lost while the mux core still holds
++ * the selection. The firmware then never answers the first DPTX call after the wake
++ * (validating the target times out), the Type-C mux calls that follow time out too, and
++ * once they fill the endpoint's command slots every later one fails with -ENOSPC: the port
++ * shows no display until reboot. A deep sleep gives the link back and parks the route
++ * first (dcp_sleep_13_5_stop(), dcp_s2r_ext_suspend()), as macOS does; do the same for an
++ * s2idle. A tunnelled display stays connected through the sleep (see below), and the
++ * retained-external pipes have their own stop.
++ */
++static void dcp_s2idle_typec_release(struct apple_dcp *dcp)
++{
++	if (pm_suspend_via_firmware() || dcp_is_retained_external(dcp) ||
++	    !READ_ONCE(dcp->active_typec_route) || dcp_is_usb4_output(dcp))
++		return;
++	if (dcp_s2r_ext_disconnect(dcp))
++		dev_warn(dcp->dev, "DPTX link not released before s2idle\n");
++	dcp_s2r_ext_quiesce_endpoints(dcp);
++	dcp_typec_route_park(dcp);
++	dcp->s2idle_typec_released = true;
++}
++
+ static int dcp_platform_suspend(struct device *dev)
+ {
+ 	struct apple_dcp *dcp = dev_get_drvdata(dev);
+@@ -17301,6 +17324,7 @@ static int dcp_platform_suspend(struct device *dev)
+ 		 */
+ 		dcp_hdmi_suspend(dcp);
+ 	}
++	dcp_s2idle_typec_release(dcp);
+ 	/* Its block may power down: the firmware is stopped and warm-restarted at resume. */
+ 	stop = dcp_s2r_13_5_suspend(dcp);
+ 	if (stop <= 0) {
+@@ -17586,8 +17610,11 @@ static int dcp_platform_resume(struct device *dev)
+ 	dcp_fabric_pmp_resume(dcp);
+ 	iomfb_v14_7_backlight_resume(dcp);
+ 	/* Its crossbar output, parked by the suspend, before the link connects again. */
+-	if (dcp_is_external_h17p(dcp))
++	if (dcp_is_external_h17p(dcp) || dcp->s2idle_typec_released) {
++		dcp->s2idle_typec_released = false;
+ 		dcp_typec_route_unpark(dcp);
++	}
++	/* A Type-C display released for an s2idle connects again through the Type-C work. */
+ 	dcp_enable_typec_work(dcp);
+ 	/* The HDMI output's PHY and crossbar may have lost their setup in sleep. */
+ 	if (dcp->external_native)

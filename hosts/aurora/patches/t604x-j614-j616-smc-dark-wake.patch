@@ -1,0 +1,40 @@
+From 1cdbff201ccb02a9eb46346ed6c19bcc6b214213 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:20:09 +0300
+Subject: [PATCH] arm64: dts: apple: t604x-j614-j616: wire SMC wake and
+ dark-wake reasons
+
+Match t6041-j614c-j616c.dtsi on J614s/J616s by naming the SMC PMU wake
+reason bits on &smc and marking USB-C_plug and wifibt as dark-wake
+reasons.
+
+Without these properties, the unarmed radio's first-sleep wifibt wake
+(MBSW bit 13) and spurious USB-C_plug wakes (bit 42) promote to full
+userspace wakes instead of re-entering deep sleep silently, keeping the
+laptop awake until logind suspends it again.
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+index 777ec2450..aded91cc6 100644
+--- a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
++++ b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
+@@ -261,6 +261,12 @@ &cpuidle {
+ };
+ 
+ &smc {
++	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
++	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
++				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
++				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
++	/* Woken for one of these alone, the system sleeps again without user space */
++	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
+ 	status = "okay";
+ };
+ 
+-- 
+2.56.1
+

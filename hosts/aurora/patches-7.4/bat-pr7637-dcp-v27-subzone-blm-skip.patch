@@ -1,0 +1,953 @@
+diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
+index bda90ea4e3..fa17631979 100644
+--- a/drivers/gpu/drm/apple/dcp-internal.h
++++ b/drivers/gpu/drm/apple/dcp-internal.h
+@@ -120,6 +120,9 @@ struct iomfb_atomic_input {
+ 	bool primary_shown;
+ 	/* Only the primary plane is attached to the CRTC (no overlays or cursor) */
+ 	bool primary_only;
++	/* Primary plane FB_DAMAGE_CLIPS present and smaller than a mini-LED zone */
++	bool primary_subzone_damage;
++	u32 primary_damage_px;
+ 	/* Of the new CRTC state, and the mode the output scans out (dcp_crtc_phys_mode()) */
+ 	struct drm_display_mode mode;
+ 	struct drm_display_mode phys_mode;
+@@ -1576,6 +1579,9 @@ struct apple_dcp {
+ 	dma_addr_t v27_blm_pending_iova;
+ 	u32 v27_blm_pending_hz;
+ 	bool v27_blm_pending_valid;
++	bool v27_blm_pending_skip;
++	u32 v27_blm_skipped_area;
++	bool v27_blm_needs_full_settle;
+ 	struct dcp_surface v27_blm_surf;
+ 	struct dcp_rect v27_blm_src_rect;
+ 	struct dcp_rect v27_blm_dst_rect;
+diff --git a/drivers/gpu/drm/apple/iomfb.c b/drivers/gpu/drm/apple/iomfb.c
+index a5089afa1e..fa94534ff9 100644
+--- a/drivers/gpu/drm/apple/iomfb.c
++++ b/drivers/gpu/drm/apple/iomfb.c
+@@ -35,6 +35,7 @@
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_color_mgmt.h>
++#include <drm/drm_damage_helper.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_edid.h>
+ #include "dcp-sdr-edid.h"
+@@ -1934,6 +1935,84 @@ struct iomfb_v27_blm_refs {
+ 	struct drm_framebuffer *inflight;
+ };
+ 
++static bool dcp_rect_equal(const struct dcp_rect *a, const struct dcp_rect *b)
++{
++	return a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h;
++}
++
++bool iomfb_v27_damage_is_subzone(const struct drm_crtc_state *crtc_state,
++				 const struct drm_plane_state *old_state,
++				 const struct drm_plane_state *new_state,
++				 u32 *damage_px)
++{
++	struct drm_atomic_helper_damage_iter iter;
++	struct drm_rect clip;
++	u64 total_px = 0;
++	int src_w, src_h, dst_w, dst_h;
++
++	if (damage_px)
++		*damage_px = 0;
++
++	if (!new_state || !new_state->plane || !new_state->plane->dev ||
++	    !new_state->crtc || !new_state->fb || !new_state->visible ||
++	    !new_state->src_w || !new_state->src_h)
++		return false;
++	if (crtc_state && (crtc_state->color_mgmt_changed ||
++			   drm_atomic_crtc_needs_modeset(crtc_state)))
++		return false;
++	if (!old_state || old_state->crtc != new_state->crtc ||
++	    !old_state->visible || !old_state->fb)
++		return false;
++	if (old_state->fb->width != new_state->fb->width ||
++	    old_state->fb->height != new_state->fb->height ||
++	    old_state->fb->format != new_state->fb->format ||
++	    old_state->rotation != new_state->rotation ||
++	    old_state->alpha != new_state->alpha ||
++	    old_state->pixel_blend_mode != new_state->pixel_blend_mode ||
++	    old_state->color_encoding != new_state->color_encoding ||
++	    old_state->color_range != new_state->color_range ||
++	    old_state->src_x != new_state->src_x ||
++	    old_state->src_y != new_state->src_y ||
++	    old_state->src_w != new_state->src_w ||
++	    old_state->src_h != new_state->src_h ||
++	    !drm_rect_equals(&new_state->src, &old_state->src) ||
++	    !drm_rect_equals(&new_state->dst, &old_state->dst))
++		return false;
++	if (new_state->ignore_damage_clips ||
++	    !drm_plane_get_damage_clips_count(new_state) ||
++	    !drm_plane_get_damage_clips(new_state))
++		return false;
++
++	if (!new_state->fb->width || !new_state->fb->height)
++		return false;
++
++	src_w = drm_rect_width(&new_state->src) >> 16;
++	src_h = drm_rect_height(&new_state->src) >> 16;
++	dst_w = drm_rect_width(&new_state->dst);
++	dst_h = drm_rect_height(&new_state->dst);
++	if (src_w > 0 && src_h > 0 && (dst_w > src_w || dst_h > src_h))
++		return false;
++
++	drm_atomic_helper_damage_iter_init(&iter, old_state, new_state);
++	if (iter.full_update)
++		return false;
++	drm_atomic_for_each_plane_damage(&iter, &clip) {
++		u64 w = (s64)clip.x2 - clip.x1;
++		u64 h = (s64)clip.y2 - clip.y1;
++
++		if (w > DCP_V27_BLM_SUBZONE_CLIP_MAX_W ||
++		    h > DCP_V27_BLM_SUBZONE_CLIP_MAX_H)
++			return false;
++		total_px += w * h;
++		if (total_px > DCP_V27_BLM_SUBZONE_DAMAGE_PX)
++			return false;
++	}
++
++	if (damage_px)
++		*damage_px = total_px;
++	return true;
++}
++
+ static void iomfb_v27_blm_detach_locked(struct apple_dcp *dcp,
+ 					struct iomfb_v27_blm_refs *refs)
+ {
+@@ -1946,6 +2025,7 @@ static void iomfb_v27_blm_detach_locked(struct apple_dcp *dcp,
+ 	dcp->v27_blm_pending_iova = 0;
+ 	dcp->v27_blm_iova = 0;
+ 	dcp->v27_blm_pending_valid = false;
++	dcp->v27_blm_pending_skip = false;
+ 	dcp->v27_blm_valid = false;
+ 	dcp->v27_blm_rem = 0;
+ }
+@@ -1966,14 +2046,16 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
+ 			      const struct dcp_surface *surf,
+ 			      const struct dcp_rect *src_rect,
+ 			      const struct dcp_rect *dst_rect,
+-			      u32 refresh_hz, bool valid)
++			      u32 refresh_hz, bool valid, bool skip_settle,
++			      u32 damage_px)
+ {
+ 	struct iomfb_v27_blm_refs refs = {};
+ 	unsigned long flags;
+-	bool armed;
++	bool armed, was_edr, keep_converged;
+ 
+ 	if (!dcp_v27_blm_settle_supported(dcp))
+ 		return;
++	was_edr = READ_ONCE(dcp->v27_blm_edr);
+ 	/* A frame presented with EDR off may be settled again. */
+ 	if (!dcp->output_edr && !dcp->edr_hm)
+ 		WRITE_ONCE(dcp->v27_blm_edr, false);
+@@ -1983,6 +2065,19 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
+ 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+ 	dcp->v27_idle_gen++;
+ 	dcp->v27_idle_closed = false;
++	keep_converged = armed && skip_settle && !was_edr &&
++			 !READ_ONCE(dcp->v27_blm_edr) &&
++			 !dcp->v27_blm_needs_full_settle &&
++			 damage_px <= DCP_V27_BLM_SUBZONE_DAMAGE_PX &&
++			 dcp->v27_blm_skipped_area <=
++				DCP_V27_BLM_SUBZONE_DAMAGE_PX - damage_px &&
++			 ((dcp->v27_blm_valid && !dcp->v27_blm_rem &&
++			   dcp_rect_equal(&dcp->v27_blm_src_rect, src_rect) &&
++			   dcp_rect_equal(&dcp->v27_blm_dst_rect, dst_rect)) ||
++			  (dcp->v27_blm_pending_valid &&
++			   dcp->v27_blm_pending_skip &&
++			   dcp_rect_equal(&dcp->v27_blm_pending_src, src_rect) &&
++			   dcp_rect_equal(&dcp->v27_blm_pending_dst, dst_rect)));
+ 	iomfb_v27_blm_detach_locked(dcp, &refs);
+ 	if (armed) {
+ 		dcp->v27_blm_pending_fb = fb;
+@@ -1992,6 +2087,13 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
+ 		dcp->v27_blm_pending_dst = *dst_rect;
+ 		dcp->v27_blm_pending_hz = refresh_hz;
+ 		dcp->v27_blm_pending_valid = true;
++		dcp->v27_blm_pending_skip = keep_converged;
++		if (keep_converged)
++			dcp->v27_blm_skipped_area += damage_px;
++		else
++			dcp->v27_blm_skipped_area = 0;
++	} else {
++		dcp->v27_blm_skipped_area = 0;
+ 	}
+ 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+ 	iomfb_v27_blm_put_refs(&refs);
+@@ -2028,10 +2130,17 @@ void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp)
+ 		dcp->v27_blm_hz = dcp->v27_blm_pending_hz;
+ 		dcp->v27_blm_pending_valid = false;
+ 		dcp->v27_blm_valid = true;
+-		dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
+ 		dcp->v27_idle_gen++;
+-		dcp->v27_blm_deadline = jiffies + delay;
+-		iomfb_v27_schedule_work_locked(dcp, false);
++		if (dcp->v27_blm_pending_skip) {
++			dcp->v27_blm_pending_skip = false;
++			dcp->v27_blm_rem = 0;
++		} else {
++			dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
++			dcp->v27_blm_skipped_area = 0;
++			dcp->v27_blm_needs_full_settle = false;
++			dcp->v27_blm_deadline = jiffies + delay;
++			iomfb_v27_schedule_work_locked(dcp, false);
++		}
+ 	}
+ 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+ 	if (old_active)
+@@ -2066,6 +2175,7 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm)
+ 	dcp->v27_blm_pending_fb = NULL;
+ 	dcp->v27_blm_pending_iova = 0;
+ 	dcp->v27_blm_pending_valid = false;
++	dcp->v27_blm_pending_skip = false;
+ 	/*
+ 	 * A visible target change (brightness or CTM) alters the mini-LED zone
+ 	 * targets for the standing primary surface and must re-arm a full
+@@ -2079,6 +2189,8 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm)
+ 	if (rearm && dcp->v27_blm_valid && dcp->v27_blm_fb &&
+ 	    !READ_ONCE(dcp->v27_blm_edr)) {
+ 		dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
++		dcp->v27_blm_skipped_area = 0;
++		dcp->v27_blm_needs_full_settle = false;
+ 		dcp->v27_blm_deadline = jiffies + delay;
+ 	} else if (iomfb_v27_blm_armed_locked(dcp)) {
+ 		if (dcp->v27_blm_rem == DCP_V27_PCC_STABILITY_THRESHOLD)
+@@ -2093,11 +2205,40 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm)
+ 		drm_framebuffer_put(old_pending);
+ }
+ 
++void iomfb_v27_blm_mark_dirty(struct apple_dcp *dcp)
++{
++	unsigned long flags;
++
++	if (!dcp_v27_blm_settle_supported(dcp))
++		return;
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_pending_skip = false;
++	dcp->v27_blm_needs_full_settle = true;
++	dcp->v27_blm_skipped_area = 0;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++}
++
++static void iomfb_v27_blm_clear_pending_skip(struct apple_dcp *dcp)
++{
++	unsigned long flags;
++
++	if (!dcp_v27_blm_settle_supported(dcp))
++		return;
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	if (dcp->v27_blm_pending_skip) {
++		dcp->v27_blm_pending_skip = false;
++		dcp->v27_blm_skipped_area = 0;
++	}
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++}
++
+ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+ 			      const struct drm_display_mode *mode,
+ 			      const struct drm_display_mode *phys_mode,
+ 			      bool primary_only,
+ 			      bool color_mgmt_changed,
++			      bool primary_subzone_damage,
++			      u32 primary_damage_px,
+ 			      struct drm_framebuffer *primary_fb,
+ 			      const struct dcp_swap_submit_req_h17p *req)
+ {
+@@ -2134,10 +2275,12 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+ 						 &req->surf[0].base,
+ 						 &req->swap.src_rect[0],
+ 						 &req->swap.dst_rect[0],
+-						 0, false);
++						 0, false, false, 0);
+ 		} else if (req->swap.swap_enabled & BIT(0)) {
+ 			bool valid = !req->surf_null[0] && primary_fb &&
+ 				     req->surf_iova[0];
++			bool skip_settle = valid && !color_mgmt_changed &&
++					   primary_subzone_damage;
+ 
+ 			iomfb_v27_blm_on_present(dcp, primary_fb,
+ 						 req->surf_iova[0],
+@@ -2145,7 +2288,8 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+ 						 &req->swap.src_rect[0],
+ 						 &req->swap.dst_rect[0],
+ 						 drm_mode_vrefresh(mode),
+-						 valid);
++						 valid, skip_settle,
++						 skip_settle ? primary_damage_px : 0);
+ 		} else {
+ 			iomfb_v27_blm_kick(dcp, color_mgmt_changed);
+ 		}
+@@ -2160,6 +2304,8 @@ static void iomfb_v27_idle_invalidate_locked(struct apple_dcp *dcp,
+ 	dcp->v27_idle_gen++;
+ 	dcp->v27_idle_pending_valid = false;
+ 	dcp->v27_idle_template_valid = false;
++	dcp->v27_blm_skipped_area = 0;
++	dcp->v27_blm_needs_full_settle = false;
+ 	iomfb_v27_blm_detach_locked(dcp, refs);
+ }
+ 
+@@ -8210,7 +8356,7 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
+ 			   struct drm_atomic_commit *commit)
+ {
+ 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
+-	struct drm_plane_state *old_state, *new_state, *primary;
++	struct drm_plane_state *old_state, *new_state, *primary, *old_primary;
+ 	struct drm_framebuffer *fb;
+ 	struct drm_plane *plane;
+ 	bool detached = false;
+@@ -8247,9 +8393,14 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
+ 		in->iova[slot] = apple_state->iova;
+ 	}
+ 	primary = crtc->primary ? drm_atomic_get_new_plane_state(commit, crtc->primary) : NULL;
++	old_primary = crtc->primary ? drm_atomic_get_old_plane_state(commit, crtc->primary) : NULL;
+ 	in->primary_shown = primary && primary->crtc == crtc && primary->visible && primary->fb;
+ 	in->primary_only = crtc->primary &&
+ 			   !(crtc_state->plane_mask & ~drm_plane_mask(crtc->primary));
++	in->primary_subzone_damage =
++		in->primary_shown && in->primary_only &&
++		iomfb_v27_damage_is_subzone(crtc_state, old_primary, primary,
++					    &in->primary_damage_px);
+ 
+ 	drm_mode_copy(&in->mode, &crtc_state->mode);
+ 	drm_mode_copy(&in->phys_mode, dcp_crtc_phys_mode(crtc_state));
+@@ -9061,6 +9212,7 @@ bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
+ 		transaction->backlight_reserved = true;
+ 		*brightness_update = 1;
+ 		*brightness_nits = iomfb_nits_binary64_h17p(present.nits);
++		iomfb_v27_blm_clear_pending_skip(dcp);
+ 	}
+ 	dcp->edr_present_sdr = present.nits;
+ 	return true;
+@@ -9788,6 +9940,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
+ 	iomfb_reservation_drop_locked(atomic->resv);
+ 	atomic->resv = NULL;
+ 	if (!READ_ONCE(dcp->mode_state.valid) || !dcp->connector || !dcp->connector->connected) {
++		iomfb_v27_blm_mark_dirty(dcp);
+ 		iomfb_atomic_cursor(dcp, atomic, false);
+ 		schedule_work(&dcp->vblank_wq);
+ 		return;
+@@ -9800,6 +9953,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
+ 	}
+ 	atomic->scanout = iomfb_scanout_prepare_h17p(dcp, &atomic->input);
+ 	if (!atomic->scanout) {
++		iomfb_v27_blm_mark_dirty(dcp);
+ 		/* Only native26 admission refuses unexposed backing nonfatally. */
+ 		if (!dcp_is_ext26(dcp))
+ 			WRITE_ONCE(dcp->crashed, true);
+@@ -9869,6 +10023,8 @@ static void iomfb_atomic_release(struct iomfb_transaction *transaction)
+ 			apple_cursor_resync_later(&dcp->crtc->base);
+ 		}
+ 	}
++	if (!transaction->completed || !transaction->shown)
++		iomfb_v27_blm_mark_dirty(atomic->dcp);
+ 	iomfb_scanout_put_h17p(atomic->dcp, atomic->scanout);
+ 	iomfb_atomic_input_put(&atomic->input);
+ 	drm_atomic_commit_put(atomic->state);
+@@ -10158,6 +10314,7 @@ VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
+ 
+ 	if (READ_ONCE(dcp->iomfb.presentation_paused) ||
+ 	    READ_ONCE(dcp->iomfb.peer_paused)) {
++		iomfb_v27_blm_mark_dirty(dcp);
+ 		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
+ 		schedule_work(&dcp->vblank_wq);
+ 		return;
+@@ -10199,11 +10356,13 @@ VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
+ 	atomic->cursor_seq = 0;
+ 	iomfb_atomic_release(&atomic->transaction);
+ 	if (ret == -EAGAIN) {
++		iomfb_v27_blm_mark_dirty(dcp);
+ 		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
+ 		schedule_work(&dcp->vblank_wq);
+ 		return;
+ 	}
+ failed:
++	iomfb_v27_blm_mark_dirty(dcp);
+ 	iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
+ 	WRITE_ONCE(dcp->crashed, true);
+ 	schedule_work(&dcp->vblank_wq);
+@@ -10304,6 +10463,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+ 	 * flip without a swap; the restart re-commits the mode and the frame.
+ 	 */
+ 	if (dcp_hib_gated(dcp)) {
++		iomfb_v27_blm_mark_dirty(dcp);
+ 		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
+ 		schedule_work(&dcp->vblank_wq);
+ 		return;
+diff --git a/drivers/gpu/drm/apple/iomfb_template.c b/drivers/gpu/drm/apple/iomfb_template.c
+index d0e5af282e..0a95449b5e 100644
+--- a/drivers/gpu/drm/apple/iomfb_template.c
++++ b/drivers/gpu/drm/apple/iomfb_template.c
+@@ -5924,7 +5924,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
+ 
+ #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+ 	iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode, in->primary_only,
+-				 color_mgmt_changed, primary_fb, req);
++				 color_mgmt_changed, in->primary_subzone_damage,
++				 in->primary_damage_px, primary_fb, req);
+ #endif
+ 
+ #if DCP_FW_DESKTOP_26(DCP_FW_VER)
+diff --git a/drivers/gpu/drm/apple/iomfb_v27.h b/drivers/gpu/drm/apple/iomfb_v27.h
+index e1b723956f..a590d79c45 100644
+--- a/drivers/gpu/drm/apple/iomfb_v27.h
++++ b/drivers/gpu/drm/apple/iomfb_v27.h
+@@ -174,6 +174,9 @@ int iomfb_s2r_power_v27(struct apple_dcp *dcp, bool on, bool named_calls, bool o
+ #define DCP_V27_IDLE_STATE_OFF			0
+ #define DCP_V27_IDLE_STATE_ACTIVE		4
+ #define DCP_V27_IDLE_FENCE_REFRESH		6
++#define DCP_V27_BLM_SUBZONE_DAMAGE_PX		3072U
++#define DCP_V27_BLM_SUBZONE_CLIP_MAX_W		128U
++#define DCP_V27_BLM_SUBZONE_CLIP_MAX_H		64U
+ 
+ void iomfb_v27_idle_cache_work(struct work_struct *work);
+ void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp);
+@@ -190,6 +193,7 @@ struct drm_format_info;
+ struct drm_framebuffer;
+ struct drm_framebuffer_funcs;
+ struct drm_mode_fb_cmd2;
++struct drm_plane_state;
+ 
+ extern const struct drm_framebuffer_funcs apple_drm_client_fb_funcs;
+ 
+@@ -217,21 +221,29 @@ void iomfb_v27_idle_cache_on_present(struct apple_dcp *dcp,
+ void iomfb_v27_idle_cache_on_displayed(struct apple_dcp *dcp);
+ void iomfb_v27_idle_cache_invalidate(struct apple_dcp *dcp);
+ bool iomfb_v27_idle_cache_swap_complete(struct apple_dcp *dcp, u32 swap_id);
++bool iomfb_v27_damage_is_subzone(const struct drm_crtc_state *crtc_state,
++				 const struct drm_plane_state *old_state,
++				 const struct drm_plane_state *new_state,
++				 u32 *damage_px);
+ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
+ 			      struct drm_framebuffer *fb,
+ 			      dma_addr_t iova,
+ 			      const struct dcp_surface *surf,
+ 			      const struct dcp_rect *src_rect,
+ 			      const struct dcp_rect *dst_rect,
+-			      u32 refresh_hz, bool valid);
++			      u32 refresh_hz, bool valid, bool skip_settle,
++			      u32 damage_px);
+ void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp);
+ void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm);
+ void iomfb_v27_blm_rearm(struct apple_dcp *dcp);
++void iomfb_v27_blm_mark_dirty(struct apple_dcp *dcp);
+ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+ 			      const struct drm_display_mode *mode,
+ 			      const struct drm_display_mode *phys_mode,
+ 			      bool primary_only,
+ 			      bool color_mgmt_changed,
++			      bool primary_subzone_damage,
++			      u32 primary_damage_px,
+ 			      struct drm_framebuffer *primary_fb,
+ 			      const struct dcp_swap_submit_req_h17p *req);
+ void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root);
+diff --git a/drivers/gpu/drm/apple/iomfb_v27_test.c b/drivers/gpu/drm/apple/iomfb_v27_test.c
+index 89f6fd787a..df24591012 100644
+--- a/drivers/gpu/drm/apple/iomfb_v27_test.c
++++ b/drivers/gpu/drm/apple/iomfb_v27_test.c
+@@ -615,7 +615,8 @@ static void v27_replay_reset_test(struct kunit *test)
+ static void v27_blm_arm_frame(struct v27_idle_test *t, dma_addr_t iova)
+ {
+ 	iomfb_v27_blm_on_present(&t->dcp, &t->replay_fb, iova, &v27_test_surf,
+-				 &v27_test_rect, &v27_test_rect, 120, true);
++				 &v27_test_rect, &v27_test_rect, 120, true,
++				 false, 0);
+ 	iomfb_v27_blm_on_displayed(&t->dcp);
+ }
+ 
+@@ -3129,7 +3130,8 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+ 	req->surf_null[0] = 0;
+ 
+ 	/* Single primary plane arms both idle cache and BLM settle. */
+-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
++				 false, false, 0, fb, req);
+ 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
+ 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_pending_valid);
+ 	KUNIT_ASSERT_PTR_EQ(test, dcp->v27_blm_pending_fb, fb);
+@@ -3144,14 +3146,17 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+ 	 */
+ 	dcp->v27_blm_rem = 0;
+ 	req->swap.swap_enabled = 0;
+-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
++				 false, false, 0, fb, req);
+ 	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
+-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, true, fb, req);
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
++				 true, false, 0, fb, req);
+ 	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
+ 	req->swap.swap_enabled = BIT(0);
+ 
+ 	/* Multi-plane state (primary_only == false) disarms both idle cache and BLM settle. */
+-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false, false, fb, req);
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, false,
++				 false, false, 0, fb, req);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
+@@ -3160,14 +3165,16 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+ 	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+ 
+ 	/* Re-arm single-surface, then verify surf_null[2] == false disarms both. */
+-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
++				 false, false, 0, fb, req);
+ 	iomfb_v27_idle_cache_on_displayed(dcp);
+ 	iomfb_v27_blm_on_displayed(dcp);
+ 	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+ 	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
+ 
+ 	req->surf_null[2] = 0;
+-	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true, false, fb, req);
++	iomfb_v27_flush_idle_blm(dcp, &cs->mode, &cs->adjusted_mode, true,
++				 false, false, 0, fb, req);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+ 	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
+@@ -3176,6 +3183,401 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+ 	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
+ }
+ 
++static void v27_blm_subzone_fb2_free(struct kref *ref)
++{
++}
++
++static void v27_blm_set_damage_blob(struct kunit *test, struct drm_device *drm,
++				    struct drm_plane_state *ps,
++				    const struct drm_mode_rect *clips,
++				    size_t num_clips)
++{
++	struct drm_property_blob *blob = NULL;
++
++	if (ps->fb_damage_clips) {
++		drm_property_blob_put(ps->fb_damage_clips);
++		ps->fb_damage_clips = NULL;
++	}
++	if (clips) {
++		blob = drm_property_create_blob(drm,
++						num_clips * sizeof(*clips),
++						clips);
++		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, blob);
++		ps->fb_damage_clips = blob;
++	}
++}
++
++/*
++ * Sub-zone FB_DAMAGE_CLIPS (each clip <= 128x64 and total <= 3072 px) on an
++ * already-converged single-surface mini-LED frame must keep v27_blm_rem == 0
++ * (0 synthetic swaps) while refreshing v27_blm_fb, whereas full-width thin
++ * lines (> 128 px wide), cumulative tiny clips exceeding 3072 px, dropped/-EAGAIN
++ * commits, missing clips, large clips, multi-clip sums > 3072 px, color
++ * management changes, scrolling/src changes, and unconverged BLM states must
++ * run the full 9-swap settle.
++ */
++static void v27_blm_subzone_damage_skip_test(struct kunit *test)
++{
++	struct v27_idle_test *t = v27_replay_test_setup(test, false, false, false);
++	struct apple_dcp *dcp = &t->dcp;
++	struct drm_plane *plane;
++	struct dcp_swap_submit_req_h17p *req;
++	struct drm_framebuffer *fb2;
++	struct drm_crtc_state cs = {};
++	struct drm_plane_state old_ps = {}, new_ps = {};
++	const struct drm_format_info *fmt = drm_format_info(DRM_FORMAT_XRGB8888);
++	const struct drm_mode_rect caret_clip[] = {
++		{ .x1 = 100, .y1 = 200, .x2 = 102, .y2 = 220 },
++	};
++	const struct drm_mode_rect widget_clip[] = {
++		{ .x1 = 2400, .y1 = 4, .x2 = 2500, .y2 = 24 },
++	};
++	const struct drm_mode_rect full_width_line_clip[] = {
++		{ .x1 = 0, .y1 = 400, .x2 = 2560, .y2 = 404 },
++	};
++	const struct drm_mode_rect wide_129_clip[] = {
++		{ .x1 = 0, .y1 = 0, .x2 = 129, .y2 = 1 },
++	};
++	const struct drm_mode_rect tall_65_clip[] = {
++		{ .x1 = 0, .y1 = 0, .x2 = 1, .y2 = 65 },
++	};
++	const struct drm_mode_rect exact_3072_clip[] = {
++		{ .x1 = 0, .y1 = 0, .x2 = 128, .y2 = 24 },
++	};
++	const struct drm_mode_rect step_512_clip[] = {
++		{ .x1 = 10, .y1 = 10, .x2 = 42, .y2 = 26 },
++	};
++	const struct drm_mode_rect popup_clip[] = {
++		{ .x1 = 100, .y1 = 100, .x2 = 300, .y2 = 300 },
++	};
++	const struct drm_mode_rect multi_over_clips[] = {
++		{ .x1 = 0, .y1 = 0, .x2 = 32, .y2 = 32 },
++		{ .x1 = 100, .y1 = 0, .x2 = 132, .y2 = 32 },
++		{ .x1 = 200, .y1 = 0, .x2 = 232, .y2 = 32 },
++		{ .x1 = 300, .y1 = 0, .x2 = 301, .y2 = 1 },
++	};
++	const struct drm_mode_rect clamped_small_clip[] = {
++		{ .x1 = -100, .y1 = -100, .x2 = 10, .y2 = 10 },
++	};
++	const struct drm_mode_rect huge_clip[] = {
++		{ .x1 = 0, .y1 = 0, .x2 = INT_MAX, .y2 = INT_MAX },
++	};
++	struct drm_property *damage_prop;
++	unsigned long flags;
++	u64 prop_val = 0;
++	u32 damage_px;
++	unsigned int i;
++	bool subzone;
++
++	KUNIT_ASSERT_NOT_NULL(test, fmt);
++	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
++	fb2 = kunit_kzalloc(test, sizeof(*fb2), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, req);
++	KUNIT_ASSERT_NOT_NULL(test, fb2);
++
++	dcp->hw.v27_idle_cache = false;
++	plane = apple_plane_init(&t->drm, 1U, 0, true, true, false, false,
++				 DRM_PLANE_TYPE_PRIMARY, false, true, false,
++				 false);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, plane);
++	damage_prop = t->drm.mode_config.prop_fb_damage_clips;
++	KUNIT_ASSERT_NOT_NULL(test, damage_prop);
++	KUNIT_EXPECT_EQ(test,
++			drm_object_property_get_default_value(&plane->base,
++							      damage_prop,
++							      &prop_val),
++			0);
++	KUNIT_EXPECT_EQ(test, prop_val, 0ULL);
++
++	t->replay_fb.width = 2560;
++	t->replay_fb.height = 1664;
++	t->replay_fb.format = fmt;
++	kref_init(&fb2->base.refcount);
++	fb2->base.free_cb = v27_blm_subzone_fb2_free;
++	fb2->width = 2560;
++	fb2->height = 1664;
++	fb2->format = fmt;
++
++	cs.mode.hdisplay = 2560;
++	cs.mode.vdisplay = 1664;
++	cs.mode.htotal = 2560;
++	cs.mode.vtotal = 1664;
++	cs.mode.clock = 511180;
++	cs.adjusted_mode = cs.mode;
++
++	old_ps.plane = plane;
++	old_ps.crtc = &t->crtc.base;
++	old_ps.fb = &t->replay_fb;
++	old_ps.visible = true;
++	old_ps.src_w = 2560 << 16;
++	old_ps.src_h = 1664 << 16;
++	old_ps.src = DRM_RECT_INIT(0, 0, 2560 << 16, 1664 << 16);
++	old_ps.dst = DRM_RECT_INIT(0, 0, 2560, 1664);
++
++	new_ps = old_ps;
++	new_ps.fb = fb2;
++
++	req->surf[0].base = v27_test_surf;
++	req->swap.src_rect[0] = v27_test_rect;
++	req->swap.dst_rect[0] = v27_test_rect;
++	req->swap.swap_enabled = BIT(0);
++	req->surf_iova[0] = 0x200000;
++	memset(req->surf_null, 1, sizeof(req->surf_null));
++	req->surf_null[0] = 0;
++
++	/* Seed an already-converged BLM frame on replay_fb. */
++	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
++				 false, false, 0, &t->replay_fb, req);
++	iomfb_v27_blm_on_displayed(dcp);
++	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_valid);
++	KUNIT_ASSERT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
++	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_rem = 0;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++
++	/* (a) 2x20 px caret on converged BLM: rem stays 0, 0 synthetic swaps. */
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, caret_clip,
++				ARRAY_SIZE(caret_clip));
++	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
++	KUNIT_EXPECT_TRUE(test, subzone);
++	KUNIT_EXPECT_EQ(test, damage_px, 40U);
++	req->surf_iova[0] = 0x210000;
++	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
++				 false, subzone, damage_px, fb2, req);
++	iomfb_v27_blm_on_displayed(dcp);
++	KUNIT_EXPECT_TRUE(test, dcp->v27_blm_valid);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_skipped_area, 40U);
++	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_blm_fb, fb2);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_iova, (dma_addr_t)0x210000);
++	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->v27_idle_cache_work));
++	v27_idle_test_trigger_worker(dcp);
++	flush_work(&dcp->iomfb.work);
++	flush_work(&t->ack_work);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 0ULL);
++	KUNIT_EXPECT_FALSE(test, t->saw_swap_submit);
++
++	/* Subsequent brightness kick still re-arms full 9-swap settle and resets area. */
++	iomfb_v27_blm_kick(dcp, true);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_skipped_area, 0U);
++	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_rem = 0;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++
++	/* Caret frame carrying a pending brightness update must still run full settle. */
++	{
++		struct iomfb_transaction bl_tx = {};
++		u64 bl_nits = 0;
++		u8 bl_update = 0;
++
++		dcp->brightness.maximum = 500;
++		dcp->backlight.state.ready = true;
++		dcp->backlight.state.level = 250;
++		dcp->backlight.state.target = 250;
++		dcp->backlight.state.actual = 200;
++		dcp->backlight.state.dirty = true;
++		dcp->iomfb.active = &bl_tx;
++
++		iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
++					 false, subzone, damage_px, fb2, req);
++		KUNIT_EXPECT_TRUE(test, dcp->v27_blm_pending_skip);
++		mutex_lock(&dcp->iomfb.lock);
++		KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req,
++								  &bl_update,
++								  &bl_nits));
++		mutex_unlock(&dcp->iomfb.lock);
++		KUNIT_EXPECT_EQ(test, bl_update, (u8)1);
++		KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_skip);
++		KUNIT_EXPECT_EQ(test, dcp->v27_blm_skipped_area, 0U);
++		iomfb_v27_blm_on_displayed(dcp);
++		KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem,
++				DCP_V27_PCC_STABILITY_THRESHOLD);
++		KUNIT_ASSERT_TRUE(test,
++				  dcp_backlight_complete(dcp,
++							 bl_tx.backlight.sequence,
++							 true));
++		dcp->iomfb.active = NULL;
++		dcp->backlight.state.ready = false;
++		dcp->brightness.maximum = 0;
++		cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
++		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++		dcp->v27_blm_rem = 0;
++		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	}
++
++	/* Shape & boundary checks: <= 128x64 and <= 3072 px; > 128 px wide rejected. */
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, widget_clip,
++				ARRAY_SIZE(widget_clip));
++	KUNIT_EXPECT_TRUE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
++							    &damage_px));
++	KUNIT_EXPECT_EQ(test, damage_px, 2000U);
++
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, exact_3072_clip,
++				ARRAY_SIZE(exact_3072_clip));
++	KUNIT_EXPECT_TRUE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
++							    &damage_px));
++	KUNIT_EXPECT_EQ(test, damage_px, DCP_V27_BLM_SUBZONE_DAMAGE_PX);
++
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, full_width_line_clip,
++				ARRAY_SIZE(full_width_line_clip));
++	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
++							     &damage_px));
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, wide_129_clip,
++				ARRAY_SIZE(wide_129_clip));
++	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
++							     &damage_px));
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, tall_65_clip,
++				ARRAY_SIZE(tall_65_clip));
++	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
++							     &damage_px));
++
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, clamped_small_clip,
++				ARRAY_SIZE(clamped_small_clip));
++	KUNIT_EXPECT_TRUE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
++							    &damage_px));
++	KUNIT_EXPECT_EQ(test, damage_px, 100U);
++
++	/* Huge overflow-hazard clip clamps to FB bounds and triggers full settle. */
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, huge_clip,
++				ARRAY_SIZE(huge_clip));
++	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
++							     &damage_px));
++
++	/* Viewport scroll with tiny clip must trigger full settle. */
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, caret_clip,
++				ARRAY_SIZE(caret_clip));
++	new_ps.src_y = 1 << 16;
++	new_ps.src = DRM_RECT_INIT(0, 1 << 16, 2560 << 16, 1665 << 16);
++	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
++							     &damage_px));
++	new_ps.src_y = 0;
++	new_ps.src = old_ps.src;
++
++	/* Cumulative tiny clips: 6 x 512 px (3072 px) stays skipped, 7th forces full settle. */
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, step_512_clip,
++				ARRAY_SIZE(step_512_clip));
++	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
++	KUNIT_ASSERT_TRUE(test, subzone);
++	KUNIT_ASSERT_EQ(test, damage_px, 512U);
++	for (i = 1; i <= 6; i++) {
++		iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
++					 false, subzone, damage_px, fb2, req);
++		iomfb_v27_blm_on_displayed(dcp);
++		KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, 0U);
++		KUNIT_EXPECT_EQ(test, dcp->v27_blm_skipped_area, i * 512U);
++	}
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, caret_clip,
++				ARRAY_SIZE(caret_clip));
++	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
++	KUNIT_ASSERT_TRUE(test, subzone);
++	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
++				 false, subzone, damage_px, fb2, req);
++	iomfb_v27_blm_on_displayed(dcp);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_skipped_area, 0U);
++	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_rem = 0;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++
++	/* Dropped/-EAGAIN primary commit forces full settle on the next tiny clip. */
++	WRITE_ONCE(dcp->iomfb.presentation_paused, true);
++	iomfb_queue_atomic(dcp, &t->crtc.base, NULL, 0, false);
++	WRITE_ONCE(dcp->iomfb.presentation_paused, false);
++	flush_work(&dcp->vblank_wq);
++	KUNIT_EXPECT_TRUE(test, dcp->v27_blm_needs_full_settle);
++	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
++				 false, subzone, damage_px, fb2, req);
++	iomfb_v27_blm_on_displayed(dcp);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
++	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_needs_full_settle);
++	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_rem = 0;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++
++	/* (b) Missing fb_damage_clips arms full 9-swap settle. */
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, NULL, 0);
++	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
++	KUNIT_EXPECT_FALSE(test, subzone);
++	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
++				 false, subzone, damage_px, &t->replay_fb, req);
++	iomfb_v27_blm_on_displayed(dcp);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
++	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_rem = 0;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++
++	/* (c) Large 200x200 popup arms full 9-swap settle. */
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, popup_clip,
++				ARRAY_SIZE(popup_clip));
++	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
++	KUNIT_EXPECT_FALSE(test, subzone);
++	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
++				 false, subzone, damage_px, fb2, req);
++	iomfb_v27_blm_on_displayed(dcp);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
++	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_rem = 0;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++
++	/* (d) Multiple small clips summing to 3073 px (> 3072) arms full 9-swap settle. */
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, multi_over_clips,
++				ARRAY_SIZE(multi_over_clips));
++	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
++	KUNIT_EXPECT_FALSE(test, subzone);
++	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
++				 false, subzone, damage_px, &t->replay_fb, req);
++	iomfb_v27_blm_on_displayed(dcp);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
++	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_rem = 0;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++
++	/* (e) color_mgmt_changed == true with tiny clip arms full 9-swap settle. */
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, caret_clip,
++				ARRAY_SIZE(caret_clip));
++	cs.color_mgmt_changed = true;
++	KUNIT_EXPECT_FALSE(test, iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps,
++							     &damage_px));
++	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
++				 true, true, 40, fb2, req);
++	iomfb_v27_blm_on_displayed(dcp);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
++	cs.color_mgmt_changed = false;
++	cancel_delayed_work_sync(&dcp->v27_idle_cache_work);
++
++	/* (f) Unconverged v27_blm_rem == 3 with tiny clip continues settling. */
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_rem = 3;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	subzone = iomfb_v27_damage_is_subzone(&cs, &old_ps, &new_ps, &damage_px);
++	KUNIT_ASSERT_TRUE(test, subzone);
++	iomfb_v27_flush_idle_blm(dcp, &cs.mode, &cs.adjusted_mode, true,
++				 false, subzone, damage_px, &t->replay_fb, req);
++	iomfb_v27_blm_on_displayed(dcp);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD);
++	v27_replay_drive_submit(t);
++	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
++	dcp->v27_blm_next = jiffies + 60 * HZ;
++	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
++	KUNIT_EXPECT_TRUE(test,
++			  iomfb_v27_idle_cache_swap_complete(dcp, V27_IDLE_TEST_SWAP_ID));
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_swaps, 1ULL);
++	KUNIT_EXPECT_EQ(test, dcp->v27_blm_rem, DCP_V27_PCC_STABILITY_THRESHOLD - 1);
++
++	v27_blm_set_damage_blob(test, &t->drm, &new_ps, NULL, 0);
++	iomfb_v27_idle_cache_cancel(dcp);
++	drm_framebuffer_put(&t->replay_fb);
++	KUNIT_EXPECT_EQ(test, t->replay_freed, 1U);
++}
++
+ static void v27_idle_cache_disable_prc_gating_test(struct kunit *test)
+ {
+ 	const struct dcp_method_entry *m272 = iomfb_v27_methods("27.2.0");
+@@ -3963,6 +4365,7 @@ static struct kunit_case v27_cases[] = {
+ 	KUNIT_CASE(v27_present_matrix_restores_cached_ctm_test),
+ 	KUNIT_CASE(v27_apply_backlight_test),
+ 	KUNIT_CASE(v27_multi_surface_idle_blm_disarm_test),
++	KUNIT_CASE(v27_blm_subzone_damage_skip_test),
+ 	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),
+ 	KUNIT_CASE(v27_prc_cal_parse_test),
+ 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
+diff --git a/drivers/gpu/drm/apple/plane.c b/drivers/gpu/drm/apple/plane.c
+index a59ea4b740..a5c016e8f5 100644
+--- a/drivers/gpu/drm/apple/plane.c
++++ b/drivers/gpu/drm/apple/plane.c
+@@ -2807,10 +2807,12 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
+ 					  DRM_COLOR_YCBCR_BT709,
+ 					  DRM_COLOR_YCBCR_LIMITED_RANGE);
+ 
+-	if (type == DRM_PLANE_TYPE_PRIMARY)
++	if (type == DRM_PLANE_TYPE_PRIMARY) {
++		drm_plane_enable_fb_damage_clips(&plane->base);
+ 		drm_plane_helper_add(&plane->base, &apple_primary_plane_helper_funcs);
+-	else
++	} else {
+ 		drm_plane_helper_add(&plane->base, &apple_plane_helper_funcs);
++	}
+ 
+ 	plane->iomfb_surf = iomfb_surf;
+ 
+diff --git a/tools/asahi/dcpext26-queue-tests.py b/tools/asahi/dcpext26-queue-tests.py
+index d1562fcf8d..d5b9a6e0a8 100644
+--- a/tools/asahi/dcpext26-queue-tests.py
++++ b/tools/asahi/dcpext26-queue-tests.py
+@@ -106,6 +106,7 @@ static bool dcp_backlight_pending(struct apple_dcp *d){return false;}
+ static unsigned dcp_backlight_retry_delay(struct apple_dcp *d){return 0;}
+ static int iomfb_enqueue_opaque_x(struct apple_dcp *d){return 0;}
+ static void dcp_v27_maybe_schedule_prc_cal_load(struct apple_dcp *d){}
++static void iomfb_v27_blm_mark_dirty(struct apple_dcp *d){}
+ static unsigned flushed;
+ static void iomfb_flush_h17p(struct apple_dcp *d,struct drm_crtc *c,struct drm_atomic_commit *s){assert(d->iomfb.next_scanout);flushed++;d->present_state_h17p.pending=true;}
+ #define iomfb_flush_v27 iomfb_flush_h17p

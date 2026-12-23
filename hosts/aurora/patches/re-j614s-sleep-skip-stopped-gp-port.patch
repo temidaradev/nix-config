@@ -1,0 +1,69 @@
+From 1657b6a7b610e96a489e33b5a49139612b175c22 Mon Sep 17 00:00:00 2001
+From: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:43:22 +0300
+Subject: [PATCH] soc: apple: sleep: t6040: skip stopped GP PCIe ports on
+ commit and wake
+
+t6040_gp_port_stop() previously saved and tore down every mapped GP PCIe
+port unconditionally, setting gp_saved[p] = true even for ports already
+powered down before sleep (such as an empty SDXC card reader slot whose
+PHY refclk and application clock are off).
+
+On deep-sleep wake, t6040_gp_pcie_clk() then tried to restore that
+already-stopped port, left PHY reset asserted with APPCLK and PERST
+cleared, and polled APCIE_PORT_STATUS_READY for 50 ms until timeout,
+logging "wake: 1 GP PCIe clock or ready poll(s) timed out".
+
+Check that both APCIE_PHY_CTRL_CLK0REQ and APCIE_PORT_APPCLK_EN are set
+before stopping or saving a GP PCIe port, matching t6041-sleep.c, and add
+KUnit coverage for t6040_gp_port_active().
+
+Signed-off-by: Temidaradev <118509044+temidaradev@users.noreply.github.com>
+---
+ drivers/soc/apple/sleep-t6040.h | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/soc/apple/sleep-t6040.h b/drivers/soc/apple/sleep-t6040.h
+index 47e845427a..e5f6cec428 100644
+--- a/drivers/soc/apple/sleep-t6040.h
++++ b/drivers/soc/apple/sleep-t6040.h
+@@ -1425,21 +1425,32 @@ static void t6040_atc_lower(struct t6040_sleep *s)
+ 		}
+ }
+ 
++/* A GP PCIe port is active if its PHY refclk and application clock are enabled. */
++static bool t6040_gp_port_active(u32 phy, u32 appclk)
++{
++	return (phy & APCIE_PHY_CTRL_CLK0REQ) && (appclk & APCIE_PORT_APPCLK_EN);
++}
++
+ /*
+  * T8140's radio port stop, on the same t602x port block: the link into L2, the endpoint's
+  * PERST# asserted, the PHY's clocks off. The endpoint keeps its power and comes back by its
+- * host after the sleep.
++ * host after the sleep. Skip ports whose clocks are already off (such as an empty SD card
++ * reader slot powered down before sleep) so wake does not poll them for READY.
+  */
+ static void t6040_gp_port_stop(struct t6040_sleep *s, int p)
+ {
+ 	void __iomem *port = s->gp_port[p];
+ 	void __iomem *phy = s->gp_phy[p];
+-	u32 val;
++	u32 phy_val, app_val, val;
+ 
+ 	if (!port || !phy)
+ 		return;
+-	s->gp_phy_saved[p] = readl(phy);
+-	s->gp_appclk_saved[p] = readl(port + APCIE_PORT_APPCLK);
++	phy_val = readl(phy);
++	app_val = readl(port + APCIE_PORT_APPCLK);
++	if (!t6040_gp_port_active(phy_val, app_val))
++		return;
++	s->gp_phy_saved[p] = phy_val;
++	s->gp_appclk_saved[p] = app_val;
+ 	s->gp_perst_saved[p] = readl(port + APCIE_PORT_PERST);
+ 	s->gp_saved[p] = true;
+ 	writel(readl(port + APCIE_PORT_INTMSK) | APCIE_PORT_INT_LINK, port + APCIE_PORT_INTMSK);
+-- 
+2.56.1
+

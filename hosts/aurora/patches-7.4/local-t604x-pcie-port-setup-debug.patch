@@ -1,0 +1,108 @@
+diff --git a/drivers/pci/controller/pcie-apple.c b/drivers/pci/controller/pcie-apple.c
+index 095e83b..a1fe6e5 100644
+--- a/drivers/pci/controller/pcie-apple.c
++++ b/drivers/pci/controller/pcie-apple.c
+@@ -7321,6 +7321,32 @@ static void apple_pcie_t8132_port_limits(struct apple_pcie_port *port)
+ 	rmw_clear(NEO_DBI_RO_WR_EN, dbi + NEO_DBI_RO_WR);
+ }
+ 
++/* Local debug only, not for upstream: the port's setup as it reads right now. */
++static void apple_pcie_l12_dump(struct apple_pcie_port *port, const char *when)
++{
++	static const u16 rc[] = {
++		0x078, 0x07c, 0x080, 0x09c, 0x0a0, 0x154, 0x188, 0x1b0, 0x1b4, 0x1b8, 0x70c,
++		0x710, 0x80c, 0x890, 0x8a8, 0x8bc, 0x8c4, 0xb40, 0xb44, 0xb80, 0xb90,
++	};
++	static const u16 words[] = {
++		0x080, 0x084, 0x088, 0x130, 0x13c, 0x140, 0x144, 0x148, 0x21c, 0x800, 0x804,
++		0x808, 0x82c, 0x834, 0x83c,
++	};
++	void __iomem *dbi = apple_pcie_t8132_dbi(port);
++	char buf[320];
++	int n = 0;
++
++	for (unsigned int i = 0; i < ARRAY_SIZE(rc); i++)
++		n += scnprintf(buf + n, sizeof(buf) - n, " %x=%08x", rc[i], readl(dbi + rc[i]));
++	dev_info(port->pcie->dev, "L12DBG %pOF %s rc:%s\n", port->np, when, buf);
++	n = 0;
++	for (unsigned int i = 0; i < ARRAY_SIZE(words); i++)
++		n += scnprintf(buf + n, sizeof(buf) - n, " %x=%08x", words[i],
++			       apple_pcie_port_readl(port, words[i]));
++	dev_info(port->pcie->dev, "L12DBG %pOF %s port:%s lane=%08x\n", port->np, when, buf,
++		 port->phy ? readl(port->phy + PHY_LANE_CFG) : 0);
++}
++
+ /*
+  * A sleep takes the root port's setup with the complex's power, and the host's own save
+  * covers none of it. Keep what the loader left while it is still there. A port without
+@@ -7349,6 +7375,7 @@ static void apple_pcie_s2r_keep_rc_setup(struct apple_pcie_port *port)
+ 	port->saved_link_width = FIELD_GET(NEO_DBI_LINK_WIDTH,
+ 					   readl(dbi + NEO_DBI_WIDTH_SPEED_CONTROL));
+ 	port->saved_rc_valid = true;
++	apple_pcie_l12_dump(port, "boot");
+ }
+ 
+ static bool apple_pcie_table_holds(void __iomem *regs, const struct apple_tunable *table)
+@@ -7378,6 +7405,7 @@ static int apple_pcie_s2r_restore_rc(struct apple_pcie_port *port)
+ 		return ret;
+ 	if (readl(dbi) == U32_MAX)
+ 		return -ENODEV;
++	apple_pcie_l12_dump(port, "wake");
+ 	apple_pcie_t8132_port_limits(port);
+ 	/*
+ 	 * The Gen3 table can't be read back here: the Gen4 one has switched the registers
+@@ -12290,6 +12318,8 @@ static int apple_pcie_hib_port_start(struct apple_pcie *pcie, struct apple_pcie_
+ 	if (pcie->hw->s2r_rc_setup) {
+ 		int ret = apple_pcie_s2r_restore_rc(port);
+ 
++		if (!ret || ret == -EIO)
++			apple_pcie_l12_dump(port, "restored");
+ 		if (ret && ret != -ENOENT)
+ 			dev_warn(pcie->dev, "S2R: %pOF root port setup not back: %pe\n",
+ 				 port->np, ERR_PTR(ret));
+diff --git a/drivers/soc/apple/sleep-t6040.h b/drivers/soc/apple/sleep-t6040.h
+index 1bb0447..f2daccf 100644
+--- a/drivers/soc/apple/sleep-t6040.h
++++ b/drivers/soc/apple/sleep-t6040.h
+@@ -358,6 +358,9 @@ struct t6040_sleep {
+ 	u32 gp_phy_saved[T6040_GP_PORTS], gp_appclk_saved[T6040_GP_PORTS];
+ 	u32 gp_perst_saved[T6040_GP_PORTS];
+ 	u32 gp_words_saved[T6040_GP_PORTS][ARRAY_SIZE(t6040_gp_port_words)];
++	/* Local debug only: the words as the wake found them, before they are written back */
++	u32 gp_words_found[T6040_GP_PORTS][ARRAY_SIZE(t6040_gp_port_words)];
++	u32 gp_appclk_found[T6040_GP_PORTS];
+ 	bool gp_saved[T6040_GP_PORTS];
+ 	unsigned int gp_clk_timeouts;
+ 	unsigned int aop_ps_timeouts;
+@@ -1606,8 +1609,11 @@ static void t6040_gp_pcie_clk(struct t6040_sleep *s)
+ 		}
+ 		writel(readl(phy) | (cfg & (APCIE_PORT_PHY_EN0 | APCIE_PORT_PHY_EN1)), phy);
+ 		writel(readl(phy) | (cfg & APCIE_PORT_PHY_LINK), phy);
+-		writel((readl(port + APCIE_PORT_APPCLK) & ~appclk) | (app & appclk),
++		s->gp_appclk_found[i] = readl(port + APCIE_PORT_APPCLK);
++		writel((s->gp_appclk_found[i] & ~appclk) | (app & appclk),
+ 		       port + APCIE_PORT_APPCLK);
++		for (int w = 0; w < ARRAY_SIZE(t6040_gp_port_words); w++)
++			s->gp_words_found[i][w] = readl(port + t6040_gp_port_words[w]);
+ 		/* The port's setup, while its core is still in reset, as at boot. */
+ 		for (int w = 0; w < ARRAY_SIZE(t6040_gp_port_words); w++)
+ 			writel(s->gp_words_saved[i][w], port + t6040_gp_port_words[w]);
+@@ -2279,6 +2285,18 @@ static void t6040_sleep_undo_regs(struct apple_sleep *c)
+ 	if (s->pcie_ans_on_ret)
+ 		dev_warn(s->dev, "wake: the storage PCIe raise failed after step %u: %d\n",
+ 			 s->apcie_wake_step, s->pcie_ans_on_ret);
++	for (int p = 0; p < T6040_GP_PORTS; p++) {
++		char buf[128];
++		int n = 0;
++
++		if (!s->gp_saved[p] || !s->gp_port[p] || !s->gp_phy[p])
++			continue;
++		for (int w = 0; w < ARRAY_SIZE(t6040_gp_port_words); w++)
++			n += scnprintf(buf + n, sizeof(buf) - n, " %x=%08x",
++				       t6040_gp_port_words[w], s->gp_words_found[p][w]);
++		dev_info(s->dev, "L12DBG /pcie@1cb0000000/pci@%d,0 lost port:%s 800=%08x\n",
++			 p, buf, s->gp_appclk_found[p]);
++	}
+ 	if (s->gp_clk_timeouts)
+ 		dev_warn(s->dev, "wake: %u GP PCIe clock or ready poll(s) timed out\n",
+ 			 s->gp_clk_timeouts);

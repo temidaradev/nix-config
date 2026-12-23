@@ -1,0 +1,260 @@
+diff --git a/drivers/soc/apple/clpc-test.c b/drivers/soc/apple/clpc-test.c
+index 7ccd11557b..6f1b5d8d65 100644
+--- a/drivers/soc/apple/clpc-test.c
++++ b/drivers/soc/apple/clpc-test.c
+@@ -1254,6 +1254,120 @@ static void apple_clpc_floor_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, apple_clpc_floor(clpc, state), 0xf00u);
+ }
+ 
++static void apple_clpc_quartile_sustain_test(struct kunit *test)
++{
++	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
++	struct apple_clpc_hw hw_sustain1 = apple_clpc_hw_t6041;
++	struct apple_clpc_cluster p_cl = { .capacity_dmips = 1024 };
++	struct apple_clpc_cluster e_cl = { .capacity_dmips = 668 };
++
++	KUNIT_ASSERT_NOT_NULL(test, clpc);
++	clpc->hw = &apple_clpc_hw_t6041;
++	clpc->max_capacity_dmips = 1024;
++
++	/* q = 1 (25-49%, upper boundary 49) requires 3 consecutive busy samples. */
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 49);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 49);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 2u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 49);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 3u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 2u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 1u);
++
++	/* Idle sample resets the streak. */
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 49);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 0u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
++
++	/* q = 2 (50-74%) rejects a single-sample spike and resets on idle. */
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 50);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 50);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 0u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
++
++	/* Repeated isolated q = 2 spikes (even at 74%) never lift the floor. */
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 74);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 74);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 0u);
++
++	/* Two consecutive busy samples in q = 2 lift to DCS 4 / SOC 2. */
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 50);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 74);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 2u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 4u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 2u);
++
++	/* Idle resets before verifying instant q = 3 lift. */
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 74);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 0u);
++
++	/* q = 3 (>= 75%) still lifts immediately on the first busy sample. */
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 75);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 5u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 3u);
++
++	/* Ramping from q = 1 to q = 2 lifts on the second consecutive busy sample. */
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 75);
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 40);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 2u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 4u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 2u);
++
++	/* Low-power profile keeps the full 3-sample sustain in q = 2 and q = 3. */
++	WRITE_ONCE(clpc->low_power, true);
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT - 1, 60);
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 2u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 0u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 0u);
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 3u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 4u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 2u);
++	WRITE_ONCE(clpc->low_power, false);
++
++	/* True E-cluster keeps the full 3-sample sustain in q = 2. */
++	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 60);
++	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 60);
++	KUNIT_EXPECT_EQ(test, e_cl.streak, 2u);
++	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 0u);
++	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 0u);
++	apple_clpc_cluster_step(clpc, &e_cl, APPLE_CLPC_BUSY_PCT, 60);
++	KUNIT_EXPECT_EQ(test, e_cl.streak, 3u);
++	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_DCS], 3u);
++	KUNIT_EXPECT_EQ(test, e_cl.request[APPLE_CLPC_SOC], 1u);
++
++	/* A SoC with hw->sustain < 2 is never raised above hw->sustain. */
++	hw_sustain1.sustain = 1;
++	clpc->hw = &hw_sustain1;
++	p_cl.streak = 0;
++	apple_clpc_cluster_step(clpc, &p_cl, APPLE_CLPC_BUSY_PCT, 60);
++	KUNIT_EXPECT_EQ(test, p_cl.streak, 1u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_DCS], 4u);
++	KUNIT_EXPECT_EQ(test, p_cl.request[APPLE_CLPC_SOC], 2u);
++}
++
+ static void apple_clpc_profile_step_busy_test(struct kunit *test)
+ {
+ 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+@@ -2883,6 +2997,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
+ 	KUNIT_CASE(apple_clpc_steps_first_test),
+ 	KUNIT_CASE(apple_clpc_vote_test),
+ 	KUNIT_CASE(apple_clpc_floor_test),
++	KUNIT_CASE(apple_clpc_quartile_sustain_test),
+ 	KUNIT_CASE(apple_clpc_profile_step_busy_test),
+ 	KUNIT_CASE(apple_clpc_gpu_busy_clear_test),
+ 	KUNIT_CASE(apple_clpc_t6050_gpu_fabric_test),
+diff --git a/drivers/soc/apple/clpc.c b/drivers/soc/apple/clpc.c
+index e988a613b3..00c10b054c 100644
+--- a/drivers/soc/apple/clpc.c
++++ b/drivers/soc/apple/clpc.c
+@@ -166,7 +166,10 @@ enum apple_clpc_rail {
+  * @rail: PMC rail of the DCS and of the fabric
+  * @sustain: consecutive busy samples before a cluster in the lower half of
+  *	its range, or in the low-power profile, requests a state; 0 or 1 for
+- *	the first. A cluster in the upper half asks on its first busy sample.
++ *	the first. Outside the low-power profile, a cluster not covered by
++ *	@e_cluster_max_capacity asks after two consecutive busy samples in the
++ *	third quartile (50-74%) and on its first busy sample in the top quartile
++ *	(75-100%).
+  * @map: state of each rail for a busy cluster below 25, 50, 75 and 100
+  *	percent of its maximum frequency
+  * @e_cluster_max_capacity: opt-in upper bound on DT capacity-dmips-mhz for
+@@ -1224,14 +1227,18 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
+ 	q = min_t(unsigned int, level / (100 / APPLE_CLPC_LEVELS),
+ 		  APPLE_CLPC_LEVELS - 1);
+ 	/*
+-	 * cpufreq takes a P-cluster to the upper half of its range for a burst,
+-	 * not for background wakeups: such a cluster asks on its first busy
+-	 * sample. Lower clocks, low-capacity E-clusters, and the low-power
+-	 * profile keep the sustain streak.
++	 * cpufreq takes a P-cluster to the top quartile of its range for a
++	 * heavy burst, not for background wakeups: such a cluster asks on its
++	 * first busy sample. The third quartile (50-74%) still sees brief
++	 * mid-clock wakes that would otherwise hold the rails for HOLD_MS, so
++	 * require two consecutive busy samples (8 ms) there. Lower clocks,
++	 * low-capacity E-clusters, and the low-power profile keep the full
++	 * sustain streak.
+ 	 */
+ 	if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power)) {
+ 		if (!low_cap)
+-			sustain = min(sustain, 1U);
++			sustain = min(sustain,
++				      q == APPLE_CLPC_LEVELS - 1 ? 1U : 2U);
+ 	}
+ 	if (busy < APPLE_CLPC_BUSY_PCT)
+ 		cl->streak = 0;
+@@ -4815,7 +4822,8 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
+  * A cluster below half of its range requests only after three busy samples
+  * in a row (12 ms). At idle a single busy sample raised the floor about 60 %
+  * of the time, from short bursts of background work; three in a row bring
+- * that to about 11 %. A cluster in the upper half asks on its first sample.
++ * that to about 11 %. A P-cluster asks after two busy samples in the third
++ * quartile and on its first in the top quartile.
+  * GPU demand bypasses the CPU streak and uses the board DT busy-share memory
+  * states where present, or the qualified DCS 5 / fabric 2 states otherwise,
+  * until publication/in-flight demand ends and HOLD_MS expires. GFX supplier
+@@ -4989,9 +4997,10 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
+  * T6050 (M5 Pro/Max): DCS states 0-6 on rail 0, fabric states 0-3 on rail 1.
+  * The boot loader enables no agent on either rail, so without this floor
+  * the DRAM controller and the fabric stay at state 0: CPU memcpy caps at
+- * about 34 GB/s on the M5 Pro. A busy cluster in the upper half of its range
+- * asks for DCS 5 and fabric 2 on its first busy sample; the lower half needs
+- * three in a row (12 ms), as on T6040. macOS's CLPC votes from memory stalls instead, which
++ * about 34 GB/s on the M5 Pro. A busy cluster asks for DCS 5 and fabric 2 on
++ * its first busy sample in the top quartile and after two in a row (8 ms) in
++ * the third quartile; the lower half needs three in a row (12 ms), as on
++ * T6040. macOS's CLPC votes from memory stalls instead, which
+  * this driver doesn't see (J714sAP, 26A428: no vote for one CPU-bound thread,
+  * DCS 6 and fabric 2 for memcpy); DCS 5 and fabric 2 keep pointer chasing at
+  * 110 ns against 300 ns at state 0. Without a DT GPU busy-share ladder, the
+diff --git a/tools/asahi/clpc-gpu-demand-tests.py b/tools/asahi/clpc-gpu-demand-tests.py
+index 27a64a013e..e68c51df04 100644
+--- a/tools/asahi/clpc-gpu-demand-tests.py
++++ b/tools/asahi/clpc-gpu-demand-tests.py
+@@ -834,7 +834,7 @@ static void check_t8152_sustain(void) {
+  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
+  apple_clpc_cluster_step(&c, &cl, 80, 25);
+  assert(cl.request[APPLE_CLPC_DCS] == 4 && cl.request[APPLE_CLPC_SOC] == 2);
+- /* Upper-half burst outside low-power lifts on the first busy sample. */
++ /* Top-quartile burst outside low-power lifts on the first busy sample. */
+  cl.streak = 0;
+  apple_clpc_cluster_step(&c, &cl, 80, 75);
+  assert(cl.request[APPLE_CLPC_DCS] == 7 && cl.request[APPLE_CLPC_SOC] == 4);
+@@ -1141,7 +1141,7 @@ static void check_t8140_sustain(void) {
+  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
+  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
+  apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 2);
+- /* Upper-half burst outside low-power lifts on the first busy sample. */
++ /* Top-quartile burst outside low-power lifts on the first busy sample. */
+  cl.streak = 0;
+  apple_clpc_cluster_step(&c, &cl, 80, 75); assert(cl.request[APPLE_CLPC_DCS] == 4);
+ }
+@@ -1232,7 +1232,7 @@ static void check_t6050_cold_wake(void) {
+  struct apple_clpc c;
+  u64 seeded;
+ 
+- // Upper half: the first sample after the kick asks.
++ // Top quartile (75-100%): the first sample after the kick asks.
+  cold_start(&c, 80, false);
+  apple_clpc_sample(&c);
+  assert(c.clusters[0].busy == 100 && c.clusters[0].streak == 1);
+@@ -1241,6 +1241,21 @@ static void check_t6050_cold_wake(void) {
+  seeded = cold_wall[0]; atomic_set(&c.idle_armed, APPLE_CLPC_IDLE_WOKEN + 0);
+  apple_clpc_seed_wake(&c); assert(cold_wall[0] == seeded);
+ 
++ // Third quartile (50-74%): a single 4 ms spike stays suppressed (while
++ // staying sampled on time) and lifts on the second consecutive busy sample.
++ cold_start(&c, 60, false);
++ apple_clpc_sample(&c);
++ assert(c.clusters[0].busy == 100 && c.clusters[0].streak == 1 && published == 0 && !queued_idle);
++ cold_busy_sample(&c);
++ assert(published == 0x25 && c.clusters[0].streak == 2 && c.last_reason == 1);
++ // A single q=2 spike followed by quiet resets without lifting.
++ cold_start(&c, 60, false);
++ apple_clpc_sample(&c);
++ assert(c.clusters[0].streak == 1 && published == 0 && !queued_idle);
++ fake_wall[0] += 4000; fake_idle[0] += 4000; fake_wall[1] += 4000; fake_idle[1] += 4000;
++ jiffies += 4; apple_clpc_sample(&c);
++ assert(published == 0 && c.clusters[0].streak == 0 && queued_idle);
++
+  // Lower half: three busy samples, each queued on time while the cluster ramps.
+  cold_start(&c, 20, false);
+  apple_clpc_sample(&c);
+@@ -1495,6 +1510,9 @@ int main(void) {
+                                                'if (q >= APPLE_CLPC_LEVELS / 2)')),
+             ('lift-never', code.replace('if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))',
+                                         'if (false)')),
++            ('q2-lifts-on-first-sample', code.replace('q == APPLE_CLPC_LEVELS - 1 ? 1U : 2U', '1U')),
++            ('q2-needs-full-sustain', code.replace('if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))',
++                                                   'if (q == APPLE_CLPC_LEVELS - 1 && !READ_ONCE(clpc->low_power))')),
+             ('t8140-no-sustain', code.replace('\t.sustain = 3,\n\t.gpu_demand = true,', '\t.gpu_demand = true,')),
+             ('t8152-no-sustain', code.replace('\t.sustain = 3,\n\t.gpu_input = true,\n\t.idle_on_time = true,\n\t/*',
+                                               '\t.gpu_input = true,\n\t.idle_on_time = true,\n\t/*')),

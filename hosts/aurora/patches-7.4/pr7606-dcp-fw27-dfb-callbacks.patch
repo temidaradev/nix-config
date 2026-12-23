@@ -1,0 +1,124 @@
+diff --git a/drivers/gpu/drm/apple/iomfb-dfb.h b/drivers/gpu/drm/apple/iomfb-dfb.h
+index 8175cb2d3c..1f3689c449 100644
+--- a/drivers/gpu/drm/apple/iomfb-dfb.h
++++ b/drivers/gpu/drm/apple/iomfb-dfb.h
+@@ -119,4 +119,14 @@ static inline int apple_dcp_dfb_allocation(u32 width, u32 height, u32 format,
+ 	*allocation = size;
+ 	return 0;
+ }
++
++/*
++ * Firmware 27's default-framebuffer registration call returns a 1-byte
++ * boolean in byte 0 (bit 0 set on success, clear on failure) inside its
++ * 4-byte output slot; bytes 1..3 are untouched padding.
++ */
++static inline bool apple_dcp_dfb_register_ok(const void *reply)
++{
++	return reply && (*(const u8 *)reply & 1);
++}
+ #endif
+diff --git a/drivers/gpu/drm/apple/iomfb_template.c b/drivers/gpu/drm/apple/iomfb_template.c
+index 499e0e09d4..3e16838b05 100644
+--- a/drivers/gpu/drm/apple/iomfb_template.c
++++ b/drivers/gpu/drm/apple/iomfb_template.c
+@@ -1486,7 +1486,7 @@ static void complete_dfb_surface(struct apple_dcp *dcp, void *out, void *cookie)
+ #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+ 	struct dcp_channel *ch = &dcp->ch_cb;
+ 
+-	*(u8 *)ch->output[ch->depth - 1] = out && !get_unaligned_le32(out);
++	*(u8 *)ch->output[ch->depth - 1] = apple_dcp_dfb_register_ok(out);
+ 	dcp_ack(dcp, DCP_CONTEXT_CB);
+ #else
+ 	dcp_ack_dfb_surface(dcp);
+diff --git a/drivers/gpu/drm/apple/iomfb_v27.c b/drivers/gpu/drm/apple/iomfb_v27.c
+index 43d21f8076..c0b3034a62 100644
+--- a/drivers/gpu/drm/apple/iomfb_v27.c
++++ b/drivers/gpu/drm/apple/iomfb_v27.c
+@@ -1143,11 +1143,14 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
+ 	[590] = trampoline_nop,
+ 
+ 	[592] = trampoline_nop,
++	/* 8-byte HDCP encryption-status notification, no reply. */
++	[593] = trampoline_nop,
+ 	[594] = trampoline_swap_complete,
+ 	[596] = trampoline_swap_complete_intent_gated,
+ 	[597] = trampoline_abort_swap_ap_gated,
+ 	[598] = trampoline_enable_backlight_message_ap_gated,
+ 	[599] = trampoline_nop,
++	[600] = trampoline_nop,
+ 	[601] = trampoline_false,
+ 	[602] = trampoline_false,
+ 	[603] = trampoline_nop,
+@@ -1238,11 +1241,13 @@ static const struct {
+ 	[589] = { 0xe4, 0xe0 },
+ 	[590] = { 0x14, 0x0 },
+ 	[592] = { 0x0, 0x0 },
++	[593] = { 0x8, 0x0 },
+ 	[594] = { 0x730, 0x0 },
+ 	[596] = { 0x14, 0x0 },
+ 	[597] = { 0x4, 0x0 },
+ 	[598] = { 0x4, 0x0 },
+ 	[599] = { 0x4, 0x0 },
++	[600] = { 0x4, 0x0 },
+ 	[601] = { 0x0, 0x4 },
+ 	[602] = { 0x0, 0x4 },
+ 	[603] = { 0x0, 0x0 },
+diff --git a/drivers/gpu/drm/apple/iomfb_v27_test.c b/drivers/gpu/drm/apple/iomfb_v27_test.c
+index bca1bd7f24..a223f93101 100644
+--- a/drivers/gpu/drm/apple/iomfb_v27_test.c
++++ b/drivers/gpu/drm/apple/iomfb_v27_test.c
+@@ -42,6 +42,7 @@
+ #include "dcp.h"
+ #include "dcp-internal.h"
+ #include "iomfb.h"
++#include "iomfb-dfb.h"
+ #include "iomfb_h17p.h"
+ #include "iomfb_internal.h"
+ #include "iomfb_v27.h"
+@@ -3408,6 +3409,37 @@ static void v27_overlay_over_xrgb_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false), 0);
+ }
+ 
++/*
++ * Firmware 27's default-framebuffer registration call stores a 1-byte boolean
++ * in byte 0 of its 4-byte reply and leaves bytes 1..3 untouched.
++ */
++static void v27_dfb_register_reply_test(struct kunit *test)
++{
++	static const u8 ok_clean[4] = { 0x01, 0x00, 0x00, 0x00 };
++	static const u8 ok_dirty_pad[4] = { 0x01, 0xaa, 0xaa, 0xaa };
++	static const u8 fail_clean[4] = { 0x00, 0x00, 0x00, 0x00 };
++	static const u8 fail_dirty_pad[4] = { 0x00, 0xaa, 0xaa, 0xaa };
++	static const u8 fail_bit1_only[4] = { 0x02, 0x00, 0x00, 0x00 };
++
++	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(NULL));
++	KUNIT_EXPECT_TRUE(test, apple_dcp_dfb_register_ok(ok_clean));
++	KUNIT_EXPECT_TRUE(test, apple_dcp_dfb_register_ok(ok_dirty_pad));
++	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(fail_clean));
++	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(fail_dirty_pad));
++	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(fail_bit1_only));
++}
++
++static void v27_notification_callbacks_test(struct kunit *test)
++{
++	/* D593: 8-byte HDCP encryption-status notification, 0-byte reply. */
++	KUNIT_EXPECT_TRUE(test, iomfb_v27_callback_size_valid(593, 0x8, 0x0));
++	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(593, 0x4, 0x0));
++
++	/* D600: 4-byte gated console-mode notification, 0-byte reply. */
++	KUNIT_EXPECT_TRUE(test, iomfb_v27_callback_size_valid(600, 0x4, 0x0));
++	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(600, 0x2, 0x0));
++}
++
+ static struct kunit_case v27_cases[] = {
+ 	KUNIT_CASE(v27_complete_table_admits_test),
+ 	KUNIT_CASE(v27_unusable_table_refuses_test),
+@@ -3457,6 +3489,8 @@ static struct kunit_case v27_cases[] = {
+ 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
+ 	KUNIT_CASE(v27_cursor_plane_opaque_x_test),
+ 	KUNIT_CASE(v27_overlay_over_xrgb_test),
++	KUNIT_CASE(v27_dfb_register_reply_test),
++	KUNIT_CASE(v27_notification_callbacks_test),
+ 	{}
+ };
+ 

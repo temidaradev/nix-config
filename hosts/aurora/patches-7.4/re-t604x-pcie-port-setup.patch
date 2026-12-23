@@ -1,0 +1,276 @@
+diff --git a/drivers/pci/controller/pcie-apple.c b/drivers/pci/controller/pcie-apple.c
+index 248d87cfbe..095e83b263 100644
+--- a/drivers/pci/controller/pcie-apple.c
++++ b/drivers/pci/controller/pcie-apple.c
+@@ -365,6 +365,8 @@ struct hw_info {
+ 	 */
+ 	bool s2r_noirq;
+ 	bool host_resumes_dart;
++	/* The root ports' setup is kept at probe and written again after a sleep */
++	bool s2r_rc_setup;
+ };
+ 
+ static const struct hw_info t8103_hw = {
+@@ -433,6 +435,7 @@ static const struct hw_info t6041_hw = {
+ 	.port_msimap		= PORT_T602X_MSIMAP,
+ 	.max_rid2sid		= 512,
+ 	.s2r_noirq		= true,
++	.s2r_rc_setup		= true,
+ };
+ 
+ /* T8132: the T602x layout, with ports set up again in the noirq resume after a deep sleep. */
+@@ -892,6 +895,8 @@ struct apple_pcie_port {
+ 	u32			saved_link_mode;
+ 	u32			saved_link_width;
+ 	u32			saved_lnkcap;
++	/* s2r_rc_setup: the three above and all sleep_tables are the loader's */
++	bool			saved_rc_valid;
+ 
+ 	/* A card reader port with a card-detect line (apple_pcie_sd_init()) */
+ 	struct gpio_desc	*card_detect;
+@@ -927,6 +932,7 @@ static int apple_pcie_managed_admit(struct apple_pcie_port *port);
+ static struct apple_pcie *apple_pcie_lookup(struct device *dev);
+ static int apple_pcie_radio_check_cold(struct apple_pcie_port *port);
+ static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie);
++static void apple_pcie_s2r_keep_rc_setup(struct apple_pcie_port *port);
+ static void apple_pcie_pm_state_change(struct pci_host_bridge *bridge,
+ 				       struct pci_dev *pdev);
+ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
+@@ -4840,6 +4846,9 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
+ 			apple_pcie_parse_commit_pwren(port, np);
+ 			if (pcie->hw->pipe_rst)
+ 				apple_pcie_parse_hib_warm_reset(pcie, port, np);
++			/* Before the training below, whose retries reset the root port */
++			if (pcie->hw->s2r_rc_setup)
++				apple_pcie_s2r_keep_rc_setup(port);
+ 		}
+ 	}
+ 
+@@ -7061,36 +7070,27 @@ static int apple_pcie_t8132_get_dart(struct apple_pcie_port *port)
+ 	return ret;
+ }
+ 
+-static int apple_pcie_t8132_port_alloc_sleep(struct platform_device *pdev,
+-					     struct apple_pcie_port *port)
++/* The loader's tables for this very port, where it published them. */
++static int apple_pcie_port_parse_tables(struct platform_device *pdev,
++					struct apple_pcie_port *port)
+ {
+ 	static const char *const tables[] = {
+ 		"apple,tunable-port", "apple,tunable-rc",
+ 		"apple,tunable-rc-gen3", "apple,tunable-rc-gen4",
+ 	};
+-	struct device *dev = &pdev->dev;
+ 	char name[16];
+ 
+-	if (!port->saved_msimap) {
+-		port->saved_msimap = devm_kcalloc(dev, port->pcie->nvecs,
+-						  sizeof(*port->saved_msimap),
+-						  GFP_KERNEL);
+-		if (!port->saved_msimap)
+-			return -ENOMEM;
+-	}
+-
+ 	snprintf(name, sizeof(name), "port%d", port->idx);
+ 	for (unsigned int i = 0; i < ARRAY_SIZE(tables); i++) {
+ 		struct apple_tunable *table;
+ 		struct resource *res;
+ 
+-		/* The loader's, from the ADT's entry for this very port. */
+ 		if (port->sleep_tables[i] || !of_property_present(port->np, tables[i]))
+ 			continue;
+ 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, i ? "config" : name);
+ 		if (!res)
+ 			return -ENODEV;
+-		table = devm_apple_tunable_parse(dev, port->np, tables[i], res);
++		table = devm_apple_tunable_parse(&pdev->dev, port->np, tables[i], res);
+ 		if (IS_ERR(table))
+ 			return PTR_ERR(table);
+ 		port->sleep_tables[i] = table;
+@@ -7098,6 +7098,19 @@ static int apple_pcie_t8132_port_alloc_sleep(struct platform_device *pdev,
+ 	return 0;
+ }
+ 
++static int apple_pcie_t8132_port_alloc_sleep(struct platform_device *pdev,
++					     struct apple_pcie_port *port)
++{
++	if (!port->saved_msimap) {
++		port->saved_msimap = devm_kcalloc(&pdev->dev, port->pcie->nvecs,
++						  sizeof(*port->saved_msimap),
++						  GFP_KERNEL);
++		if (!port->saved_msimap)
++			return -ENOMEM;
++	}
++	return apple_pcie_port_parse_tables(pdev, port);
++}
++
+ /* What one port's recovery needs. Nothing outside the port's own data changes yet. */
+ static int apple_pcie_t8132_port_prepare(struct platform_device *pdev,
+ 					 struct apple_pcie_port *port)
+@@ -7308,6 +7321,77 @@ static void apple_pcie_t8132_port_limits(struct apple_pcie_port *port)
+ 	rmw_clear(NEO_DBI_RO_WR_EN, dbi + NEO_DBI_RO_WR);
+ }
+ 
++/*
++ * A sleep takes the root port's setup with the complex's power, and the host's own save
++ * covers none of it. Keep what the loader left while it is still there. A port without
++ * all four tables has nothing to set it up from and stays as the sleep leaves it.
++ */
++static void apple_pcie_s2r_keep_rc_setup(struct apple_pcie_port *port)
++{
++	void __iomem *dbi = apple_pcie_t8132_dbi(port);
++	struct device *dev = port->pcie->dev;
++	int ret;
++
++	ret = apple_pcie_port_parse_tables(to_platform_device(dev), port);
++	if (ret) {
++		dev_warn(dev, "%pOF: unusable setup tables: %pe\n", port->np, ERR_PTR(ret));
++		return;
++	}
++	for (unsigned int i = 0; i < ARRAY_SIZE(port->sleep_tables); i++)
++		if (!port->sleep_tables[i])
++			return;
++	port->saved_lnkcap = readl(dbi + NEO_DBI_CAP_LNKCAP);
++	if (port->saved_lnkcap == U32_MAX || !(port->saved_lnkcap & PCI_EXP_LNKCAP_SLS) ||
++	    !(port->saved_lnkcap & PCI_EXP_LNKCAP_MLW))
++		return;
++	port->saved_link_mode = FIELD_GET(NEO_DBI_PORT_LINK_MODE,
++					  readl(dbi + NEO_DBI_PORT_LINK_CONTROL));
++	port->saved_link_width = FIELD_GET(NEO_DBI_LINK_WIDTH,
++					   readl(dbi + NEO_DBI_WIDTH_SPEED_CONTROL));
++	port->saved_rc_valid = true;
++}
++
++static bool apple_pcie_table_holds(void __iomem *regs, const struct apple_tunable *table)
++{
++	for (size_t i = 0; i < table->sz; i++)
++		if ((readl(regs + table->values[i].offset) & table->values[i].mask) !=
++		    table->values[i].value)
++			return false;
++	return true;
++}
++
++/*
++ * Set the root port up as the loader left it. The port's core has to be out of reset and
++ * its link not started. -ENOENT for a port without a kept setup.
++ */
++static int apple_pcie_s2r_restore_rc(struct apple_pcie_port *port)
++{
++	void __iomem *dbi = apple_pcie_t8132_dbi(port);
++	u32 val;
++	int ret;
++
++	if (!port->saved_rc_valid)
++		return -ENOENT;
++	ret = readl_relaxed_poll_timeout(port->base + PORT_LINKSTS, val,
++					 !(val & PORT_LINKSTS_BUSY), 100, NEO_RC_POLL_US);
++	if (ret)
++		return ret;
++	if (readl(dbi) == U32_MAX)
++		return -ENODEV;
++	apple_pcie_t8132_port_limits(port);
++	/*
++	 * The Gen3 table can't be read back here: the Gen4 one has switched the registers
++	 * they share to its own copy.
++	 */
++	if (((readl(dbi + NEO_DBI_CAP_LNKCAP) ^ port->saved_lnkcap) &
++	     (PCI_EXP_LNKCAP_SLS | PCI_EXP_LNKCAP_MLW)) ||
++	    (readl(dbi + NEO_DBI_RO_WR) & NEO_DBI_RO_WR_EN) ||
++	    !apple_pcie_table_holds(dbi, port->sleep_tables[1]) ||
++	    !apple_pcie_table_holds(dbi, port->sleep_tables[3]))
++		return -EIO;
++	return 0;
++}
++
+ static void apple_pcie_t8132_port_routes(struct apple_pcie_port *port)
+ {
+ 	struct apple_pcie *pcie = port->pcie;
+@@ -12202,6 +12286,14 @@ static int apple_pcie_hib_port_start(struct apple_pcie *pcie, struct apple_pcie_
+ 		if (ret)
+ 			return ret;
+ 	}
++	/* The link comes up without its setup too, as on hosts that keep none. */
++	if (pcie->hw->s2r_rc_setup) {
++		int ret = apple_pcie_s2r_restore_rc(port);
++
++		if (ret && ret != -ENOENT)
++			dev_warn(pcie->dev, "S2R: %pOF root port setup not back: %pe\n",
++				 port->np, ERR_PTR(ret));
++	}
+ 	dev_dbg(pcie->dev, "S2R: %pOF pre-ltssm status=%#x link=%#x appclk=%#x perst=%#x phy=%#x\n",
+ 		port->np, apple_pcie_port_readl(port, PORT_STATUS),
+ 		apple_pcie_port_readl(port, PORT_LINKSTS),
+diff --git a/drivers/soc/apple/sleep-t6040.h b/drivers/soc/apple/sleep-t6040.h
+index 4d42fcf63e..1bb0447d54 100644
+--- a/drivers/soc/apple/sleep-t6040.h
++++ b/drivers/soc/apple/sleep-t6040.h
+@@ -11,6 +11,8 @@
+ #define APCIE_PORT_STATUS	0x804
+ #define APCIE_PORT_STATUS_READY	BIT(0)
+ #define APCIE_PORT_PERST_OFF	BIT(0)
++/* Set with the rest of the port's setup by the boot loader; its function is not known. */
++#define APCIE_PORT_APPCLK_SETUP	BIT(20)
+ 
+ #define PS_STRIDE		8
+ #define PS_MAX_PER_GROUP	16
+@@ -231,6 +233,14 @@ enum {
+ #define T6040_WDT_SIZE		(WDT_WD2_CTL + sizeof(u32))
+ #define T6040_GP_PORTS		4	/* the GP PCIe host's port0 .. port3 */
+ 
++/*
++ * The words of a GP port's setup that only the boot loader writes, in the order T8122's
++ * wake restores them. What each of them does is not known.
++ */
++static const u16 t6040_gp_port_words[] = {
++	0x130, 0x13c, 0x144, 0x808, 0x834, 0x83c, 0x140,
++};
++
+ struct t6040_sleep_group {
+ 	const char *name;
+ 	struct regmap *regmap;
+@@ -347,6 +357,7 @@ struct t6040_sleep {
+ 	u32 apcie_wake_step;
+ 	u32 gp_phy_saved[T6040_GP_PORTS], gp_appclk_saved[T6040_GP_PORTS];
+ 	u32 gp_perst_saved[T6040_GP_PORTS];
++	u32 gp_words_saved[T6040_GP_PORTS][ARRAY_SIZE(t6040_gp_port_words)];
+ 	bool gp_saved[T6040_GP_PORTS];
+ 	unsigned int gp_clk_timeouts;
+ 	unsigned int aop_ps_timeouts;
+@@ -1464,6 +1475,8 @@ static void t6040_gp_port_stop(struct t6040_sleep *s, int p)
+ 	s->gp_phy_saved[p] = phy_val;
+ 	s->gp_appclk_saved[p] = app_val;
+ 	s->gp_perst_saved[p] = readl(port + APCIE_PORT_PERST);
++	for (int w = 0; w < ARRAY_SIZE(t6040_gp_port_words); w++)
++		s->gp_words_saved[p][w] = readl(port + t6040_gp_port_words[w]);
+ 	s->gp_saved[p] = true;
+ 	writel(readl(port + APCIE_PORT_INTMSK) | APCIE_PORT_INT_LINK, port + APCIE_PORT_INTMSK);
+ 	writel(APCIE_PORT_INT_LINK, port + APCIE_PORT_INTSTAT);
+@@ -1556,13 +1569,14 @@ static void t6040_apcie_gp_lower(struct t6040_sleep *s)
+  * The GP PCIe host's ports (J616s: Wi-Fi/BT, SD): the boot loader set their clocks up, and
+  * nobody does after a sleep. Without them the DART in port 0's block faults in its noirq
+  * resume. t6040_gp_port_stop() backwards, short of the link: the lane reference clocks
+- * requested and acknowledged, the PHY's enables and the port's application clock as saved,
+- * the controller's PERST register as saved, then the port's ready bit polled. The link
+- * itself stays down for the host driver.
++ * requested and acknowledged, the PHY's enables, the port's application clock and its setup
++ * words as saved, the controller's PERST register as saved, then the port's ready bit
++ * polled. The link itself stays down for the host driver.
+  */
+ static void t6040_gp_pcie_clk(struct t6040_sleep *s)
+ {
+-	const u32 appclk = APCIE_PORT_APPCLK_EN | APCIE_PORT_APPCLK_CGDIS;
++	const u32 appclk = APCIE_PORT_APPCLK_EN | APCIE_PORT_APPCLK_CGDIS |
++			   APCIE_PORT_APPCLK_SETUP;
+ 	unsigned int timeouts = 0;
+ 	u32 val;
+ 	int i;
+@@ -1594,6 +1608,9 @@ static void t6040_gp_pcie_clk(struct t6040_sleep *s)
+ 		writel(readl(phy) | (cfg & APCIE_PORT_PHY_LINK), phy);
+ 		writel((readl(port + APCIE_PORT_APPCLK) & ~appclk) | (app & appclk),
+ 		       port + APCIE_PORT_APPCLK);
++		/* The port's setup, while its core is still in reset, as at boot. */
++		for (int w = 0; w < ARRAY_SIZE(t6040_gp_port_words); w++)
++			writel(s->gp_words_saved[i][w], port + t6040_gp_port_words[w]);
+ 		/*
+ 		 * The stop also wrote the controller's PERST register 0, and without it the
+ 		 * port does not report ready. Put it back as it was (the endpoint's PERST# pin

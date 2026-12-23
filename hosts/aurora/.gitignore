@@ -1,0 +1,8 @@
+/result
+/result-*
+.direnv/
+__pycache__/
+*.pyc
+
+# Panel calibration: carries the panel serial
+adcl.bin
