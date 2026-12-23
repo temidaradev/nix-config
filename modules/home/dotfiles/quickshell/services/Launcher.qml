@@ -21,6 +21,10 @@ Singleton {
     property bool notifOpen: false
     property bool tempOpen: false
     property bool sessionOpen: false
+    property bool overviewOpen: false
+    property bool switching: false       // the overview is acting as Alt+Tab
+    signal switchNext
+    signal switchCommit
     property real notifAnchorX: 0
     property real tempAnchorX: 0
     property real diskAnchorX: 0
@@ -38,9 +42,15 @@ Singleton {
 
     function closeAll() {
         open = false; controlOpen = false; mediaOpen = false; dashOpen = false; wallpaperOpen = false; sidebarOpen = false
-        diskOpen = false; notifOpen = false; tempOpen = false; sessionOpen = false; trayItem = null; menu = ""
+        diskOpen = false; notifOpen = false; tempOpen = false; sessionOpen = false; trayItem = null; menu = ""; closeOverview()
         screen = !_keyboard && pointerScreen ? pointerScreen : focusedScreen
         _keyboard = false
+    }
+    function closeOverview() { overviewOpen = false; switching = false }
+    function toggleOverview() { const o = !overviewOpen; closeAll(); overviewOpen = o }
+    function switcher() {
+        if (overviewOpen) { switchNext(); return }
+        closeAll(); switching = true; overviewOpen = true
     }
     function fromKeyboard() { _keyboard = true; return root }
 
@@ -74,6 +84,7 @@ Singleton {
         function hide(): void { root.hideControl() }
     }
     IpcHandler { target: "notifications"; function toggle(): void { root.fromKeyboard().toggleNotifs(root.notifAnchorX) } }
+    IpcHandler { target: "overview"; function toggle(): void { root.fromKeyboard().toggleOverview() } function next(): void { root.fromKeyboard().switcher() } }
     IpcHandler { target: "session"; function toggle(): void { root.fromKeyboard().toggleSession() } }
     IpcHandler {
         target: "sidebar"

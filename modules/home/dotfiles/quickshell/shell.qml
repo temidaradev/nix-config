@@ -31,6 +31,7 @@ ShellRoot {
     LazyLoader { active: Launcher.notifOpen; NotificationPanel { screen: Launcher.screen } }
     LazyLoader { active: Launcher.tempOpen; TempPopup { screen: Launcher.screen } }
     LazyLoader { active: Launcher.sidebarOpen; Sidebar { screen: Launcher.screen } }
+    LazyLoader { active: Launcher.overviewOpen && Niri.hyprland; Overview { screen: Launcher.screen } }
     LazyLoader { active: Launcher.sessionOpen; SessionMenu { screen: Launcher.screen } }
     LazyLoader { active: Launcher.trayItem !== null; TrayMenu { screen: Launcher.screen } }
     LazyLoader { active: Launcher.wallpaperOpen; WallpaperPicker { screen: Launcher.screen } }

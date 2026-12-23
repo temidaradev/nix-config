@@ -287,6 +287,44 @@ for i = 1, 9 do
 end
 
 hl.bind(mod .. " + TAB", hl.dsp.focus({ workspace = "previous" }))
+hl.bind(mod .. " + O", exec(qs .. "overview toggle"))
+
+-- Razer Basilisk thumb trigger, stored as F13 in the mouse (basilisk-thumb.py in the aurora config):
+-- hold it and move left / right for the previous / next workspace, click it for
+-- all windows. The pointer stays put while the trigger is down, and is only
+-- watched then. The MX Master does the same through logid (modules/nixos/hardware/mx-master).
+local thumb = nil
+local thumbWatch = nil     -- made on first use: a timer created while this file loads crashes Hyprland
+local function thumbStep()
+    if not thumb then return end
+    local now = hl.get_cursor_pos()
+    if not now then return end
+    local dx, dy = now.x - thumb.x, now.y - thumb.y
+    if math.abs(dx) < 0.01 and math.abs(dy) < 0.01 then return end
+    thumb.dx, thumb.dy = thumb.dx + dx, thumb.dy + dy
+    hl.dispatch(hl.dsp.cursor.move({ x = thumb.x, y = thumb.y }))
+    if thumb.done or math.abs(thumb.dx) < 90 or math.abs(thumb.dx) < math.abs(thumb.dy) then return end
+    thumb.done = true
+    hl.dispatch(hl.dsp.focus({ workspace = thumb.dx > 0 and "r+1" or "r-1" }))
+end
+hl.bind("code:191", function()
+    local at = hl.get_cursor_pos()
+    if not at then return end
+    thumb = { x = at.x, y = at.y, dx = 0, dy = 0, done = false }
+    if thumbWatch then
+        thumbWatch:set_enabled(true)
+    else
+        thumbWatch = hl.timer(thumbStep, { timeout = 4, type = "repeat" })
+    end
+end)
+hl.bind("code:191", function()
+    thumbStep()
+    if thumbWatch then thumbWatch:set_enabled(false) end
+    local click = thumb and not thumb.done and math.abs(thumb.dx) < 40 and math.abs(thumb.dy) < 40
+    thumb = nil
+    if not click then return end
+    hl.dispatch(exec(qs .. "overview toggle"))
+end, { release = true })
 
 local function columns()
     local ws = hl.get_active_workspace()
