@@ -12,5 +12,6 @@
     ./udev
     ./keyboard
     ./otd
+    ./mx-master
   ];
 }
