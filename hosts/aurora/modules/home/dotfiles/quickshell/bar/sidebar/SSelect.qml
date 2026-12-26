@@ -18,13 +18,13 @@ Item {
         currentIndex: Math.max(0, root.values.findIndex(v => String(v) === String(root.current)))
         onActivated: index => root.chosen(root.values[index])
         contentItem: Text { text: control.displayText; color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.smallSize - 1; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight; leftPadding: 10; rightPadding: 28 }
-        background: Plate { color: control.hovered ? Theme.ink(0x26) : Theme.ink(0x18); radius: Theme.r(10) }
+        background: Plate { color: control.hovered ? Theme.ink(0x26) : Theme.ink(0x18); radius: 10 }
         indicator: Text { x: control.width - width - 11; anchors.verticalCenter: parent.verticalCenter; text: "󰅀"; color: Theme.fgDim; font.family: Theme.iconFont; font.pointSize: Theme.smallSize }
         popup: Popup {
             y: control.height; width: control.width
             implicitHeight: Math.min(280, contentItem.implicitHeight + 8)
             padding: 4
-            background: Plate { color: Theme.bg2; stroke: Theme.cardBorder; strokeWidth: 1; radius: Theme.r(14) }
+            background: Plate { color: Theme.bg2; stroke: Theme.cardBorder; strokeWidth: 1; radius: 14 }
             contentItem: ListView {
                 clip: true; implicitHeight: contentHeight; model: control.popup.visible ? control.delegateModel : null
                 currentIndex: control.highlightedIndex; ScrollBar.vertical: ScrollBar {}
@@ -35,7 +35,7 @@ Item {
             required property var modelData
             width: control.width; height: 34
             contentItem: Text { text: String(modelData); color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.smallSize - 1; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter }
-            background: Rectangle { radius: Theme.r(10); color: parent.hovered ? Theme.ink(0x30) : "transparent" }
+            background: Rectangle { radius: 10; color: parent.hovered ? Theme.ink(0x30) : "transparent" }
         }
     }
 }

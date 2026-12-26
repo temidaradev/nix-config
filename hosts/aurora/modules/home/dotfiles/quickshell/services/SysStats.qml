@@ -37,7 +37,7 @@ Singleton {
 
     readonly property bool watched: Launcher.dashOpen || Launcher.notchOpen || (Launcher.sidebarOpen && ["system", "network"].includes(Launcher.sidebarTab)) || Launcher.tempOpen || Launcher.diskOpen || ["cpu", "memory", "network", "system"].indexOf(Launcher.menu) >= 0
     readonly property bool sampling: !Lock.locked && !Idle.screensOff
-    readonly property int interval: Power.eco ? (watched ? 2000 : 10000) : (watched ? 1000 : 3000)
+    readonly property int interval: Power.frugal ? (watched ? 2000 : 10000) : (watched ? 1000 : 3000)
 
     function fmtBytes(b, digits) {
         const d = digits === undefined ? 1 : digits
@@ -358,11 +358,13 @@ Singleton {
 
     Timer {
         interval: root.interval; repeat: true; triggeredOnStart: true
-        running: root.sampling
+        running: root.sampling && (root.watched || !Niri.fullscreen)     // nobody sees the bar behind a fullscreen app
         onTriggered: {
-            stat.reload(); mem.reload(); net.reload()
+            // the closed bar only shows network speed and temperature
+            net.reload()
             if (cpuTemp.path !== "") cpuTemp.reload()
             if (root.watched) {
+                stat.reload(); mem.reload()
                 loadavg.reload()
                 for (const r of [gpuTempR, nvmeTempR, gpuBusy, gpuUsedR, gpuFreqActR, gpuFreqCurR, gpuStatsR])
                     if (r.path !== "") r.reload()
@@ -409,13 +411,15 @@ Singleton {
             }
         }
     }
+    Timer { id: quick; interval: 250; onTriggered: stat.reload() }      // second sample, so CPU shows at once
     function refreshSlow() { df.running = true; up.reload() }
     Timer {
-        interval: root.watched ? 30000 : Power.eco ? 300000 : 60000
+        interval: root.watched ? 30000 : Power.frugal ? 300000 : 60000
         running: root.sampling; repeat: true; triggeredOnStart: true
         onTriggered: root.refreshSlow()
     }
     onWatchedChanged: if (watched) {
+        _total = 0; stat.reload(); mem.reload(); quick.restart()
         loadavg.reload()
         for (const r of [gpuTempR, nvmeTempR, gpuBusy, gpuUsedR, gpuFreqActR, gpuFreqCurR, gpuStatsR])
             if (r.path !== "") r.reload()

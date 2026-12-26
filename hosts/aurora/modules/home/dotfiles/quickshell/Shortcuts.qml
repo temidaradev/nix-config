@@ -11,6 +11,15 @@ Scope {
     Key { name: "control"; description: "Control center"; onPressed: Launcher.fromKeyboard().toggleControl() }
     Key { name: "sidebar"; description: "Sidebar"; onPressed: Launcher.fromKeyboard().toggleSidebar() }
     Key { name: "session"; description: "Session menu"; onPressed: Launcher.fromKeyboard().toggleSession() }
+    Key { name: "clipboard"; description: "Clipboard history"; onPressed: Launcher.fromKeyboard().openWith("/clip ") }
+    Key { name: "notifications"; description: "Notifications"; onPressed: Launcher.fromKeyboard().toggleNotifs(0) }
+    Key { name: "overview"; description: "All windows"; onPressed: Launcher.fromKeyboard().toggleOverview() }
+    Key { name: "switcher"; description: "Next window (Alt+Tab)"; onPressed: Launcher.fromKeyboard().switcher() }
+    Key {   // Alt let go: bound on release, which arrives as `released`
+        name: "switcher-commit"; description: "Switch to the selected window"
+        onPressed: if (Launcher.switching) Launcher.switchCommit()
+        onReleased: if (Launcher.switching) Launcher.switchCommit()
+    }
     Key { name: "lock"; description: "Lock the screen"; onPressed: Lock.lock() }
     Key { name: "brightness-up"; description: "Brightness up"; onPressed: Brightness.step(true) }
     Key { name: "brightness-down"; description: "Brightness down"; onPressed: Brightness.step(false) }

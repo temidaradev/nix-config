@@ -9,15 +9,22 @@ let
   modeDir = "/run/aurora-battery";
   modeFile = "${modeDir}/mode";
   defaultLimit = toString (if cfg.chargeLimit != null then cfg.chargeLimit else 80);
+  auroraFocus = pkgs.callPackage ./pkgs/aurora-focus { };
   usbAutosuspend = pkgs.writeShellScript "usb-autosuspend" ''
     dev="$1"
     [ -w "$dev/power/control" ] || exit 0
     for c in "$dev"/*:*/bInterfaceClass; do
       [ -r "$c" ] || continue
       case "$(cat "$c" 2>/dev/null || true)" in
-        01|03) exit 0 ;;
+        01|02|03|0a) exit 0 ;;
       esac
     done
+    for n in "$dev"/*:*/net; do
+      [ -d "$n" ] && exit 0
+    done
+    case "$(cat "$dev/idVendor" 2>/dev/null || true)" in
+      0b95|0bda) exit 0 ;;
+    esac
     echo auto > "$dev/power/control" 2>/dev/null || true
   '';
   charge-limit = pkgs.writeShellScriptBin "charge-limit" ''
@@ -184,6 +191,16 @@ in
     '';
   };
 
+  options.local.battery.focusEcoreSteering = lib.mkOption {
+    type = lib.types.bool;
+    default = true;
+    description = ''
+      Run axxzywastaken/aurora-focus to keep hidden/off-screen desktop apps on
+      the efficiency cores (via cgroup v2 cpu.uclamp.max + cpu.weight) while
+      leaving visible apps, hidden audio/calls, and sustained compiles untouched.
+    '';
+  };
+
   options.local.battery.s2idleWorkaround = lib.mkOption {
     type = lib.types.bool;
     default = false;
@@ -203,7 +220,7 @@ in
     })
     (lib.mkIf cfg.lowPowerOnBattery {
       environment.etc."aurora/power-modes.conf".text = lib.mkForce ''
-        # Managed by battery.nix (local.battery.lowPowerOnBattery).
+        # Managed by hosts/aurora/battery.nix (local.battery.lowPowerOnBattery).
         # Switch to Power Saver automatically on battery, restoring Balanced/Performance on AC.
         low_power_mode = battery
         # Power down ready secondary P-clusters on battery when cluster_power_down=Y
@@ -341,6 +358,57 @@ in
               [ -w "$target" ] && printf '%s\n' "$hex" > "$target" 2>/dev/null || true
             done
           '';
+        };
+      };
+    })
+    (lib.mkIf cfg.focusEcoreSteering {
+      environment.systemPackages = [ auroraFocus ];
+
+      # Ensure systemd delegates cpu.weight / cpu.uclamp.max on user app/dbus units.
+      systemd.user.units = {
+        "app-.scope" = {
+          overrideStrategy = "asDropin";
+          text = ''
+            [Scope]
+            CPUWeight=100
+          '';
+        };
+        "app-.service" = {
+          overrideStrategy = "asDropin";
+          text = ''
+            [Service]
+            CPUWeight=100
+          '';
+        };
+        "dbus-.scope" = {
+          overrideStrategy = "asDropin";
+          text = ''
+            [Scope]
+            CPUWeight=100
+          '';
+        };
+        "dbus-.service" = {
+          overrideStrategy = "asDropin";
+          text = ''
+            [Service]
+            CPUWeight=100
+          '';
+        };
+      };
+
+      systemd.user.services.aurora-focus = {
+        description = "Keep off-screen desktop apps on Apple Silicon efficiency cores";
+        partOf = [ "graphical-session.target" ];
+        after = [ "graphical-session.target" ];
+        wantedBy = [ "graphical-session.target" ];
+        serviceConfig = {
+          ExecStart = "${auroraFocus}/bin/aurora-focus run";
+          ExecStopPost = "${auroraFocus}/bin/aurora-focus reset";
+          Restart = "always";
+          RestartSec = 2;
+          TimeoutStopSec = 5;
+          Slice = "session.slice";
+          NoNewPrivileges = true;
         };
       };
     })

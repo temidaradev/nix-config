@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
-index 9f2f4f25fcc0..5f3dc10932eb 100644
+index 9f2f4f25fcc02..5f3dc10932eb1 100644
 --- a/drivers/gpu/drm/apple/dcp-internal.h
 +++ b/drivers/gpu/drm/apple/dcp-internal.h
 @@ -1581,6 +1581,7 @@ struct apple_dcp {
@@ -11,7 +11,7 @@ index 9f2f4f25fcc0..5f3dc10932eb 100644
  	/*
  	 * The standing frame was shown with EDR: dcp_edr_prepare_v27() has put
 diff --git a/drivers/gpu/drm/apple/iomfb.c b/drivers/gpu/drm/apple/iomfb.c
-index 4f96ae874b81..f07769dd0d90 100644
+index 4f96ae874b81a..f07769dd0d904 100644
 --- a/drivers/gpu/drm/apple/iomfb.c
 +++ b/drivers/gpu/drm/apple/iomfb.c
 @@ -1628,6 +1628,7 @@ static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in
@@ -283,7 +283,7 @@ index 4f96ae874b81..f07769dd0d90 100644
  	} else {
  		iomfb_present_backlight_h17p(dcp);
 diff --git a/drivers/gpu/drm/apple/iomfb_template.c b/drivers/gpu/drm/apple/iomfb_template.c
-index 499e0e09d4a8..0c0bba6985c1 100644
+index 499e0e09d4a8b..0c0bba6985c14 100644
 --- a/drivers/gpu/drm/apple/iomfb_template.c
 +++ b/drivers/gpu/drm/apple/iomfb_template.c
 @@ -5923,7 +5923,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
@@ -297,7 +297,7 @@ index 499e0e09d4a8..0c0bba6985c1 100644
  
  #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 diff --git a/drivers/gpu/drm/apple/iomfb_v27.c b/drivers/gpu/drm/apple/iomfb_v27.c
-index 43d21f807682..67096a554084 100644
+index 43d21f807682e..67096a554084a 100644
 --- a/drivers/gpu/drm/apple/iomfb_v27.c
 +++ b/drivers/gpu/drm/apple/iomfb_v27.c
 @@ -1030,11 +1030,16 @@ static bool dcpep_cb_idle_fence_complete_v27(struct apple_dcp *dcp, int tag,
@@ -318,7 +318,7 @@ index 43d21f807682..67096a554084 100644
  }
  
 diff --git a/drivers/gpu/drm/apple/iomfb_v27.h b/drivers/gpu/drm/apple/iomfb_v27.h
-index 5ada329811c3..e1b723956fee 100644
+index 5ada329811c34..e1b723956fee0 100644
 --- a/drivers/gpu/drm/apple/iomfb_v27.h
 +++ b/drivers/gpu/drm/apple/iomfb_v27.h
 @@ -225,11 +225,13 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
@@ -337,7 +337,7 @@ index 5ada329811c3..e1b723956fee 100644
  			      const struct dcp_swap_submit_req_h17p *req);
  void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root);
 diff --git a/drivers/gpu/drm/apple/iomfb_v27_test.c b/drivers/gpu/drm/apple/iomfb_v27_test.c
-index 28bcdc4af41f..4d50b779fd00 100644
+index 28bcdc4af41f5..4d50b779fd00b 100644
 --- a/drivers/gpu/drm/apple/iomfb_v27_test.c
 +++ b/drivers/gpu/drm/apple/iomfb_v27_test.c
 @@ -320,6 +320,7 @@ static void v27_idle_test_trigger_worker(struct apple_dcp *dcp)

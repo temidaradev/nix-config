@@ -1,13 +1,32 @@
 { config, lib, pkgs, ... }:
 let
-  # Apple Silicon firmware-27 external DCP primary planes expose alpha-only
-  # formats (ARGB8888/ABGR8888/ARGB2101010) rather than XRGB8888. Fall back to
-  # ARGB/ABGR when XRGB/XBGR is not offered by the output's primary plane.
-  hyprlandPatched = pkgs.hyprland.overrideAttrs (old: {
+  aquamarinePatched = pkgs.aquamarine.overrideAttrs (old: {
+    patchFlags = [ "-p1" "--fuzz=0" ];
     patches = (old.patches or [ ]) ++ [
-      ../../../patches/hyprland-alpha-primary-formats.patch
+      ../../../patches/omarchy-power/aq-yuv-scaled-scanout.patch
+      ../../../patches/omarchy-power/aq-overlay-underlay-plane.patch
+      ../../../patches/omarchy-power/aq-scanout-modifier-validation.patch
     ];
   });
+  # Apple Silicon firmware-27 external DCP primary planes expose alpha-only
+  # formats (ARGB8888/ABGR8888/ARGB2101010) rather than XRGB8888. Fall back to
+  # ARGB/ABGR when XRGB/XBGR is not offered by the output's primary plane, plus
+  # omarchy power-efficiency patches (VRR idle/video cadence, YUV/underlay video,
+  # Direct-to-outFB, 0 Hz idle timers, TBDR damage snap, rounded interior fast path).
+  hyprlandPatched = (pkgs.hyprland.override {
+    aquamarine = aquamarinePatched;
+  }).overrideAttrs (old: {
+    patchFlags = [ "-p1" "--fuzz=0" ];
+    patches = (old.patches or [ ]) ++ [
+      ../../../patches/hyprland-alpha-primary-formats.patch
+      ../../../patches/omarchy-power/hypr-xwayland-fs-hidpi-opaque.patch
+      ../../../patches/omarchy-power/hypr-vrr-yuv-outfb-underlay-power.patch
+      ../../../patches/omarchy-power/hypr-23.9-23.10-power-wave.patch
+    ];
+  });
+  hyprKineticScroll = pkgs.callPackage ../../../pkgs/hypr-kinetic-scroll {
+    hyprland = hyprlandPatched;
+  };
   sidebarPython = pkgs.python3.withPackages (ps: [ ps.icalendar ps.python-dateutil ]);
   auroraFans = pkgs.writeScriptBin "aurora-fans" (
     "#!${pkgs.python3}/bin/python3 -I\n" +
@@ -18,6 +37,11 @@ let
     "#!${pkgs.python3}/bin/python3 -I\n" +
     lib.removePrefix "#!/run/current-system/sw/bin/python3 -I\n"
       (builtins.readFile ../../../pkgs/aurora-trackpad.py)
+  );
+  basiliskThumb = pkgs.writeScriptBin "basilisk-thumb" (
+    "#!${pkgs.python3}/bin/python3 -I\n" +
+    lib.removePrefix "#!/usr/bin/env python3\n"
+      (builtins.readFile ../../../pkgs/basilisk-thumb.py)
   );
   sidebarBackend = pkgs.writeShellApplication {
     name = "shell-sidebar-backend";
@@ -36,141 +60,6 @@ let
       exec cat >/dev/null
     '';
   };
-  # Desktop theme switch: normal (Breeze) <-> steinsgate. The shell watches the
-  # state file; niri and ghostty pick up the copied override files through
-  # optional includes (both live-reload; ghostty is nudged with SIGUSR2).
-  steinsGate = ../../home/dotfiles/themes/steinsgate;
-  ghosttySteins = pkgs.replaceVars "${steinsGate}/ghostty" { background = "${steinsGate}/terminal.jpg"; };
-  shellTheme = pkgs.writeShellApplication {
-    name = "shell-theme";
-    runtimeInputs = [ pkgs.coreutils pkgs.procps pkgs.gnugrep pkgs.findutils pkgs.glib pkgs.gawk pkgs.diffutils ];
-    text = ''
-      dir="''${XDG_STATE_HOME:-$HOME/.local/state}/quickshell"
-      cfg="''${XDG_CONFIG_HOME:-$HOME/.config}"
-      mkdir -p "$dir"
-      cur=$(cat "$dir/theme" 2>/dev/null || echo normal)
-      refresh=1
-      case "''${1:-toggle}" in
-        get) echo "$cur"; exit 0 ;;
-        toggle) if [[ $cur == steinsgate ]]; then new=normal; else new=steinsgate; fi ;;
-        apply) new=$cur; refresh=0 ;;   # login / after a rebuild: re-sync the files only
-        normal|steinsgate) new=$1 ;;
-        *) echo "usage: shell-theme [toggle|normal|steinsgate|get|apply]" >&2; exit 2 ;;
-      esac
-      sg=${steinsGate}
-      steins() { [[ $new == steinsgate ]]; }
-
-      put() {   # atomic, so file watchers never see half a file
-        mkdir -p "$(dirname "$1")"
-        if [[ -n $2 ]]; then install -m 644 "$2" "$1.tmp"; else printf '%s\n' "$3" > "$1.tmp"; fi
-        mv -f "$1.tmp" "$1"
-      }
-      # A file the user may already have (gtk.css...): keep their copy while
-      # Steins;Gate is on and put it back after. Never touch hjem symlinks.
-      swap() {
-        local target=$1 src=$2 bak; bak="$dir/normal/$(printf %s "$1" | md5sum | cut -c1-12)"
-        [[ -L $target ]] && return 0
-        if steins; then
-          if [[ -e $target ]] && ! grep -qs 'shell-theme: steinsgate' "$target"; then mkdir -p "$dir/normal"; cp -f "$target" "$bak"; fi
-          put "$target" "$src"
-        elif grep -qs 'shell-theme: steinsgate' "$target"; then
-          if [[ -e $bak ]]; then put "$target" "$bak"; else rm -f "$target"; fi
-        fi
-      }
-
-      # niri + ghostty: optional includes, both live-reload
-      if steins; then
-        put "$dir/niri-theme.kdl" "$sg/niri.kdl"
-        put "$dir/ghostty-theme" ${ghosttySteins}
-      else
-        put "$dir/niri-theme.kdl" "" "// normal theme: no overrides"
-        put "$dir/ghostty-theme" "" "# normal theme: no overrides"
-      fi
-
-      # GTK 3/4 + libadwaita
-      swap "$cfg/gtk-3.0/gtk.css" "$sg/gtk.css"
-      swap "$cfg/gtk-4.0/gtk.css" "$sg/gtk.css"
-
-      # Vencord (watches its themes dir), btop, helix
-      if steins; then
-        put "$cfg/Vencord/themes/steinsgate.css" "$sg/vencord.css"
-        put "$cfg/btop/themes/shell.theme" "$sg/btop.theme"
-        put "$cfg/helix/themes/shell.toml" "$sg/helix.toml"
-      else
-        put "$cfg/Vencord/themes/steinsgate.css" "" "/* normal theme */"
-        rm -f "$cfg/btop/themes/shell.theme"
-        put "$cfg/helix/themes/shell.toml" "" 'inherits = "gruvbox_dark_soft"'
-      fi
-
-      # Zen: chrome/steinsgate.css imported from userChrome.css (next start)
-      for prefs in "$HOME"/.zen/*/prefs.js "$cfg"/zen/*/prefs.js; do
-        [[ -e $prefs ]] || continue
-        p=$(dirname "$prefs")
-        if steins; then
-          put "$p/chrome/steinsgate.css" "$sg/zen.css"
-          uc="$p/chrome/userChrome.css"
-          if ! grep -qs 'steinsgate.css' "$uc"; then
-            { echo '@import url("steinsgate.css");   /* shell-theme */'; cat "$uc" 2>/dev/null || true; } > "$uc.tmp" && mv -f "$uc.tmp" "$uc"
-          fi
-          grep -qs 'legacyUserProfileCustomizations.stylesheets' "$p/user.js" \
-            || echo 'user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);' >> "$p/user.js"
-        elif [[ -e $p/chrome/steinsgate.css ]]; then
-          put "$p/chrome/steinsgate.css" "" "/* normal theme */"
-        fi
-      done
-
-      kz="$cfg/kopuz/settings.toml"
-      if [[ -f $kz ]]; then
-        kzsaved="$dir/normal/kopuz-theme"
-        kzcur=$(awk -F'"' '/^\[/ { exit } /^theme *=/ { print $2; exit }' "$kz")
-        if steins; then
-          if [[ $kzcur != steinsgate ]]; then mkdir -p "$dir/normal"; printf '%s' "''${kzcur:-system}" > "$kzsaved"; fi
-          kztheme=steinsgate
-        elif [[ $kzcur == steinsgate ]]; then
-          kztheme=$(cat "$kzsaved" 2>/dev/null || echo system)
-        else
-          kztheme=$kzcur
-        fi
-        awk -v t="$kztheme" -v pal="$sg/kopuz.toml" '
-          function line(s) { out[++n] = s }
-          /^\[/ {
-            if (!seen && t != "") { line("theme = \"" t "\""); seen = 1 }
-            top = 1; skip = ($0 ~ /^\[custom_themes\.steinsgate[].]/)
-          }
-          skip { next }
-          !top && /^theme *=/ { if (t != "") line("theme = \"" t "\""); seen = 1; next }
-          { line($0) }
-          END {
-            if (!seen && t != "") line("theme = \"" t "\"")
-            while (n > 0 && out[n] ~ /^[ \t]*$/) n--
-            for (i = 1; i <= n; i++) print out[i]
-            print ""
-            while ((getline l < pal) > 0) print l
-          }' "$kz" > "$kz.tmp"
-        if cmp -s "$kz" "$kz.tmp"; then rm -f "$kz.tmp"; else mv -f "$kz.tmp" "$kz"; fi
-      fi
-
-      printf '%s' "$new" > "$dir/theme.tmp" && mv -f "$dir/theme.tmp" "$dir/theme"
-
-      if (( refresh )); then
-        # Qt/KDE apps repaint on the colour-scheme change signal
-        if command -v plasma-apply-colorscheme >/dev/null; then
-          if steins; then plasma-apply-colorscheme SteinsGate >/dev/null 2>&1 || true
-          else plasma-apply-colorscheme BreezeDark >/dev/null 2>&1 || true; fi
-        fi
-        # GTK apps re-read gtk.css when the theme changes; libadwaita follows accent-color
-        gs() { gsettings "$@" 2>/dev/null || true; }
-        if steins; then gs set org.gnome.desktop.interface accent-color orange; else gs set org.gnome.desktop.interface accent-color blue; fi
-        theme=$(gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null | tr -d "'" || true)
-        if [[ -n $theme ]]; then gs set org.gnome.desktop.interface gtk-theme Adwaita; sleep 0.3; gs set org.gnome.desktop.interface gtk-theme "$theme"; fi
-      fi
-
-      # ghostty and helix reload their config on a signal (nixpkgs names: .ghostty-wrapped, hx)
-      pkill -USR2 -x '\.?ghostty(-wrappe(d)?)?' 2>/dev/null || true
-      pkill -USR1 -x 'hx|\.hx-wrapped' 2>/dev/null || true
-      [[ ''${1:-} == apply ]] || echo "$new"
-    '';
-  };
   # Spawned from config.kdl; wrappers keep store paths out of it.
   polkitAgent = pkgs.writeShellScriptBin "niri-polkit-agent" ''
     exec ${pkgs.polkit_gnome}/libexec/polkit-gnome-authentication-agent-1
@@ -184,13 +73,44 @@ let
     $g set org.gnome.desktop.interface cursor-size 32
     $g set org.gnome.desktop.interface font-name 'JetBrainsMono Nerd Font 10'
     $g set org.gnome.desktop.interface monospace-font-name 'JetBrainsMono Nerd Font 10'
+    $g set org.gnome.desktop.interface text-scaling-factor 1.0
   '';
-  # Mod+Shift+S: pick an area, annotate in swappy (which saves + copies).
+  syncDisplayScale = pkgs.writeShellScriptBin "sync-display-scale" ''
+    g=${pkgs.glib}/bin/gsettings
+    mons=$(${hyprlandPatched}/bin/hyprctl monitors -j 2>/dev/null || echo '[]')
+    has_edp=$(echo "$mons" | ${pkgs.jq}/bin/jq -r '[.[] | select(.name == "eDP-1" and (.disabled // false | not))] | length')
+    has_hdmi=$(echo "$mons" | ${pkgs.jq}/bin/jq -r '[.[] | select(.name == "HDMI-A-1" and (.disabled // false | not))] | length')
+    cur_qt=$(systemctl --user show-environment | sed -n 's/^QT_SCREEN_SCALE_FACTORS=//p')
+    if [ "$has_edp" -eq 0 ] && [ "$has_hdmi" -gt 0 ]; then
+      $g set org.gnome.desktop.interface text-scaling-factor 0.85
+      want_qt="HDMI-A-1=0.85"
+    else
+      $g set org.gnome.desktop.interface text-scaling-factor 1.0
+      if [ "$has_hdmi" -gt 0 ]; then
+        want_qt="HDMI-A-1=0.85"
+      else
+        want_qt=""
+      fi
+    fi
+    if [ "$cur_qt" != "$want_qt" ]; then
+      if [ -n "$want_qt" ]; then
+        systemctl --user set-environment "QT_SCREEN_SCALE_FACTORS=$want_qt"
+      else
+        systemctl --user unset-environment QT_SCREEN_SCALE_FACTORS
+      fi
+      systemctl --user restart quickshell-niri 2>/dev/null || true
+    fi
+  '';
+  # Mod+Shift+S: pick an area, save and copy it. The shell shows a thumbnail
+  # to annotate (swappy) or drag from.
   screenshot = pkgs.writeShellScriptBin "niri-screenshot" ''
     set -e
     mkdir -p "$HOME/Pictures/Screenshots"
     area=$(${pkgs.slurp}/bin/slurp) || exit 0
-    ${pkgs.grim}/bin/grim -g "$area" - | ${pkgs.swappy}/bin/swappy -f -
+    f="$HOME/Pictures/Screenshots/$(date '+%Y-%m-%d %H-%M-%S').png"
+    ${pkgs.grim}/bin/grim -g "$area" "$f"
+    ${pkgs.wl-clipboard}/bin/wl-copy < "$f"
+    ${pkgs.quickshell}/bin/qs ipc call shot thumb "$f"
   '';
 
   # PATH for the shell service: NixOS gives user services a minimal PATH, and
@@ -213,6 +133,9 @@ in
     xwayland.enable = true;
     withUWSM = true;
   };
+
+  environment.etc."hypr/plugins/libhypr-kinetic-scroll.so".source =
+    "${hyprKineticScroll}/lib/libhypr-kinetic-scroll.so";
 
   services.displayManager.defaultSession = lib.mkForce "hyprland-uwsm";
   services.displayManager.plasma-login-manager.settings = {
@@ -329,10 +252,11 @@ in
     clipboardStore
     polkitAgent
     gtkSettings
+    syncDisplayScale
     screenshot
-    shellTheme
     auroraFans
     auroraTrackpad
+    basiliskThumb
     (callPackage ../../../pkgs/cmf-buds { })
     (callPackage ../../../pkgs/sony-xm5 { })
     (callPackage ../../../pkgs/mouse-battery { })

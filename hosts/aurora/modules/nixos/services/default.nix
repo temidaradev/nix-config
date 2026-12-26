@@ -224,11 +224,13 @@ let
 in
 {
   imports = [
+    ./mx-master.nix
     ./mic-beamforming.nix
     ./truetone.nix
     ./airdrop-awdl.nix
     ./airpods-spatial.nix
     ./media-hwaccel.nix
+    ./quest.nix
   ];
 
   services.usbmuxd.enable = true;

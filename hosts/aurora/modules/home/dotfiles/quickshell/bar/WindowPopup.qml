@@ -35,14 +35,14 @@ BarPopup {
 
     Flow {
         width: parent.width; spacing: 6
-        PopupButton { label: "󰊓  Fullscreen"; onClicked: { pop.act("fullscreen-window", "--id", String(pop.w.id)); Launcher.menu = "" } }
-        PopupButton { label: "󰁌  Maximize"; onClicked: { pop.act("maximize-column"); Launcher.menu = "" } }
-        PopupButton { label: pop.w?.is_floating ? "󰕰  Tile" : "󰉈  Float"; onClicked: { pop.act("toggle-window-floating", "--id", String(pop.w.id)); Launcher.menu = "" } }
-        PopupButton { label: "󰘞  Center"; onClicked: { pop.act("center-column"); Launcher.menu = "" } }
-        PopupButton { label: "󰅖  Close"; danger: true; onClicked: { Niri.closeWindow(pop.w.id); Launcher.menu = "" } }
+        PopupButton { label: "󰊓  Fullscreen"; onClicked: { pop.act("fullscreen-window", "--id", String(pop.w.id)); Launcher.menu = "" } }
+        PopupButton { label: "󰁌  Maximize"; onClicked: { pop.act("maximize-column"); Launcher.menu = "" } }
+        PopupButton { label: pop.w?.is_floating ? "󰕰  Tile" : "󰉈  Float"; onClicked: { pop.act("toggle-window-floating", "--id", String(pop.w.id)); Launcher.menu = "" } }
+        PopupButton { label: "󰘞  Center"; onClicked: { pop.act("center-column"); Launcher.menu = "" } }
+        PopupButton { label: "󰅖  Close"; danger: true; onClicked: { Niri.closeWindow(pop.w.id); Launcher.menu = "" } }
     }
 
-    PopupSection { text: Theme.lab("Move to workspace"); visible: pop.siblings.length > 1 }
+    PopupSection { text: "Move to workspace"; visible: pop.siblings.length > 1 }
     Flow {
         visible: pop.siblings.length > 1
         width: parent.width; spacing: 4
@@ -57,7 +57,7 @@ BarPopup {
         }
     }
 
-    PopupSection { text: Theme.lab("Also on this workspace"); visible: pop.others.length > 0 }
+    PopupSection { text: "Also on this workspace"; visible: pop.others.length > 0 }
     Column {
         visible: pop.others.length > 0
         width: parent.width; spacing: 1

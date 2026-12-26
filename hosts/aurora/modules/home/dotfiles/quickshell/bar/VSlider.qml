@@ -16,7 +16,7 @@ Slider {
     Component.onCompleted: value = target
     handle: Item {}
     background: ClippingRectangle {
-        radius: Theme.r(24)
+        radius: 24
         color: Theme.ink(0x1c)
         Rectangle {
             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom

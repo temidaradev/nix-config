@@ -19,8 +19,6 @@ local function lidClosed()
     return s ~= nil and s:find("true") ~= nil
 end
 
-local steins = (readFile(state .. "/theme") or ""):find("steinsgate") ~= nil
-
 -- Power saver: no compositor animations. The shell flips this live when the
 -- profile changes (quickshell/services/Power.qml).
 local saver = (readFile("/run/aurora-power-modes/status.json") or ""):find('"profile": *"power%-saver"') ~= nil
@@ -58,11 +56,15 @@ hl.monitor({ output = "DP-3", mode = "highrr", position = "auto", scale = "1" })
 hl.on("hyprland.start", function()
     hl.exec_cmd("niri-polkit-agent")
     hl.exec_cmd("niri-gtk-settings")
-    hl.exec_cmd("shell-theme apply")
+    hl.exec_cmd("sync-display-scale")
+    hl.exec_cmd("hyprctl plugin load /etc/hypr/plugins/libhypr-kinetic-scroll.so")
     hl.exec_cmd("sh -c 't=$(jq -r \".temperature // 6500\" ~/.local/state/quickshell/night.json 2>/dev/null); [ \"${t:-6500}\" -lt 6500 ] && shell-sidebar-backend action \"{\\\"op\\\":\\\"night\\\",\\\"value\\\":$t}\" || true'")
     hl.exec_cmd("wl-paste --type text --watch shell-clipboard-store")
     hl.exec_cmd("wl-paste --type image --watch shell-clipboard-store")
 end)
+
+hl.on("monitor.added",   function() hl.exec_cmd("sync-display-scale") end)
+hl.on("monitor.removed", function() hl.exec_cmd("sync-display-scale") end)
 
 hl.env("XCURSOR_THEME", "Bibata-Modern-Classic")
 hl.env("XCURSOR_SIZE", "32")
@@ -86,8 +88,8 @@ hl.config({
         gaps_out    = 8,
         border_size = 2,
         col = {
-            active_border   = steins and { colors = { "rgba(ffc46bff)", "rgba(ff7a1aff)" }, angle = 135 } or activeBorder,
-            inactive_border = steins and "rgba(3a2616ff)" or inactiveBorder,
+            active_border   = activeBorder,
+            inactive_border = inactiveBorder,
         },
         layout = "scrolling",
     },
@@ -97,10 +99,10 @@ hl.config({
         dim_strength = 0.12,
         shadow = {
             enabled      = false,
-            range        = steins and 36 or 30,
+            range        = 30,
             render_power = 3,
             offset       = "0 5",
-            color        = steins and 0x18ff6a00 or 0x60000000,
+            color        = 0x60000000,
         },
         blur = {
             enabled = false,
@@ -126,10 +128,10 @@ hl.config({
     },
     group = {
         col = {
-            border_active   = steins and "rgba(ff9e2cff)" or activeBorder,
-            border_inactive = steins and "rgba(3a2616ff)" or inactiveBorder,
-            border_locked_active   = steins and "rgba(ff9e2cff)" or activeBorder,
-            border_locked_inactive = steins and "rgba(3a2616ff)" or inactiveBorder,
+            border_active   = activeBorder,
+            border_inactive = inactiveBorder,
+            border_locked_active   = activeBorder,
+            border_locked_inactive = inactiveBorder,
         },
         groupbar = {
             font_family          = "JetBrainsMono Nerd Font",
@@ -143,11 +145,11 @@ hl.config({
             gradient_rounding    = 3,
             gaps_in              = 4,
             gaps_out             = 4,
-            text_color           = steins and "rgba(160b03ff)" or "rgba(10131aff)",
-            text_color_inactive  = steins and "rgba(a88760ff)" or "rgba(b9bfccff)",
+            text_color           = "rgba(10131aff)",
+            text_color_inactive  = "rgba(b9bfccff)",
             col = {
-                active   = steins and "rgba(ff9e2cff)" or activeBorder,
-                inactive = steins and "rgba(1f150cff)" or inactiveBorder,
+                active   = activeBorder,
+                inactive = inactiveBorder,
             },
         },
     },
@@ -171,7 +173,7 @@ hl.config({
     },
     input = {
         kb_layout     = "us,tr",
-        kb_options    = "grp:win_space_toggle",
+        kb_options    = "grp:alt_space_toggle",
         numlock_by_default = true,
         repeat_delay  = 250,
         repeat_rate   = 50,
@@ -181,8 +183,8 @@ hl.config({
         touchpad = {
             natural_scroll          = true,
             scroll_factor           = 1.0,
-            tap_to_click            = true,
-            tap_and_drag            = true,
+            tap_to_click            = false,
+            tap_and_drag            = false,
             drag_lock               = 0,
             tap_button_map          = "lrm",
             clickfinger_behavior    = true,
@@ -201,8 +203,8 @@ hl.device({
     natural_scroll          = true,
     scroll_method           = "2fg",
     scroll_factor           = 0.5,   -- distance per swipe; raise for faster, lower for slower
-    tap_to_click            = true,
-    tap_and_drag            = true,
+    tap_to_click            = false,
+    tap_and_drag            = false,
     drag_lock               = 0,
     tap_button_map          = "lrm",
     clickfinger_behavior    = true,
@@ -223,6 +225,9 @@ hl.animation({ leaf = "workspaces",       enabled = true,  speed = 3.2, bezier =
 hl.animation({ leaf = "specialWorkspace", enabled = true,  speed = 3.0, bezier = "expo", style = "slidevert" })
 
 hl.gesture({ fingers = 3, direction = "horizontal", action = "workspace" })
+hl.gesture({ fingers = 3, direction = "down", action = function() hl.dispatch(hl.dsp.global("quickshell:notifications")) end })
+hl.gesture({ fingers = 4, direction = "pinchin", action = function() hl.dispatch(hl.dsp.global("quickshell:launcher")) end })
+hl.gesture({ fingers = 3, direction = "up", action = function() hl.dispatch(hl.dsp.global("quickshell:overview")) end })
 
 ---------------------
 ---- WINDOW RULES ----
@@ -277,16 +282,21 @@ local lay  = hl.dsp.layout
 local qs   = "qs ipc call "
 local function shell(name) return hl.dsp.global("quickshell:" .. name) end   -- see quickshell/Shortcuts.qml
 local shotDir = "mkdir -p ~/Pictures/Screenshots; f=~/Pictures/Screenshots/\"$(date '+%Y-%m-%d %H-%M-%S')\".png; "
-local shotDone = " \"$f\" && wl-copy < \"$f\" && notify-send -i \"$f\" 'Screenshot saved' \"$f\""
+local shotDone = " \"$f\" && wl-copy < \"$f\" && qs ipc call shot thumb \"$f\""
 
 hl.bind(mod .. " + T",      exec("ghostty"))
 hl.bind(mod .. " + RETURN", exec("ghostty"))
 hl.bind(mod .. " + D",      shell("launcher"))
-hl.bind("ALT + SPACE",      shell("launcher"))
+hl.bind(mod .. " + SPACE",  shell("launcher"))
 hl.bind(mod .. " + A",      shell("control"))
 hl.bind(mod .. " + S",      shell("sidebar"))
 hl.bind(mod .. " + E",      exec("dolphin"))
 hl.bind(mod .. " + SHIFT + L", shell("lock"))
+hl.bind(mod .. " + SHIFT + V", shell("clipboard"))
+hl.bind(mod .. " + O",       shell("overview"))
+hl.bind("XF86LaunchA",       shell("overview"))     -- F3 on the MacBook keyboard
+hl.bind("ALT + TAB",         shell("switcher"), { repeating = true })
+hl.bind("ALT + ALT_L",       shell("switcher-commit"), { release = true, transparent = true, non_consuming = true })
 
 local locked = { locked = true }
 local lockedRepeat = { locked = true, repeating = true }
@@ -333,6 +343,8 @@ hl.bind(mod .. " + CTRL + up",    hl.dsp.window.move({ workspace = "r-1" }))
 
 hl.bind(mod .. " + Page_Down",        hl.dsp.focus({ workspace = "r+1" }))
 hl.bind(mod .. " + Page_Up",          hl.dsp.focus({ workspace = "r-1" }))
+hl.bind("CTRL + right",               hl.dsp.focus({ workspace = "r+1" }))
+hl.bind("CTRL + left",                hl.dsp.focus({ workspace = "r-1" }))
 hl.bind(mod .. " + U",                hl.dsp.focus({ workspace = "r+1" }))
 hl.bind(mod .. " + I",                hl.dsp.focus({ workspace = "r-1" }))
 hl.bind(mod .. " + CTRL + Page_Down", hl.dsp.window.move({ workspace = "r+1" }))
@@ -351,6 +363,44 @@ for i = 1, 9 do
 end
 
 hl.bind(mod .. " + TAB", hl.dsp.focus({ workspace = "previous" }))
+
+-- Razer Basilisk thumb trigger, stored as F13 in the mouse (pkgs/basilisk-thumb.py):
+-- hold it and move left / right for the previous / next workspace, click it for
+-- all windows. The pointer stays put while the trigger is down, and is only
+-- watched then. The MX Master does the same through logid (mx-master.nix).
+local thumb = nil
+local thumbWatch = nil     -- made on first use: a timer created while this file loads crashes Hyprland
+local function thumbStep()
+    if not thumb then return end
+    local now = hl.get_cursor_pos()
+    if not now then return end
+    local dx, dy = now.x - thumb.x, now.y - thumb.y
+    if math.abs(dx) < 0.01 and math.abs(dy) < 0.01 then return end
+    thumb.dx, thumb.dy = thumb.dx + dx, thumb.dy + dy
+    hl.dispatch(hl.dsp.cursor.move({ x = thumb.x, y = thumb.y }))
+    if thumb.done or math.abs(thumb.dx) < 90 or math.abs(thumb.dx) < math.abs(thumb.dy) then return end
+    thumb.done = true
+    hl.dispatch(hl.dsp.focus({ workspace = thumb.dx > 0 and "r+1" or "r-1" }))
+end
+hl.bind("code:191", function()
+    local at = hl.get_cursor_pos()
+    if not at then return end
+    thumb = { x = at.x, y = at.y, dx = 0, dy = 0, done = false }
+    if thumbWatch then
+        thumbWatch:set_enabled(true)
+    else
+        thumbWatch = hl.timer(thumbStep, { timeout = 4, type = "repeat" })
+    end
+end)
+hl.bind("code:191", function()
+    thumbStep()
+    if thumbWatch then thumbWatch:set_enabled(false) end
+    local click = thumb and not thumb.done and math.abs(thumb.dx) < 40 and math.abs(thumb.dy) < 40
+    thumb = nil
+    if not click then return end
+    -- one tick later: inside a release bind, `global` sends "released", not "pressed"
+    hl.timer(function() hl.dispatch(shell("overview")) end, { timeout = 1, type = "oneshot" })
+end, { release = true })
 
 local function columns()
     local ws = hl.get_active_workspace()
@@ -414,7 +464,6 @@ hl.bind("Print",               exec("niri-screenshot"))
 hl.bind(mod .. " + SHIFT + S", exec("niri-screenshot"))
 hl.bind("CTRL + Print",        exec(shotDir .. "grim -o \"$(hyprctl monitors | awk '/^Monitor/{m=$2} /focused: yes/{print m}')\"" .. shotDone))
 hl.bind("ALT + Print",         exec(shotDir .. "grim -g \"$(hyprctl activewindow | awk '$1==\"at:\"{a=$2} $1==\"size:\"{s=$2} END{sub(\",\",\"x\",s); print a\" \"s}')\"" .. shotDone))
-hl.bind(mod .. " + SHIFT + G", exec("shell-theme toggle && hyprctl reload"))
 
 hl.bind(mod .. " + SHIFT + E", shell("session"))
 hl.bind("CTRL + ALT + Delete", shell("session"))
@@ -424,6 +473,7 @@ local function lidOn()
     for _, m in ipairs(hl.get_monitors()) do
         if m.name ~= "eDP-1" and m.enabled then
             hl.monitor({ output = "eDP-1", disabled = true })
+            hl.exec_cmd("sync-display-scale")
             return
         end
     end
@@ -436,6 +486,7 @@ local function lidOff()
         enableEdp()
     end
     hl.dispatch(hl.dsp.dpms({ action = "on" }))
+    hl.exec_cmd("sync-display-scale")
 end
 
 for _, sw in ipairs({ "Lid Switch", "Apple SMC power/lid events" }) do

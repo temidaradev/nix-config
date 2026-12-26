@@ -23,3 +23,16 @@ for src in "$bundle"/**/*; do
   fi
   install -Dm600 "$src" "$prior"
 done
+# Files an earlier version installed and this one dropped: back up and remove,
+# but only copies that were never edited.
+for prior in "$state/managed"/**/*; do
+  [[ -f $prior ]] || continue
+  rel=${prior#"$state/managed"/}
+  [[ -e $bundle/$rel ]] && continue
+  dest="$HOME/$rel"
+  if [[ -f $dest && ! -L $dest ]] && cmp -s "$dest" "$prior"; then
+    mkdir -p "$(dirname "$backup/$rel")"
+    mv "$dest" "$backup/$rel"
+  fi
+  rm -f "$prior"
+done

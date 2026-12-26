@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
-index bda90ea4e3..fa17631979 100644
+index b850920cba..301288fe8d 100644
 --- a/drivers/gpu/drm/apple/dcp-internal.h
 +++ b/drivers/gpu/drm/apple/dcp-internal.h
 @@ -120,6 +120,9 @@ struct iomfb_atomic_input {
@@ -12,7 +12,7 @@ index bda90ea4e3..fa17631979 100644
  	/* Of the new CRTC state, and the mode the output scans out (dcp_crtc_phys_mode()) */
  	struct drm_display_mode mode;
  	struct drm_display_mode phys_mode;
-@@ -1576,6 +1579,9 @@ struct apple_dcp {
+@@ -1650,6 +1653,9 @@ struct apple_dcp {
  	dma_addr_t v27_blm_pending_iova;
  	u32 v27_blm_pending_hz;
  	bool v27_blm_pending_valid;
@@ -23,7 +23,7 @@ index bda90ea4e3..fa17631979 100644
  	struct dcp_rect v27_blm_src_rect;
  	struct dcp_rect v27_blm_dst_rect;
 diff --git a/drivers/gpu/drm/apple/iomfb.c b/drivers/gpu/drm/apple/iomfb.c
-index a5089afa1e..fa94534ff9 100644
+index 207b39ebf9..1255892df0 100644
 --- a/drivers/gpu/drm/apple/iomfb.c
 +++ b/drivers/gpu/drm/apple/iomfb.c
 @@ -35,6 +35,7 @@
@@ -34,7 +34,7 @@ index a5089afa1e..fa94534ff9 100644
  #include <drm/drm_drv.h>
  #include <drm/drm_edid.h>
  #include "dcp-sdr-edid.h"
-@@ -1934,6 +1935,84 @@ struct iomfb_v27_blm_refs {
+@@ -1931,6 +1932,84 @@ struct iomfb_v27_blm_refs {
  	struct drm_framebuffer *inflight;
  };
  
@@ -119,7 +119,7 @@ index a5089afa1e..fa94534ff9 100644
  static void iomfb_v27_blm_detach_locked(struct apple_dcp *dcp,
  					struct iomfb_v27_blm_refs *refs)
  {
-@@ -1946,6 +2025,7 @@ static void iomfb_v27_blm_detach_locked(struct apple_dcp *dcp,
+@@ -1943,6 +2022,7 @@ static void iomfb_v27_blm_detach_locked(struct apple_dcp *dcp,
  	dcp->v27_blm_pending_iova = 0;
  	dcp->v27_blm_iova = 0;
  	dcp->v27_blm_pending_valid = false;
@@ -127,7 +127,7 @@ index a5089afa1e..fa94534ff9 100644
  	dcp->v27_blm_valid = false;
  	dcp->v27_blm_rem = 0;
  }
-@@ -1966,14 +2046,16 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
+@@ -1963,14 +2043,16 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
  			      const struct dcp_surface *surf,
  			      const struct dcp_rect *src_rect,
  			      const struct dcp_rect *dst_rect,
@@ -146,7 +146,7 @@ index a5089afa1e..fa94534ff9 100644
  	/* A frame presented with EDR off may be settled again. */
  	if (!dcp->output_edr && !dcp->edr_hm)
  		WRITE_ONCE(dcp->v27_blm_edr, false);
-@@ -1983,6 +2065,19 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
+@@ -1980,6 +2062,19 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
  	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
  	dcp->v27_idle_gen++;
  	dcp->v27_idle_closed = false;
@@ -166,7 +166,7 @@ index a5089afa1e..fa94534ff9 100644
  	iomfb_v27_blm_detach_locked(dcp, &refs);
  	if (armed) {
  		dcp->v27_blm_pending_fb = fb;
-@@ -1992,6 +2087,13 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
+@@ -1989,6 +2084,13 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
  		dcp->v27_blm_pending_dst = *dst_rect;
  		dcp->v27_blm_pending_hz = refresh_hz;
  		dcp->v27_blm_pending_valid = true;
@@ -180,7 +180,7 @@ index a5089afa1e..fa94534ff9 100644
  	}
  	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
  	iomfb_v27_blm_put_refs(&refs);
-@@ -2028,10 +2130,17 @@ void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp)
+@@ -2025,10 +2127,17 @@ void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp)
  		dcp->v27_blm_hz = dcp->v27_blm_pending_hz;
  		dcp->v27_blm_pending_valid = false;
  		dcp->v27_blm_valid = true;
@@ -201,7 +201,7 @@ index a5089afa1e..fa94534ff9 100644
  	}
  	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
  	if (old_active)
-@@ -2066,6 +2175,7 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm)
+@@ -2063,6 +2172,7 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm)
  	dcp->v27_blm_pending_fb = NULL;
  	dcp->v27_blm_pending_iova = 0;
  	dcp->v27_blm_pending_valid = false;
@@ -209,7 +209,7 @@ index a5089afa1e..fa94534ff9 100644
  	/*
  	 * A visible target change (brightness or CTM) alters the mini-LED zone
  	 * targets for the standing primary surface and must re-arm a full
-@@ -2079,6 +2189,8 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm)
+@@ -2076,6 +2186,8 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm)
  	if (rearm && dcp->v27_blm_valid && dcp->v27_blm_fb &&
  	    !READ_ONCE(dcp->v27_blm_edr)) {
  		dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
@@ -218,7 +218,7 @@ index a5089afa1e..fa94534ff9 100644
  		dcp->v27_blm_deadline = jiffies + delay;
  	} else if (iomfb_v27_blm_armed_locked(dcp)) {
  		if (dcp->v27_blm_rem == DCP_V27_PCC_STABILITY_THRESHOLD)
-@@ -2093,11 +2205,40 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm)
+@@ -2090,11 +2202,40 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm)
  		drm_framebuffer_put(old_pending);
  }
  
@@ -259,7 +259,7 @@ index a5089afa1e..fa94534ff9 100644
  			      struct drm_framebuffer *primary_fb,
  			      const struct dcp_swap_submit_req_h17p *req)
  {
-@@ -2134,10 +2275,12 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+@@ -2131,10 +2272,12 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
  						 &req->surf[0].base,
  						 &req->swap.src_rect[0],
  						 &req->swap.dst_rect[0],
@@ -273,7 +273,7 @@ index a5089afa1e..fa94534ff9 100644
  
  			iomfb_v27_blm_on_present(dcp, primary_fb,
  						 req->surf_iova[0],
-@@ -2145,7 +2288,8 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
+@@ -2142,7 +2285,8 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
  						 &req->swap.src_rect[0],
  						 &req->swap.dst_rect[0],
  						 drm_mode_vrefresh(mode),
@@ -283,7 +283,7 @@ index a5089afa1e..fa94534ff9 100644
  		} else {
  			iomfb_v27_blm_kick(dcp, color_mgmt_changed);
  		}
-@@ -2160,6 +2304,8 @@ static void iomfb_v27_idle_invalidate_locked(struct apple_dcp *dcp,
+@@ -2157,6 +2301,8 @@ static void iomfb_v27_idle_invalidate_locked(struct apple_dcp *dcp,
  	dcp->v27_idle_gen++;
  	dcp->v27_idle_pending_valid = false;
  	dcp->v27_idle_template_valid = false;
@@ -292,7 +292,7 @@ index a5089afa1e..fa94534ff9 100644
  	iomfb_v27_blm_detach_locked(dcp, refs);
  }
  
-@@ -8210,7 +8356,7 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
+@@ -8332,7 +8478,7 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
  			   struct drm_atomic_commit *commit)
  {
  	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
@@ -301,7 +301,7 @@ index a5089afa1e..fa94534ff9 100644
  	struct drm_framebuffer *fb;
  	struct drm_plane *plane;
  	bool detached = false;
-@@ -8247,9 +8393,14 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
+@@ -8369,9 +8515,14 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
  		in->iova[slot] = apple_state->iova;
  	}
  	primary = crtc->primary ? drm_atomic_get_new_plane_state(commit, crtc->primary) : NULL;
@@ -316,15 +316,15 @@ index a5089afa1e..fa94534ff9 100644
  
  	drm_mode_copy(&in->mode, &crtc_state->mode);
  	drm_mode_copy(&in->phys_mode, dcp_crtc_phys_mode(crtc_state));
-@@ -9061,6 +9212,7 @@ bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
+@@ -9200,6 +9351,7 @@ bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
  		transaction->backlight_reserved = true;
  		*brightness_update = 1;
- 		*brightness_nits = iomfb_nits_binary64_h17p(present.nits);
+ 		*brightness_nits = dcp_nits_binary64(present.nits_q16);
 +		iomfb_v27_blm_clear_pending_skip(dcp);
  	}
- 	dcp->edr_present_sdr = present.nits;
+ 	dcp->edr_present_sdr = present.nits_q16;
  	return true;
-@@ -9788,6 +9940,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
+@@ -9927,6 +10079,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
  	iomfb_reservation_drop_locked(atomic->resv);
  	atomic->resv = NULL;
  	if (!READ_ONCE(dcp->mode_state.valid) || !dcp->connector || !dcp->connector->connected) {
@@ -332,7 +332,7 @@ index a5089afa1e..fa94534ff9 100644
  		iomfb_atomic_cursor(dcp, atomic, false);
  		schedule_work(&dcp->vblank_wq);
  		return;
-@@ -9800,6 +9953,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
+@@ -9939,6 +10092,7 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
  	}
  	atomic->scanout = iomfb_scanout_prepare_h17p(dcp, &atomic->input);
  	if (!atomic->scanout) {
@@ -340,7 +340,7 @@ index a5089afa1e..fa94534ff9 100644
  		/* Only native26 admission refuses unexposed backing nonfatally. */
  		if (!dcp_is_ext26(dcp))
  			WRITE_ONCE(dcp->crashed, true);
-@@ -9869,6 +10023,8 @@ static void iomfb_atomic_release(struct iomfb_transaction *transaction)
+@@ -10008,6 +10162,8 @@ static void iomfb_atomic_release(struct iomfb_transaction *transaction)
  			apple_cursor_resync_later(&dcp->crtc->base);
  		}
  	}
@@ -349,7 +349,7 @@ index a5089afa1e..fa94534ff9 100644
  	iomfb_scanout_put_h17p(atomic->dcp, atomic->scanout);
  	iomfb_atomic_input_put(&atomic->input);
  	drm_atomic_commit_put(atomic->state);
-@@ -10158,6 +10314,7 @@ VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
+@@ -10297,6 +10453,7 @@ VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
  
  	if (READ_ONCE(dcp->iomfb.presentation_paused) ||
  	    READ_ONCE(dcp->iomfb.peer_paused)) {
@@ -357,7 +357,7 @@ index a5089afa1e..fa94534ff9 100644
  		iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
  		schedule_work(&dcp->vblank_wq);
  		return;
-@@ -10199,11 +10356,13 @@ VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
+@@ -10338,11 +10495,13 @@ VISIBLE_IF_KUNIT void iomfb_queue_atomic(struct apple_dcp *dcp,
  	atomic->cursor_seq = 0;
  	iomfb_atomic_release(&atomic->transaction);
  	if (ret == -EAGAIN) {
@@ -371,7 +371,7 @@ index a5089afa1e..fa94534ff9 100644
  	iomfb_cursor_skipped_h17p(dcp, cursor_seq, cursor_off);
  	WRITE_ONCE(dcp->crashed, true);
  	schedule_work(&dcp->vblank_wq);
-@@ -10304,6 +10463,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+@@ -10448,6 +10607,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
  	 * flip without a swap; the restart re-commits the mode and the frame.
  	 */
  	if (dcp_hib_gated(dcp)) {
@@ -380,10 +380,10 @@ index a5089afa1e..fa94534ff9 100644
  		schedule_work(&dcp->vblank_wq);
  		return;
 diff --git a/drivers/gpu/drm/apple/iomfb_template.c b/drivers/gpu/drm/apple/iomfb_template.c
-index d0e5af282e..0a95449b5e 100644
+index c046fa0067..581f572c78 100644
 --- a/drivers/gpu/drm/apple/iomfb_template.c
 +++ b/drivers/gpu/drm/apple/iomfb_template.c
-@@ -5924,7 +5924,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
+@@ -5970,7 +5970,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
  
  #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
  	iomfb_v27_flush_idle_blm(dcp, &in->mode, phys_mode, in->primary_only,
@@ -394,10 +394,10 @@ index d0e5af282e..0a95449b5e 100644
  
  #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 diff --git a/drivers/gpu/drm/apple/iomfb_v27.h b/drivers/gpu/drm/apple/iomfb_v27.h
-index e1b723956f..a590d79c45 100644
+index 965698ca8a..0bc4df1d0b 100644
 --- a/drivers/gpu/drm/apple/iomfb_v27.h
 +++ b/drivers/gpu/drm/apple/iomfb_v27.h
-@@ -174,6 +174,9 @@ int iomfb_s2r_power_v27(struct apple_dcp *dcp, bool on, bool named_calls, bool o
+@@ -178,6 +178,9 @@ int iomfb_s2r_power_v27(struct apple_dcp *dcp, bool on, bool named_calls, bool o
  #define DCP_V27_IDLE_STATE_OFF			0
  #define DCP_V27_IDLE_STATE_ACTIVE		4
  #define DCP_V27_IDLE_FENCE_REFRESH		6
@@ -407,7 +407,7 @@ index e1b723956f..a590d79c45 100644
  
  void iomfb_v27_idle_cache_work(struct work_struct *work);
  void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp);
-@@ -190,6 +193,7 @@ struct drm_format_info;
+@@ -194,6 +197,7 @@ struct drm_format_info;
  struct drm_framebuffer;
  struct drm_framebuffer_funcs;
  struct drm_mode_fb_cmd2;
@@ -415,7 +415,7 @@ index e1b723956f..a590d79c45 100644
  
  extern const struct drm_framebuffer_funcs apple_drm_client_fb_funcs;
  
-@@ -217,21 +221,29 @@ void iomfb_v27_idle_cache_on_present(struct apple_dcp *dcp,
+@@ -221,21 +225,29 @@ void iomfb_v27_idle_cache_on_present(struct apple_dcp *dcp,
  void iomfb_v27_idle_cache_on_displayed(struct apple_dcp *dcp);
  void iomfb_v27_idle_cache_invalidate(struct apple_dcp *dcp);
  bool iomfb_v27_idle_cache_swap_complete(struct apple_dcp *dcp, u32 swap_id);
@@ -447,10 +447,10 @@ index e1b723956f..a590d79c45 100644
  			      const struct dcp_swap_submit_req_h17p *req);
  void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root);
 diff --git a/drivers/gpu/drm/apple/iomfb_v27_test.c b/drivers/gpu/drm/apple/iomfb_v27_test.c
-index 89f6fd787a..df24591012 100644
+index f8fa79d25a..7b91538ff9 100644
 --- a/drivers/gpu/drm/apple/iomfb_v27_test.c
 +++ b/drivers/gpu/drm/apple/iomfb_v27_test.c
-@@ -615,7 +615,8 @@ static void v27_replay_reset_test(struct kunit *test)
+@@ -616,7 +616,8 @@ static void v27_replay_reset_test(struct kunit *test)
  static void v27_blm_arm_frame(struct v27_idle_test *t, dma_addr_t iova)
  {
  	iomfb_v27_blm_on_present(&t->dcp, &t->replay_fb, iova, &v27_test_surf,
@@ -460,7 +460,7 @@ index 89f6fd787a..df24591012 100644
  	iomfb_v27_blm_on_displayed(&t->dcp);
  }
  
-@@ -3129,7 +3130,8 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+@@ -3636,7 +3637,8 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
  	req->surf_null[0] = 0;
  
  	/* Single primary plane arms both idle cache and BLM settle. */
@@ -470,7 +470,7 @@ index 89f6fd787a..df24591012 100644
  	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_pending_valid);
  	KUNIT_ASSERT_TRUE(test, dcp->v27_blm_pending_valid);
  	KUNIT_ASSERT_PTR_EQ(test, dcp->v27_blm_pending_fb, fb);
-@@ -3144,14 +3146,17 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+@@ -3651,14 +3653,17 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
  	 */
  	dcp->v27_blm_rem = 0;
  	req->swap.swap_enabled = 0;
@@ -491,7 +491,7 @@ index 89f6fd787a..df24591012 100644
  	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
  	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
  	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
-@@ -3160,14 +3165,16 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+@@ -3667,14 +3672,16 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
  	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
  
  	/* Re-arm single-surface, then verify surf_null[2] == false disarms both. */
@@ -510,7 +510,7 @@ index 89f6fd787a..df24591012 100644
  	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_pending_valid);
  	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
  	KUNIT_EXPECT_FALSE(test, dcp->v27_blm_pending_valid);
-@@ -3176,6 +3183,401 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
+@@ -3683,6 +3690,401 @@ static void v27_multi_surface_idle_blm_disarm_test(struct kunit *test)
  	KUNIT_EXPECT_NULL(test, dcp->v27_blm_fb);
  }
  
@@ -912,8 +912,8 @@ index 89f6fd787a..df24591012 100644
  static void v27_idle_cache_disable_prc_gating_test(struct kunit *test)
  {
  	const struct dcp_method_entry *m272 = iomfb_v27_methods("27.2.0");
-@@ -3963,6 +4365,7 @@ static struct kunit_case v27_cases[] = {
- 	KUNIT_CASE(v27_present_matrix_restores_cached_ctm_test),
+@@ -4640,6 +5042,7 @@ static struct kunit_case v27_cases[] = {
+ 	KUNIT_CASE(v27_ctm_only_commit_test),
  	KUNIT_CASE(v27_apply_backlight_test),
  	KUNIT_CASE(v27_multi_surface_idle_blm_disarm_test),
 +	KUNIT_CASE(v27_blm_subzone_damage_skip_test),

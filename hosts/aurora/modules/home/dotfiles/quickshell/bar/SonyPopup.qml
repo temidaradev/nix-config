@@ -94,12 +94,12 @@ BarPopup {
             id: track
             anchors.left: parent.left; anchors.right: num.left; anchors.rightMargin: 10
             anchors.verticalCenter: parent.verticalCenter
-            height: 4; radius: Theme.r(2); color: Theme.bg3
-            Rectangle { width: parent.width * st.shown / st.max; height: parent.height; radius: Theme.r(2); color: Theme.accent }
+            height: 4; radius: 2; color: Theme.bg3
+            Rectangle { width: parent.width * st.shown / st.max; height: parent.height; radius: 2; color: Theme.accent }
             Rectangle {
                 x: (parent.width - width) * st.shown / st.max
                 anchors.verticalCenter: parent.verticalCenter
-                width: 14; height: 14; radius: Theme.r(7); rotation: Theme.knobRotation; color: Theme.fg
+                width: 14; height: 14; radius: 7; color: Theme.fg
             }
             MouseArea {
                 anchors.fill: parent; anchors.margins: -9
@@ -140,19 +140,19 @@ BarPopup {
             id: btrack
             anchors.horizontalCenter: parent.horizontalCenter
             y: bandValue.height + 6
-            width: 4; height: 72; radius: Theme.r(2)
+            width: 4; height: 72; radius: 2
             color: Theme.bg3
             Rectangle {
                 readonly property real mid: btrack.height / 2
                 readonly property real pos: btrack.height * (0.5 - band.shown / 20)
-                width: parent.width; radius: Theme.r(2)
+                width: parent.width; radius: 2
                 y: Math.min(mid, pos); height: Math.abs(mid - pos)
                 color: Theme.accent
             }
             Rectangle {
                 anchors.horizontalCenter: parent.horizontalCenter
                 y: btrack.height * (0.5 - band.shown / 20) - height / 2
-                width: 12; height: 12; radius: Theme.r(6); rotation: Theme.knobRotation; color: Theme.fg
+                width: 12; height: 12; radius: 6; color: Theme.fg
             }
             MouseArea {
                 anchors.fill: parent; anchors.margins: -8
@@ -201,7 +201,7 @@ BarPopup {
     PopupSection { visible: Sony.connected && popup.s.anc !== null; text: "Noise control" }
     Choice {
         visible: Sony.connected && popup.s.anc !== null
-        options: [["nc", "󰋎  Cancel"], ["ambient", "󰟅  Ambient"], ["off", "Off"]]
+        options: [["nc", "󰋎  Cancel"], ["ambient", "󰟅  Ambient"], ["off", "Off"]]
         current: popup.s.anc ?? ""
         onPicked: k => Sony.setAnc(k)
     }
@@ -367,13 +367,13 @@ BarPopup {
         spacing: 6; topPadding: 4
         PopupButton {
             visible: Sony.connected && (popup.s.multipoint ?? false)
-            label: popup.s.pairing ? "󰂱  Pairing…" : "󰂱  Pair"
+            label: popup.s.pairing ? "󰂱  Pairing…" : "󰂱  Pair"
             on: popup.s.pairing
             onClicked: Sony.setPairing(!popup.s.pairing)
         }
         PopupButton {
             visible: Sony.connected
-            label: popup.confirmOff ? "󰐥  Sure?" : "󰐥  Power off"
+            label: popup.confirmOff ? "󰐥  Sure?" : "󰐥  Power off"
             danger: true; on: false
             color: popup.confirmOff ? Theme.red : hovered ? Theme.ink(0x2a) : Theme.bg2
             onClicked: {
@@ -381,7 +381,7 @@ BarPopup {
                 else { popup.confirmOff = true; confirmReset.restart() }
             }
         }
-        PopupButton { label: "󰂯  Bluetooth"; onClicked: Launcher.toggleMenu("bluetooth", Launcher.menuAnchorX) }
+        PopupButton { label: "󰂯  Bluetooth"; onClicked: Launcher.toggleMenu("bluetooth", Launcher.menuAnchorX) }
     }
     Timer { id: confirmReset; interval: 3000; onTriggered: popup.confirmOff = false }
 }

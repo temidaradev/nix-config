@@ -66,7 +66,7 @@ PanelWindow {
                     required property int index
                     readonly property bool sel: index === win.current
                     width: 150; height: 150
-                    radius: Theme.r(28)
+                    radius: 28
                     color: sel ? Theme.accent : Theme.panelBg
                     stroke: sel ? Theme.accent : Theme.cardBorder; strokeWidth: 1
                     scale: sel ? 1.04 : 1

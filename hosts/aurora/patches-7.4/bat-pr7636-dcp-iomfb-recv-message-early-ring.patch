@@ -1,0 +1,1603 @@
+diff --git a/drivers/gpu/drm/apple/dcp-ext-link.c b/drivers/gpu/drm/apple/dcp-ext-link.c
+index 763f1bf4f608..052c8c6411d9 100644
+--- a/drivers/gpu/drm/apple/dcp-ext-link.c
++++ b/drivers/gpu/drm/apple/dcp-ext-link.c
+@@ -407,11 +407,11 @@ int dcp_external_stop_locked(struct apple_dcp *dcp, u64 generation)
+ 		unsigned int i;
+ 
+ 		step = "draining the retained epoch";
+-		apple_rtkit_flush_rx(dcp->rtk);
++		dcp_rtkit_flush_rx(dcp);
+ 		for (i = 0; i < ARRAY_SIZE(endpoints); i++)
+ 			if (!IS_ERR_OR_NULL(endpoints[i]))
+ 				flush_workqueue(endpoints[i]->wq);
+-		apple_rtkit_flush_rx(dcp->rtk);
++		dcp_rtkit_flush_rx(dcp);
+ 		ret = iomfb_queue_settle(dcp, msecs_to_jiffies(5000));
+ 		for (i = 0; !ret && i < ARRAY_SIZE(endpoints); i++)
+ 			if (!IS_ERR_OR_NULL(endpoints[i]) && !afk_host_idle(endpoints[i]))
+diff --git a/drivers/gpu/drm/apple/dcp-firmware-test.c b/drivers/gpu/drm/apple/dcp-firmware-test.c
+index fd45be29f22e..4864a28c9bb4 100644
+--- a/drivers/gpu/drm/apple/dcp-firmware-test.c
++++ b/drivers/gpu/drm/apple/dcp-firmware-test.c
+@@ -2327,6 +2327,421 @@ static void dcp_ext_idle_fixed_phy_balance(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, phy->power_count, 0);
+ }
+ 
++#define DCP_IOMFB_RX_TEST_CAP	(DCP_IOMFB_RX_RING_SIZE + 8)
++
++struct dcp_iomfb_rx_test_ctx {
++	u64 msgs[DCP_IOMFB_RX_TEST_CAP];
++	unsigned int count;
++	unsigned int batches;
++	unsigned int max_batch;
++};
++
++static struct dcp_iomfb_rx_test_ctx *dcp_iomfb_rx_test_cur;
++
++static void dcp_iomfb_rx_test_batch_stub(struct apple_dcp *dcp,
++					 const struct dcp_iomfb_rx_entry *entries,
++					 unsigned int count)
++{
++	struct dcp_iomfb_rx_test_ctx *ctx = dcp_iomfb_rx_test_cur;
++	unsigned int i;
++
++	if (!ctx || READ_ONCE(dcp->quiescing))
++		return;
++	ctx->batches++;
++	if (count > ctx->max_batch)
++		ctx->max_batch = count;
++	for (i = 0; i < count && ctx->count < ARRAY_SIZE(ctx->msgs); i++)
++		ctx->msgs[ctx->count++] = entries[i].msg;
++}
++
++static void dcp_iomfb_rx_test_cleanup(void *data)
++{
++	struct dcp_iomfb_rx *rx = data;
++
++	dcp_iomfb_rx_test_cur = NULL;
++	dcp_iomfb_rx_destroy(rx);
++}
++
++/*
++ * Verify the IOMFB recv_message_early ring:
++ * - Non-IOMFB endpoints and uninitialized rings fall back (return false).
++ * - Back-to-back IOMFB words coalesce into batched iomfb_recv_msg_batch()
++ *   deliveries in strict FIFO order on the dedicated normal-priority queue.
++ * - Ring overflow returns false, forces subsequent words onto the slow path
++ *   while slow_pending > 0 so they cannot overtake overflowed words, drains
++ *   the ring before delivering slow-path messages, and restores fast-path
++ *   delivery once slow_pending returns to 0 (including under quiescing).
++ */
++static void dcp_iomfb_rx_ring_test(struct kunit *test)
++{
++	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
++	struct dcp_iomfb_rx *rx = kunit_kzalloc(test, sizeof(*rx), GFP_KERNEL);
++	struct dcp_iomfb_rx_test_ctx *ctx =
++		kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
++	unsigned int i;
++
++	KUNIT_ASSERT_NOT_NULL(test, dcp);
++	KUNIT_ASSERT_NOT_NULL(test, rx);
++	KUNIT_ASSERT_NOT_NULL(test, ctx);
++
++	/* Without an initialized ring, early RX falls back cleanly. */
++	KUNIT_EXPECT_FALSE(test, dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 1));
++	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
++
++	spin_lock_init(&rx->lock);
++	mutex_init(&rx->drain_lock);
++	INIT_WORK(&rx->work, dcp_iomfb_rx_work);
++	rx->deliver = dcp_iomfb_rx_test_batch_stub;
++	rx->dcp = dcp;
++	rx->wq = alloc_ordered_workqueue("dcp-iomfb-rx-test", 0);
++	KUNIT_ASSERT_NOT_NULL(test, rx->wq);
++	dcp->iomfb_rx = rx;
++	KUNIT_ASSERT_EQ(test,
++			kunit_add_action_or_reset(test,
++						  dcp_iomfb_rx_test_cleanup, rx),
++			0);
++
++	dcp_iomfb_rx_test_cur = ctx;
++
++	/* Non-IOMFB endpoints always fall back to RTKit's normal RX path. */
++	KUNIT_EXPECT_FALSE(test, dcp_recv_msg_early(dcp, 0x20, 0xdeadbeef));
++	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
++
++	/* Hold drain_lock to force a burst of 4 messages into one coalesced batch. */
++	mutex_lock(&rx->drain_lock);
++	for (i = 1; i <= 4; i++)
++		KUNIT_EXPECT_TRUE(test,
++				  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, i));
++	KUNIT_EXPECT_FALSE(test, dcp_iomfb_rx_drained(dcp));
++	mutex_unlock(&rx->drain_lock);
++
++	dcp_iomfb_rx_flush(dcp);
++	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
++	KUNIT_EXPECT_EQ(test, ctx->count, 4U);
++	KUNIT_EXPECT_EQ(test, ctx->batches, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->max_batch, 4U);
++	for (i = 0; i < 4; i++)
++		KUNIT_EXPECT_EQ(test, ctx->msgs[i], (u64)(i + 1));
++
++	/*
++	 * Fill the ring completely, overflow 2 messages to slow path, then verify
++	 * strict FIFO order across 1..259 and return to fast-path admission.
++	 */
++	memset(ctx, 0, sizeof(*ctx));
++	mutex_lock(&rx->drain_lock);
++	for (i = 1; i <= DCP_IOMFB_RX_RING_SIZE; i++)
++		KUNIT_ASSERT_TRUE(test,
++				  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, i));
++	KUNIT_EXPECT_FALSE(test,
++			   dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
++					      DCP_IOMFB_RX_RING_SIZE + 1));
++	KUNIT_EXPECT_FALSE(test,
++			   dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
++					      DCP_IOMFB_RX_RING_SIZE + 2));
++	KUNIT_EXPECT_EQ(test, rx->slow_pending, 2U);
++	KUNIT_EXPECT_FALSE(test, dcp_iomfb_rx_drained(dcp));
++	mutex_unlock(&rx->drain_lock);
++
++	/* Even if the worker drains the ring first, slow_pending blocks overtaking. */
++	dcp_iomfb_rx_flush(dcp);
++	KUNIT_EXPECT_FALSE(test, dcp_iomfb_rx_drained(dcp));
++	KUNIT_EXPECT_FALSE(test,
++			   dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
++					      DCP_IOMFB_RX_RING_SIZE + 3));
++	KUNIT_EXPECT_EQ(test, rx->slow_pending, 3U);
++
++	dcp_recv_msg_timed(dcp, IOMFB_ENDPOINT, DCP_IOMFB_RX_RING_SIZE + 1, 111);
++	KUNIT_EXPECT_EQ(test, rx->slow_pending, 2U);
++	dcp_recv_msg_timed(dcp, IOMFB_ENDPOINT, DCP_IOMFB_RX_RING_SIZE + 2, 222);
++	KUNIT_EXPECT_EQ(test, rx->slow_pending, 1U);
++	dcp_recv_msg_timed(dcp, IOMFB_ENDPOINT, DCP_IOMFB_RX_RING_SIZE + 3, 333);
++	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
++	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
++
++	/* Fast path accepts again once slow_pending returns to 0. */
++	KUNIT_EXPECT_TRUE(test,
++			  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT,
++					     DCP_IOMFB_RX_RING_SIZE + 4));
++	dcp_iomfb_rx_flush(dcp);
++	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
++	KUNIT_EXPECT_LE(test, ctx->max_batch, (unsigned int)DCP_IOMFB_RX_BATCH_SIZE);
++	KUNIT_ASSERT_EQ(test, ctx->count, DCP_IOMFB_RX_RING_SIZE + 4U);
++	for (i = 0; i < DCP_IOMFB_RX_RING_SIZE + 4U; i++)
++		KUNIT_EXPECT_EQ(test, ctx->msgs[i], (u64)(i + 1));
++
++	/*
++	 * Orderly quiesce (mailbox-off without crash) flushes already-queued
++	 * ring words so a final ACK is delivered, and clears slow_pending.
++	 */
++	memset(ctx, 0, sizeof(*ctx));
++	mutex_lock(&rx->drain_lock);
++	for (i = 0; i < 4; i++)
++		KUNIT_ASSERT_TRUE(test,
++				  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 500 + i));
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&rx->lock, flags);
++		rx->slow_pending = 1;
++		spin_unlock_irqrestore(&rx->lock, flags);
++	}
++	mutex_unlock(&rx->drain_lock);
++	dcp_iomfb_rx_quiesce(dcp, false);
++	KUNIT_EXPECT_EQ(test, ctx->count, 4U);
++	for (i = 0; i < 4; i++)
++		KUNIT_EXPECT_EQ(test, ctx->msgs[i], (u64)(500 + i));
++	KUNIT_EXPECT_EQ(test, rx->count, 0U);
++	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
++	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
++
++	/*
++	 * Crash quiesce discards queued ring words without executing them and
++	 * clears any leaked slow_pending counter.
++	 */
++	memset(ctx, 0, sizeof(*ctx));
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&rx->lock, flags);
++		for (i = 0; i < 4; i++)
++			rx->ring[i].msg = 600 + i;
++		rx->head = 0;
++		rx->count = 4;
++		rx->slow_pending = 2;
++		spin_unlock_irqrestore(&rx->lock, flags);
++	}
++	dcp_iomfb_rx_quiesce(dcp, true);
++	KUNIT_EXPECT_EQ(test, ctx->count, 0U);
++	KUNIT_EXPECT_EQ(test, rx->count, 0U);
++	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
++	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
++
++	/* Slow-path delivery under quiescing must still release slow_pending. */
++	mutex_lock(&rx->drain_lock);
++	for (i = 0; i < DCP_IOMFB_RX_RING_SIZE; i++)
++		KUNIT_ASSERT_TRUE(test,
++				  dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 1000 + i));
++	KUNIT_EXPECT_FALSE(test, dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 9999));
++	KUNIT_EXPECT_EQ(test, rx->slow_pending, 1U);
++	WRITE_ONCE(dcp->quiescing, true);
++	mutex_unlock(&rx->drain_lock);
++
++	dcp_recv_msg(dcp, IOMFB_ENDPOINT, 9999);
++	dcp_iomfb_rx_flush(dcp);
++	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
++	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
++
++	/* Close swallows subsequent early RX words and skips slow delivery. */
++	WRITE_ONCE(dcp->quiescing, false);
++	memset(ctx, 0, sizeof(*ctx));
++	dcp_iomfb_rx_close(dcp);
++	KUNIT_EXPECT_TRUE(test, rx->closed);
++	KUNIT_EXPECT_TRUE(test, dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 0xbeef));
++	KUNIT_EXPECT_EQ(test, rx->count, 0U);
++	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
++	dcp_recv_msg(dcp, IOMFB_ENDPOINT, 0xbeef);
++	dcp_iomfb_rx_flush(dcp);
++	KUNIT_EXPECT_EQ(test, ctx->count, 0U);
++	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
++
++	/* Reopen (rebind after unbind) restores normal early RX delivery. */
++	dcp_iomfb_rx_open(dcp);
++	KUNIT_EXPECT_FALSE(test, rx->closed);
++	KUNIT_EXPECT_EQ(test, rx->head, 0U);
++	KUNIT_EXPECT_EQ(test, rx->count, 0U);
++	KUNIT_EXPECT_EQ(test, rx->slow_pending, 0U);
++	KUNIT_EXPECT_TRUE(test, dcp_recv_msg_early(dcp, IOMFB_ENDPOINT, 0xcafe));
++	dcp_iomfb_rx_flush(dcp);
++	KUNIT_EXPECT_EQ(test, ctx->count, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->msgs[0], 0xcafeULL);
++	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
++}
++
++#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
++struct dcp_v27_rx_busy_stub_ctx {
++	struct apple_dcp *dcp;
++	struct apple_dart_v27_lease *fw_lease;
++	struct apple_dart_v27_lease *disp_lease;
++	struct apple_rtkit_v27_scope *rx_scope;
++	unsigned int fw_finishes;
++	unsigned int disp_finishes;
++	unsigned int rtkit_disarms;
++	bool inject_word_on_arm;
++	bool disarm_saw_stopped;
++	bool finish_saw_stopped;
++};
++
++static struct dcp_v27_rx_busy_stub_ctx *dcp_v27_rx_busy_cur;
++
++static int dcp_v27_rx_busy_power_ready_stub(struct device *dev)
++{
++	return 0;
++}
++
++static int dcp_v27_rx_busy_dart_claim_stub(struct device *dev,
++					   struct device *owner,
++					   struct device *scanout,
++					   bool display, bool retain,
++					   struct apple_dart_v27_lease **result)
++{
++	struct dcp_v27_rx_busy_stub_ctx *sctx = dcp_v27_rx_busy_cur;
++
++	*result = display ? sctx->disp_lease : sctx->fw_lease;
++	return 0;
++}
++
++static int dcp_v27_rx_busy_dart_finish_stub(struct apple_dart_v27_lease *lease,
++					    bool stopped)
++{
++	struct dcp_v27_rx_busy_stub_ctx *sctx = dcp_v27_rx_busy_cur;
++
++	if (stopped)
++		sctx->finish_saw_stopped = true;
++	if (lease == sctx->disp_lease)
++		sctx->disp_finishes++;
++	else if (lease == sctx->fw_lease)
++		sctx->fw_finishes++;
++	return 0;
++}
++
++static int dcp_v27_rx_busy_rtkit_arm_stub(struct apple_rtkit *rtk,
++					  struct apple_rtkit_v27_scope **rx)
++{
++	struct dcp_v27_rx_busy_stub_ctx *sctx = dcp_v27_rx_busy_cur;
++
++	*rx = sctx->rx_scope;
++	if (sctx->inject_word_on_arm)
++		dcp_recv_msg_early(sctx->dcp, IOMFB_ENDPOINT, 0x1111);
++	return 0;
++}
++
++static int dcp_v27_rx_busy_rtkit_disarm_stub(struct apple_rtkit_v27_scope *rx,
++					     bool stopped)
++{
++	struct dcp_v27_rx_busy_stub_ctx *sctx = dcp_v27_rx_busy_cur;
++
++	if (stopped)
++		sctx->disarm_saw_stopped = true;
++	if (rx == sctx->rx_scope)
++		sctx->rtkit_disarms++;
++	return 0;
++}
++
++static void dcp_v27_rx_busy_stub_cleanup(void *data)
++{
++	dcp_v27_rx_busy_cur = NULL;
++}
++
++/*
++ * Verify the final V27 late sleep gates refuse sleep when an IOMFB word sits
++ * undrained in the early RX ring (e.g. arriving on the IRQF_NO_SUSPEND mailbox
++ * IRQ between dcp_v27_sleep_settle() and apple_rtkit_v27_arm()).
++ */
++static void dcp_v27_late_iomfb_rx_busy_test(struct kunit *test)
++{
++	struct device *dev = kunit_device_register(test, "dcp-v27-rx-busy-test");
++	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
++	struct dcp_iomfb_rx *rx = kunit_kzalloc(test, sizeof(*rx), GFP_KERNEL);
++	struct dcp_iomfb_rx_test_ctx *rctx =
++		kunit_kzalloc(test, sizeof(*rctx), GFP_KERNEL);
++	struct dcp_v27_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
++	struct dcp_v27_rx_busy_stub_ctx *sctx =
++		kunit_kzalloc(test, sizeof(*sctx), GFP_KERNEL);
++	void __iomem *coproc_reg =
++		(void __iomem *)kunit_kzalloc(test, 0x100, GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
++	KUNIT_ASSERT_NOT_NULL(test, dcp);
++	KUNIT_ASSERT_NOT_NULL(test, rx);
++	KUNIT_ASSERT_NOT_NULL(test, rctx);
++	KUNIT_ASSERT_NOT_NULL(test, s);
++	KUNIT_ASSERT_NOT_NULL(test, sctx);
++	KUNIT_ASSERT_NOT_NULL(test, coproc_reg);
++
++	dcp->dev = dev;
++	dcp->coproc_reg = coproc_reg;
++	writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN,
++	       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
++
++	spin_lock_init(&rx->lock);
++	mutex_init(&rx->drain_lock);
++	INIT_WORK(&rx->work, dcp_iomfb_rx_work);
++	rx->deliver = dcp_iomfb_rx_test_batch_stub;
++	rx->dcp = dcp;
++	rx->wq = alloc_ordered_workqueue("dcp-v27-rx-busy-test", 0);
++	KUNIT_ASSERT_NOT_NULL(test, rx->wq);
++	dcp->iomfb_rx = rx;
++	dcp_iomfb_rx_test_cur = rctx;
++	KUNIT_ASSERT_EQ(test,
++			kunit_add_action_or_reset(test,
++						  dcp_iomfb_rx_test_cleanup, rx),
++			0);
++
++	sctx->dcp = dcp;
++	sctx->fw_lease = (struct apple_dart_v27_lease *)(uintptr_t)0x1000;
++	sctx->disp_lease = (struct apple_dart_v27_lease *)(uintptr_t)0x2000;
++	sctx->rx_scope = (struct apple_rtkit_v27_scope *)(uintptr_t)0x3000;
++	sctx->inject_word_on_arm = true;
++	dcp_v27_rx_busy_cur = sctx;
++	KUNIT_ASSERT_EQ(test,
++			kunit_add_action_or_reset(test,
++						  dcp_v27_rx_busy_stub_cleanup,
++						  NULL),
++			0);
++
++	kunit_activate_static_stub(test, dcp_v27_late_power_ready,
++				   dcp_v27_rx_busy_power_ready_stub);
++	kunit_activate_static_stub(test, dcp_v27_late_dart_claim,
++				   dcp_v27_rx_busy_dart_claim_stub);
++	kunit_activate_static_stub(test, dcp_v27_late_dart_finish,
++				   dcp_v27_rx_busy_dart_finish_stub);
++	kunit_activate_static_stub(test, dcp_v27_late_rtkit_arm,
++				   dcp_v27_rx_busy_rtkit_arm_stub);
++	kunit_activate_static_stub(test, dcp_v27_late_rtkit_disarm,
++				   dcp_v27_rx_busy_rtkit_disarm_stub);
++
++	/*
++	 * Arm gate: a word arriving right before RTKit holds RX leaves the ring
++	 * non-empty; dcp_v27_late_arm() must disarm RTKit, release both DART
++	 * leases, keep V27_PREPARED, and return -EBUSY.
++	 */
++	s->dcp = dcp;
++	s->phase = V27_PREPARED;
++	mutex_lock(&rx->drain_lock);
++	KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(s), -EBUSY);
++	KUNIT_EXPECT_EQ(test, (int)s->phase, (int)V27_PREPARED);
++	KUNIT_EXPECT_PTR_EQ(test, s->rx, NULL);
++	KUNIT_EXPECT_PTR_EQ(test, s->display, NULL);
++	KUNIT_EXPECT_PTR_EQ(test, s->firmware, NULL);
++	KUNIT_EXPECT_EQ(test, sctx->rtkit_disarms, 1U);
++	KUNIT_EXPECT_EQ(test, sctx->disp_finishes, 1U);
++	KUNIT_EXPECT_EQ(test, sctx->fw_finishes, 1U);
++	KUNIT_EXPECT_FALSE(test, sctx->disarm_saw_stopped);
++	KUNIT_EXPECT_FALSE(test, sctx->finish_saw_stopped);
++
++	/*
++	 * Check gate: with that word still queued in the ring, both uncommitted
++	 * and committed dcp_v27_late_check() refuse with -EBUSY before reaching
++	 * dcp_v27_sleep_inventory() (which returns -EUCLEAN via sleep_v27_unhandled).
++	 */
++	s->phase = V27_ARMED;
++	s->power_off = true;
++	s->closed = GENMASK(DCP_V27_SLEEP_ENDPOINTS - 1, 0);
++	WRITE_ONCE(dcp->sleep_v27_closed, true);
++	WRITE_ONCE(dcp->sleep_v27_unhandled, true);
++	KUNIT_EXPECT_EQ(test, dcp_v27_late_check(s, false), -EBUSY);
++	KUNIT_EXPECT_EQ(test, dcp_v27_late_check(s, true), -EBUSY);
++	mutex_unlock(&rx->drain_lock);
++
++	/* Once the ring drains, the ring guard no longer returns -EBUSY. */
++	dcp_iomfb_rx_flush(dcp);
++	KUNIT_EXPECT_TRUE(test, dcp_iomfb_rx_drained(dcp));
++	KUNIT_EXPECT_EQ(test, rctx->count, 1U);
++	KUNIT_EXPECT_EQ(test, rctx->msgs[0], 0x1111ULL);
++	KUNIT_EXPECT_EQ(test, dcp_v27_late_check(s, true), -EUCLEAN);
++}
++#endif
++
+ static struct kunit_case dcp_firmware_cases[] = {
+ 	KUNIT_CASE(dcp_firmware_13_5_compat),
+ 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
+@@ -2353,7 +2768,9 @@ static struct kunit_case dcp_firmware_cases[] = {
+ 	KUNIT_CASE(dcp_ext_idle_legacy_wake_failures),
+ 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
+ 	KUNIT_CASE(dcp_ext_idle_fixed_phy_balance),
++	KUNIT_CASE(dcp_iomfb_rx_ring_test),
+ #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
++	KUNIT_CASE(dcp_v27_late_iomfb_rx_busy_test),
+ 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
+ 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
+ #endif
+diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
+index 45ec46a6e64a..c9733da6dc1e 100644
+--- a/drivers/gpu/drm/apple/dcp-internal.h
++++ b/drivers/gpu/drm/apple/dcp-internal.h
+@@ -153,6 +153,35 @@ struct iomfb_transaction {
+ 	/* Completed and displayed on every engine it was sent to */
+ 	bool shown;
+ };
++
++#define DCP_IOMFB_RX_RING_SIZE	256
++#define DCP_IOMFB_RX_BATCH_SIZE	16
++
++struct dcp_iomfb_rx_entry {
++	u64 msg;
++	u64 rx_ns;
++};
++
++struct dcp_iomfb_rx {
++	/* Protects ring[], head, count, slow_pending, draining, and closed. */
++	spinlock_t lock;
++	/* Serializes batch[] and ordered draining between rx->wq and slow path. */
++	struct mutex drain_lock;
++	struct dcp_iomfb_rx_entry ring[DCP_IOMFB_RX_RING_SIZE];
++	struct dcp_iomfb_rx_entry batch[DCP_IOMFB_RX_BATCH_SIZE];
++	unsigned int head;
++	unsigned int count;
++	unsigned int slow_pending;
++	bool draining;
++	bool closed;
++	void (*deliver)(struct apple_dcp *dcp,
++			const struct dcp_iomfb_rx_entry *entries,
++			unsigned int count);
++	struct workqueue_struct *wq;
++	struct work_struct work;
++	struct apple_dcp *dcp;
++};
++
+ struct apple_dcp_typec_port;
+ 
+ void dcp_swap_watchdog_arm(struct apple_dcp *dcp);
+@@ -1640,6 +1669,8 @@ struct apple_dcp {
+ 	u64 v27_blm_swaps;
+ 	/* Messages from the coprocessor are held in the mailbox for sleep. */
+ 	bool rx_held;
++	/* Pre-allocated ring and ordered drain workqueue for IOMFB RTKit RX. */
++	struct dcp_iomfb_rx *iomfb_rx;
+ 
+ 	/* A firmware-driven suspend stops the firmware, see dcp_s2r_suspend(). */
+ 	struct apple_dcp_afkep *sleep_v27_ep[0x20];
+@@ -2458,6 +2489,15 @@ int iomfb_queue_callback(struct apple_dcp *dcp, dcp_callback_t callback,
+ 			 const void *data, size_t size, void *cookie);
+ void iomfb_queue_init(struct apple_dcp *dcp);
+ void iomfb_queue_stop(struct apple_dcp *dcp);
++void iomfb_recv_msg_batch(struct apple_dcp *dcp,
++			  const struct dcp_iomfb_rx_entry *entries,
++			  unsigned int count);
++void dcp_iomfb_rx_open(struct apple_dcp *dcp);
++void dcp_iomfb_rx_flush(struct apple_dcp *dcp);
++bool dcp_iomfb_rx_drained(struct apple_dcp *dcp);
++void dcp_rtkit_flush_rx(struct apple_dcp *dcp);
++void dcp_rtkit_mailbox_off(struct apple_dcp *dcp);
++int dcp_rtkit_sleep_stop(struct apple_dcp *dcp, void __iomem *control);
+ void iomfb_reset_transport(struct apple_dcp *dcp);
+ void iomfb_channels_reset(struct apple_dcp *dcp);
+ bool iomfb_queue_drain(struct apple_dcp *dcp, unsigned long timeout);
+diff --git a/drivers/gpu/drm/apple/dcp-sleep-internal.h b/drivers/gpu/drm/apple/dcp-sleep-internal.h
+index fff390900b8e..703e5381e7e5 100644
+--- a/drivers/gpu/drm/apple/dcp-sleep-internal.h
++++ b/drivers/gpu/drm/apple/dcp-sleep-internal.h
+@@ -116,6 +116,14 @@ unsigned long dcp_v27_ext_round(struct apple_dcp *dcp, enum dcp_v27_ext_wake_mod
+ 				int *err_out);
+ bool dcp_v27_rtkit_live(struct apple_dcp *dcp);
+ int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, enum dcp_v27_ext_wake_mode mode);
++int dcp_v27_late_power_ready(struct device *dev);
++int dcp_v27_late_dart_claim(struct device *dev, struct device *owner,
++			    struct device *scanout, bool display, bool retain,
++			    struct apple_dart_v27_lease **result);
++int dcp_v27_late_dart_finish(struct apple_dart_v27_lease *lease, bool stopped);
++int dcp_v27_late_rtkit_arm(struct apple_rtkit *rtk,
++			   struct apple_rtkit_v27_scope **rx);
++int dcp_v27_late_rtkit_disarm(struct apple_rtkit_v27_scope *rx, bool stopped);
+ int dcp_v27_late_arm(void *data);
+ int dcp_v27_late_check(void *data, bool committed);
+ int dcp_v27_late_stop(void *data);
+diff --git a/drivers/gpu/drm/apple/dcp-t6030-ext272.c b/drivers/gpu/drm/apple/dcp-t6030-ext272.c
+index 76e6337f11e6..15db9a91f9fc 100644
+--- a/drivers/gpu/drm/apple/dcp-t6030-ext272.c
++++ b/drivers/gpu/drm/apple/dcp-t6030-ext272.c
+@@ -287,7 +287,7 @@ static void dcp_ext272_drain(struct apple_dcp *dcp)
+ 	struct apple_dcp_afkep *ep;
+ 	unsigned int i;
+ 
+-	apple_rtkit_flush_rx(dcp->rtk);
++	dcp_rtkit_flush_rx(dcp);
+ 	for (i = ARRAY_SIZE(dcp->v27_early_svc_ep); i-- > 0;) {
+ 		ep = READ_ONCE(dcp->v27_early_svc_ep[i]);
+ 		if (ep)
+@@ -295,7 +295,7 @@ static void dcp_ext272_drain(struct apple_dcp *dcp)
+ 	}
+ 	if (!IS_ERR_OR_NULL(dcp->systemep))
+ 		flush_workqueue(dcp->systemep->wq);
+-	apple_rtkit_flush_rx(dcp->rtk);
++	dcp_rtkit_flush_rx(dcp);
+ }
+ 
+ /* Each started endpoint with every command answered within @ms, or the first that is not */
+@@ -564,6 +564,7 @@ int dcp_ext272_probe(struct apple_dcp *dcp)
+ 	if (ret)
+ 		goto refuse;
+ 	control = readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
++	dcp_iomfb_rx_open(dcp);
+ 	dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0, &dcp_rtkit_ops);
+ 	why = "RTKit did not initialize";
+ 	if (IS_ERR(dcp->rtk)) {
+@@ -602,7 +603,7 @@ int dcp_ext272_probe(struct apple_dcp *dcp)
+ stop:
+ 	/* A started firmware with no session: stopped cold, left as it is until reboot. */
+ 	if (dcp->rtk)
+-		apple_rtkit_mailbox_off(dcp->rtk);
++		dcp_rtkit_mailbox_off(dcp);
+ 	dcp_s2r_cpu_stop(dcp);
+ 	x->stopped = true;
+ 	x->cold = true;
+@@ -621,7 +622,7 @@ static void dcp_ext272_stop_cold(struct apple_dcp *dcp)
+ 	struct dcp_ext272 *x = dcp->ext272;
+ 
+ 	if (!IS_ERR_OR_NULL(dcp->rtk)) {
+-		apple_rtkit_mailbox_off(dcp->rtk);
++		dcp_rtkit_mailbox_off(dcp);
+ 		dcp_ext272_drain(dcp);
+ 	}
+ 	dcp_s2r_cpu_stop(dcp);
+@@ -717,7 +718,7 @@ int dcp_ext272_suspend(struct apple_dcp *dcp)
+ 				 status & APPLE_DCP_COPROC_CPU_STATUS_IDLE, 100, 5000);
+ 	dcp_ext272_step(x, "cpu-idle", ret);
+ 	/* RX off, then RUN off twice, as macOS. */
+-	apple_rtkit_mailbox_off(dcp->rtk);
++	dcp_rtkit_mailbox_off(dcp);
+ 	dcp_ext272_drain(dcp);
+ 	dcp_s2r_cpu_stop(dcp);
+ 	x->stopped = true;
+@@ -779,7 +780,7 @@ static int dcp_ext272_wake_cycle(struct apple_dcp *dcp)
+ 	ret = readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS, status,
+ 				 status & APPLE_DCP_COPROC_CPU_STATUS_IDLE, 100, 5000);
+ 	dcp_ext272_step(x, "cyc-cpu", ret);
+-	apple_rtkit_mailbox_off(dcp->rtk);
++	dcp_rtkit_mailbox_off(dcp);
+ 	dcp_ext272_drain(dcp);
+ 	dcp_s2r_cpu_stop(dcp);
+ 	x->stopped = true;
+diff --git a/drivers/gpu/drm/apple/dcp-v27-sleep.c b/drivers/gpu/drm/apple/dcp-v27-sleep.c
+index d172e1eafd37..46a03e647c81 100644
+--- a/drivers/gpu/drm/apple/dcp-v27-sleep.c
++++ b/drivers/gpu/drm/apple/dcp-v27-sleep.c
+@@ -615,6 +615,12 @@ static int dcp_v27_ext_release(struct apple_dcp *dcp)
+ 	return 1;
+ }
+ 
++static bool dcp_v27_rx_drained(struct apple_dcp *dcp)
++{
++	return apple_rtkit_v27_rx_drained(dcp->rtk) &&
++	       dcp_iomfb_rx_drained(dcp);
++}
++
+ /*
+  * What the release leaves behind: the connectors' hotplug work, which makes its own calls to
+  * the processor (the audio service, the port's release), the firmware's unplug notices and
+@@ -637,7 +643,7 @@ static bool dcp_v27_ext_busy(struct apple_dcp *dcp, char *what, size_t len)
+ 		return true;
+ 	}
+ #endif
+-	if (!apple_rtkit_v27_rx_drained(dcp->rtk)) {
++	if (!dcp_v27_rx_drained(dcp)) {
+ 		strscpy(what, "messages from the processor", len);
+ 		return true;
+ 	}
+@@ -1037,8 +1043,8 @@ static int dcp_v27_sleep_settle(struct apple_dcp *dcp)
+ 		ret = dcp_v27_sleep_inventory(dcp);
+ 		if (ret)
+ 			return ret;
+-		ret = read_poll_timeout(apple_rtkit_v27_rx_drained, drained, drained,
+-			1000, 250000, false, dcp->rtk);
++		ret = read_poll_timeout(dcp_v27_rx_drained, drained, drained,
++			1000, 250000, false, dcp);
+ 		if (ret)
+ 			goto timed_out;
+ 		ret = iomfb_queue_settle(dcp, msecs_to_jiffies(1000));
+@@ -1057,7 +1063,7 @@ static int dcp_v27_sleep_settle(struct apple_dcp *dcp)
+ 		/* Before IDLE this is a snapshot; after mailbox_off RX is detached and
+ 		 * synchronized. The same check then closes the accepted-callback lifetime.
+ 		 */
+-		if (apple_rtkit_v27_rx_drained(dcp->rtk)) {
++		if (dcp_v27_rx_drained(dcp)) {
+ 			/* What the last messages' handlers left unhandled, read after they returned. */
+ 			ret = dcp_v27_sleep_inventory(dcp);
+ 			if (ret)
+@@ -1493,6 +1499,44 @@ static bool dcp_v27_ext_dark(const struct dcp_v27_sleep *s)
+ 	return s && (s->ext_failed_dark || s->ext_idle_dark);
+ }
+ 
++VISIBLE_IF_KUNIT int dcp_v27_late_power_ready(struct device *dev)
++{
++	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_late_power_ready, dev);
++	return apple_sleep_display_v27_power_ready(dev);
++}
++
++VISIBLE_IF_KUNIT int dcp_v27_late_dart_claim(struct device *dev,
++					     struct device *owner,
++					     struct device *scanout,
++					     bool display, bool retain,
++					     struct apple_dart_v27_lease **result)
++{
++	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_late_dart_claim, dev, owner, scanout,
++				   display, retain, result);
++	return apple_dart_v27_claim(dev, owner, scanout, display, retain, result);
++}
++
++VISIBLE_IF_KUNIT int dcp_v27_late_dart_finish(struct apple_dart_v27_lease *lease,
++					      bool stopped)
++{
++	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_late_dart_finish, lease, stopped);
++	return apple_dart_v27_finish(lease, stopped);
++}
++
++VISIBLE_IF_KUNIT int dcp_v27_late_rtkit_arm(struct apple_rtkit *rtk,
++					    struct apple_rtkit_v27_scope **rx)
++{
++	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_late_rtkit_arm, rtk, rx);
++	return apple_rtkit_v27_arm(rtk, rx);
++}
++
++VISIBLE_IF_KUNIT int dcp_v27_late_rtkit_disarm(struct apple_rtkit_v27_scope *rx,
++					       bool stopped)
++{
++	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_late_rtkit_disarm, rx, stopped);
++	return apple_rtkit_v27_disarm(rx, stopped);
++}
++
+ VISIBLE_IF_KUNIT int dcp_v27_late_arm(void *data)
+ {
+ 	struct dcp_v27_sleep *s = data;
+@@ -1507,36 +1551,45 @@ VISIBLE_IF_KUNIT int dcp_v27_late_arm(void *data)
+ 		s->phase = V27_ARMED;
+ 		return 0;
+ 	}
+-	ret = apple_sleep_display_v27_power_ready(dcp->dev);
++	ret = dcp_v27_late_power_ready(dcp->dev);
+ 	if (ret) {
+ 		dev_info(dcp->dev, "V27 arm: power ready %d\n", ret);
+ 		return ret;
+ 	}
+-	ret = apple_dart_v27_claim(dcp->s2r_dcp_dart, dcp->dev, NULL, false, false, &s->firmware);
++	ret = dcp_v27_late_dart_claim(dcp->s2r_dcp_dart, dcp->dev, NULL, false,
++				      false, &s->firmware);
+ 	if (ret) {
+ 		dev_info(dcp->dev, "V27 arm: firmware DART %d\n", ret);
+ 		return ret;
+ 	}
+ 	if (!s->display_early)
+-		ret = apple_dart_v27_claim(dcp->s2r_disp_dart, dcp->dev, s->scanout, true,
++		ret = dcp_v27_late_dart_claim(dcp->s2r_disp_dart, dcp->dev, s->scanout, true,
+ 			dcp_v27_external(dcp), &s->display);
+ 	if (ret)
+ 		dev_info(dcp->dev, "V27 arm: display DART %d\n", ret);
+ 	if (!ret) {
+-		ret = apple_rtkit_v27_arm(dcp->rtk, &s->rx);
+-		if (ret)
++		ret = dcp_v27_late_rtkit_arm(dcp->rtk, &s->rx);
++		if (ret) {
+ 			dev_info(dcp->dev, "V27 arm: RTKit %d\n", ret);
+-		else
++		} else if (!dcp_iomfb_rx_drained(dcp)) {
++			dev_info(dcp->dev, "V27 arm: IOMFB RX busy\n");
++			undo = dcp_v27_late_rtkit_disarm(s->rx, false);
++			s->rx = NULL;
++			if (undo)
++				return dcp_v27_fail(s, undo);
++			ret = -EBUSY;
++		} else {
+ 			apple_rtkit_v27_set_after_ap(s->rx, dcp_v27_secure_idle_atomic, dcp);
++		}
+ 	}
+ 	if (ret) {
+ 		if (s->display && !s->display_early) {
+-			undo = apple_dart_v27_finish(s->display, false);
++			undo = dcp_v27_late_dart_finish(s->display, false);
+ 			if (undo)
+ 				return dcp_v27_fail(s, undo);
+ 			s->display = NULL;
+ 		}
+-		undo = apple_dart_v27_finish(s->firmware, false);
++		undo = dcp_v27_late_dart_finish(s->firmware, false);
+ 		if (undo)
+ 			return dcp_v27_fail(s, undo);
+ 		s->firmware = NULL;
+@@ -1579,6 +1632,7 @@ VISIBLE_IF_KUNIT int dcp_v27_late_check(void *data, bool committed)
+ 	if (s->phase != V27_ARMED || !s->power_off ||
+ 	    s->closed != GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0) ||
+ 	    !READ_ONCE(dcp->sleep_v27_closed) || READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
++	    !dcp_iomfb_rx_drained(dcp) ||
+ 	    !(readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) & APPLE_DCP_COPROC_CPU_CONTROL_RUN))
+ 		return -EBUSY;
+ 	ret = dcp_v27_sleep_inventory(dcp);
+@@ -2224,7 +2278,7 @@ static void dcp_v27_ext_idle_mailbox_stop(struct apple_dcp *dcp)
+ 		dcp_secure_poll_stop(dcp);
+ 		apple_rtkit_mailbox_off(dcp->secure_rtk);
+ 	}
+-	apple_rtkit_mailbox_off(dcp->rtk);
++	dcp_rtkit_mailbox_off(dcp);
+ }
+ 
+ static void dcp_v27_ext_idle_drain_endpoints(struct apple_dcp *dcp)
+@@ -2361,7 +2415,7 @@ int dcp_v27_ext_idle_off(struct apple_dcp *dcp)
+ 	 * IOMFB callback ACK or AFK reply completes before strict idle closes
+ 	 * application TX.
+ 	 */
+-	apple_rtkit_flush_rx(dcp->rtk);
++	dcp_rtkit_flush_rx(dcp);
+ 	ret = dcp_v27_sleep_settle(dcp);
+ 	if (ret) {
+ 		dev_warn(dcp->dev, "dcpext idle: V27 pre-idle settle failed: %d\n", ret);
+@@ -2397,7 +2451,7 @@ int dcp_v27_ext_idle_off(struct apple_dcp *dcp)
+ 	 */
+ 	apple_rtkit_set_recv_enabled(dcp->rtk, false);
+ 	apple_rtkit_hold_rx(dcp->rtk);
+-	apple_rtkit_flush_rx(dcp->rtk);
++	dcp_rtkit_flush_rx(dcp);
+ 	ret = dcp_v27_sleep_settle(dcp);
+ 	if (!ret && atomic_read(&dcp->tx_errors) != tx_errors)
+ 		ret = -EIO;
+@@ -2593,7 +2647,7 @@ VISIBLE_IF_KUNIT int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp)
+ 		s->closed |= BIT(i);
+ 	}
+ 
+-	apple_rtkit_flush_rx(dcp->rtk);
++	dcp_rtkit_flush_rx(dcp);
+ 	ret = dcp_v27_sleep_settle(dcp);
+ 	if (ret) {
+ 		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle pre-idle settle failed: %d\n", ret);
+@@ -2621,7 +2675,7 @@ VISIBLE_IF_KUNIT int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp)
+ 
+ 	apple_rtkit_set_recv_enabled(dcp->rtk, false);
+ 	apple_rtkit_hold_rx(dcp->rtk);
+-	apple_rtkit_flush_rx(dcp->rtk);
++	dcp_rtkit_flush_rx(dcp);
+ 	ret = dcp_v27_sleep_settle(dcp);
+ 	if (!ret && atomic_read(&dcp->tx_errors) != tx_errors)
+ 		ret = -EIO;
+@@ -3354,7 +3408,7 @@ static void dcp_v27_early_services_flush(struct apple_dcp *dcp)
+ {
+ 	unsigned int i;
+ 
+-	apple_rtkit_flush_rx(dcp->rtk);
++	dcp_rtkit_flush_rx(dcp);
+ 	for (i = 0; i < ARRAY_SIZE(dcp->v27_early_svc_ep); i++) {
+ 		struct apple_dcp_afkep *ep = READ_ONCE(dcp->v27_early_svc_ep[i]);
+ 
+@@ -3459,9 +3513,9 @@ static unsigned int dcp_v27_early_endpoints_busy(struct apple_dcp *dcp, unsigned
+ 	unsigned int n = dcp_v27_early_endpoints(dcp, eps, ARRAY_SIZE(eps)), i;
+ 
+ 	for (;;) {
+-		apple_rtkit_flush_rx(dcp->rtk);
++		dcp_rtkit_flush_rx(dcp);
+ 		dcp_v27_early_endpoints_flush(dcp);
+-		apple_rtkit_flush_rx(dcp->rtk);
++		dcp_rtkit_flush_rx(dcp);
+ 		for (i = 0; i < n && afk_host_idle(eps[i]); i++)
+ 			;
+ 		if (i == n)
+@@ -3847,7 +3901,7 @@ static int dcp_v27_early_stop(struct apple_dcp *dcp, struct dcp_v27_early *e)
+ 			status);
+ 		return ret;
+ 	}
+-	apple_rtkit_mailbox_off(dcp->rtk);
++	dcp_rtkit_mailbox_off(dcp);
+ 	dcp_v27_early_endpoints_flush(dcp);
+ 	dcp_s2r_cpu_stop(dcp);
+ 	e->stopped = true;
+diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
+index e7f6cd069f4b..5c0405a81143 100644
+--- a/drivers/gpu/drm/apple/dcp.c
++++ b/drivers/gpu/drm/apple/dcp.c
+@@ -710,6 +710,8 @@ static void dcp_rtkit_free(struct apple_rtkit *rtk, bool retain)
+ 		apple_rtkit_free(rtk);
+ }
+ 
++static void dcp_iomfb_rx_close(struct apple_dcp *dcp);
++
+ void dcp_release_rtkit(void *data)
+ {
+ 	struct apple_dcp *dcp = data;
+@@ -726,8 +728,10 @@ void dcp_release_rtkit(void *data)
+ 	}
+ 	if (retain) {
+ 		WRITE_ONCE(dcp->quiescing, true);
++		dcp_iomfb_rx_close(dcp);
+ 		dcp_rtkit_free(dcp->rtk, true);
+ 	} else {
++		dcp_iomfb_rx_close(dcp);
+ 		dcp_rtkit_free(dcp->rtk, false);
+ 		iomfb_free_shmem(dcp);
+ 	}
+@@ -2339,12 +2343,286 @@ void dcp_swap_watchdog_complete(struct apple_dcp *dcp)
+ 	dcp_takeover_adopt_proven(dcp);
+ }
+ 
+-static void dcp_recv_msg(void *cookie, u8 endpoint, u64 message)
++static void dcp_iomfb_rx_drain_locked(struct dcp_iomfb_rx *rx)
++{
++	struct apple_dcp *dcp = rx->dcp;
++	unsigned long flags;
++	unsigned int n, i;
++
++	lockdep_assert_held(&rx->drain_lock);
++
++	for (;;) {
++		spin_lock_irqsave(&rx->lock, flags);
++		if (rx->closed) {
++			rx->head = 0;
++			rx->count = 0;
++			rx->draining = false;
++			spin_unlock_irqrestore(&rx->lock, flags);
++			break;
++		}
++		n = min(rx->count, DCP_IOMFB_RX_BATCH_SIZE);
++		if (!n) {
++			rx->draining = false;
++			spin_unlock_irqrestore(&rx->lock, flags);
++			break;
++		}
++		rx->draining = true;
++		for (i = 0; i < n; i++) {
++			rx->batch[i] = rx->ring[rx->head];
++			rx->head = (rx->head + 1) & (DCP_IOMFB_RX_RING_SIZE - 1);
++		}
++		rx->count -= n;
++		spin_unlock_irqrestore(&rx->lock, flags);
++
++		(rx->deliver ?: iomfb_recv_msg_batch)(dcp, rx->batch, n);
++	}
++}
++
++static void dcp_iomfb_rx_work(struct work_struct *work)
++{
++	struct dcp_iomfb_rx *rx = container_of(work, struct dcp_iomfb_rx, work);
++
++	guard(mutex)(&rx->drain_lock);
++	dcp_iomfb_rx_drain_locked(rx);
++}
++
++void dcp_iomfb_rx_flush(struct apple_dcp *dcp)
++{
++	if (dcp && dcp->iomfb_rx && dcp->iomfb_rx->wq)
++		flush_work(&dcp->iomfb_rx->work);
++}
++
++static void dcp_iomfb_rx_quiesce(struct apple_dcp *dcp, bool discard)
++{
++	struct dcp_iomfb_rx *rx = dcp ? dcp->iomfb_rx : NULL;
++	unsigned long flags;
++
++	if (!rx)
++		return;
++
++	/*
++	 * Mailbox RX is already detached and RTKit's queue is flushed. After a
++	 * crash discard queued-but-unstarted ring words; on an orderly stop
++	 * flush them first so already-accepted messages (such as a final ACK)
++	 * are delivered, matching apple_rtkit_mailbox_off(). Clear slow_pending
++	 * afterward in case RTKit dropped overflow work.
++	 */
++	if (discard) {
++		spin_lock_irqsave(&rx->lock, flags);
++		rx->head = 0;
++		rx->count = 0;
++		spin_unlock_irqrestore(&rx->lock, flags);
++	}
++
++	dcp_iomfb_rx_flush(dcp);
++
++	spin_lock_irqsave(&rx->lock, flags);
++	rx->head = 0;
++	rx->count = 0;
++	rx->slow_pending = 0;
++	spin_unlock_irqrestore(&rx->lock, flags);
++}
++
++void dcp_iomfb_rx_open(struct apple_dcp *dcp)
++{
++	struct dcp_iomfb_rx *rx = dcp ? dcp->iomfb_rx : NULL;
++	unsigned long flags;
++
++	if (!rx)
++		return;
++
++	spin_lock_irqsave(&rx->lock, flags);
++	rx->head = 0;
++	rx->count = 0;
++	rx->slow_pending = 0;
++	rx->closed = false;
++	spin_unlock_irqrestore(&rx->lock, flags);
++}
++
++static void dcp_iomfb_rx_close(struct apple_dcp *dcp)
++{
++	struct dcp_iomfb_rx *rx = dcp ? dcp->iomfb_rx : NULL;
++	unsigned long flags;
++
++	if (!rx)
++		return;
++
++	spin_lock_irqsave(&rx->lock, flags);
++	rx->closed = true;
++	rx->head = 0;
++	rx->count = 0;
++	spin_unlock_irqrestore(&rx->lock, flags);
++
++	dcp_iomfb_rx_flush(dcp);
++}
++
++bool dcp_iomfb_rx_drained(struct apple_dcp *dcp)
++{
++	struct dcp_iomfb_rx *rx = dcp ? dcp->iomfb_rx : NULL;
++	unsigned long flags;
++	bool drained;
++
++	if (!rx)
++		return true;
++
++	spin_lock_irqsave(&rx->lock, flags);
++	drained = !rx->count && !rx->slow_pending && !rx->draining;
++	spin_unlock_irqrestore(&rx->lock, flags);
++	return drained;
++}
++
++void dcp_rtkit_flush_rx(struct apple_dcp *dcp)
++{
++	apple_rtkit_flush_rx(dcp->rtk);
++	dcp_iomfb_rx_flush(dcp);
++}
++
++void dcp_rtkit_mailbox_off(struct apple_dcp *dcp)
++{
++	bool crashed = READ_ONCE(dcp->crashed) ||
++		       (dcp->rtk && apple_rtkit_is_crashed(dcp->rtk));
++
++	apple_rtkit_mailbox_off(dcp->rtk);
++	dcp_iomfb_rx_quiesce(dcp, crashed);
++}
++
++int dcp_rtkit_sleep_stop(struct apple_dcp *dcp, void __iomem *control)
++{
++	int ret;
++
++	dcp_iomfb_rx_flush(dcp);
++	ret = apple_rtkit_sleep_stop(dcp->rtk, control);
++	if (!ret)
++		dcp_iomfb_rx_quiesce(dcp, false);
++	return ret;
++}
++
++static void dcp_iomfb_rx_destroy(void *data)
++{
++	struct dcp_iomfb_rx *rx = data;
++
++	if (rx->dcp && rx->dcp->iomfb_rx == rx)
++		rx->dcp->iomfb_rx = NULL;
++	if (rx->wq) {
++		destroy_workqueue(rx->wq);
++		rx->wq = NULL;
++	}
++}
++
++static int dcp_iomfb_rx_init(struct apple_dcp *dcp, struct device *dev)
++{
++	struct dcp_iomfb_rx *rx;
++	int ret;
++
++	rx = devm_kzalloc(dev, sizeof(*rx), GFP_KERNEL);
++	if (!rx)
++		return -ENOMEM;
++
++	spin_lock_init(&rx->lock);
++	mutex_init(&rx->drain_lock);
++	INIT_WORK(&rx->work, dcp_iomfb_rx_work);
++	rx->deliver = iomfb_recv_msg_batch;
++	rx->dcp = dcp;
++	/*
++	 * Dedicated normal-priority ordered queue (without WQ_HIGHPRI) so
++	 * routine IOMFB bursts stay on E-cores instead of unparking P-clusters
++	 * while preserving strict FIFO ordering.
++	 */
++	rx->wq = alloc_ordered_workqueue("dcp-iomfb-rx-%s", WQ_MEM_RECLAIM,
++					 dev_name(dev));
++	if (!rx->wq)
++		return -ENOMEM;
++
++	ret = devm_add_action_or_reset(dev, dcp_iomfb_rx_destroy, rx);
++	if (ret)
++		return ret;
++
++	dcp->iomfb_rx = rx;
++	return 0;
++}
++
++static void dcp_iomfb_rx_deliver_slow(struct apple_dcp *dcp, u64 message,
++				      u64 received_ns)
++{
++	struct dcp_iomfb_rx *rx = dcp->iomfb_rx;
++	struct dcp_iomfb_rx_entry entry = {
++		.msg = message,
++		.rx_ns = received_ns,
++	};
++	unsigned long flags;
++	bool closed;
++
++	guard(mutex)(&rx->drain_lock);
++	dcp_iomfb_rx_drain_locked(rx);
++	spin_lock_irqsave(&rx->lock, flags);
++	closed = rx->closed;
++	spin_unlock_irqrestore(&rx->lock, flags);
++	if (!closed)
++		(rx->deliver ?: iomfb_recv_msg_batch)(dcp, &entry, 1);
++
++	spin_lock_irqsave(&rx->lock, flags);
++	if (rx->slow_pending)
++		rx->slow_pending--;
++	spin_unlock_irqrestore(&rx->lock, flags);
++}
++
++/*
++ * Batch IOMFB endpoint words in a pre-allocated ring from RTKit's early RX
++ * path to avoid per-message GFP_ATOMIC work allocations and WQ_HIGHPRI
++ * wakeups. On overflow (or while earlier overflow work is still draining on
++ * RTKit's queue), return false so RTKit falls back to the slow path without
++ * dropping or reordering any message.
++ */
++static bool dcp_recv_msg_early(void *cookie, u8 endpoint, u64 message)
++{
++	struct apple_dcp *dcp = cookie;
++	struct dcp_iomfb_rx *rx = dcp->iomfb_rx;
++	unsigned long flags;
++	unsigned int tail;
++	u64 rx_ns = 0;
++
++	if (endpoint != IOMFB_ENDPOINT || !rx)
++		return false;
++
++	if (dcp_is_ext26(dcp))
++		rx_ns = ktime_get_ns();
++
++	spin_lock_irqsave(&rx->lock, flags);
++	if (rx->closed) {
++		spin_unlock_irqrestore(&rx->lock, flags);
++		return true;
++	}
++	if (!rx->wq || rx->slow_pending || rx->count == DCP_IOMFB_RX_RING_SIZE) {
++		if (rx->wq)
++			rx->slow_pending++;
++		spin_unlock_irqrestore(&rx->lock, flags);
++		return false;
++	}
++
++	tail = (rx->head + rx->count) & (DCP_IOMFB_RX_RING_SIZE - 1);
++	rx->ring[tail].msg = message;
++	rx->ring[tail].rx_ns = rx_ns;
++	rx->count++;
++	queue_work(rx->wq, &rx->work);
++	spin_unlock_irqrestore(&rx->lock, flags);
++	return true;
++}
++
++static void __dcp_recv_msg(void *cookie, u8 endpoint, u64 message,
++			   u64 received_ns)
+ {
+ 	struct apple_dcp *dcp = cookie;
+ 	struct apple_dcp_afkep *ep;
+ 	int ret;
+ 
++	if (endpoint == IOMFB_ENDPOINT && dcp->iomfb_rx) {
++		dcp_iomfb_rx_deliver_slow(dcp, message, received_ns);
++		return;
++	}
++
++	if (dcp_is_ext26(dcp) && endpoint == IOMFB_ENDPOINT && received_ns)
++		dcp->ext26_rx_ns = received_ns;
++
+ 	if (READ_ONCE(dcp->quiescing))
+ 		return;
+ 	/* Resume from disk: the host session is being rebuilt, see dcp.c. */
+@@ -2390,13 +2668,15 @@ static void dcp_recv_msg(void *cookie, u8 endpoint, u64 message)
+ 		WRITE_ONCE(dcp->sleep_v27_unhandled, true);
+ }
+ 
+-static void dcp_recv_msg_timed(void *cookie, u8 endpoint, u64 message, u64 received_ns)
++static void dcp_recv_msg(void *cookie, u8 endpoint, u64 message)
+ {
+-	struct apple_dcp *dcp = cookie;
++	__dcp_recv_msg(cookie, endpoint, message, 0);
++}
+ 
+-	if (dcp_is_ext26(dcp) && endpoint == IOMFB_ENDPOINT)
+-		dcp->ext26_rx_ns = received_ns;
+-	dcp_recv_msg(cookie, endpoint, message);
++static void dcp_recv_msg_timed(void *cookie, u8 endpoint, u64 message,
++			       u64 received_ns)
++{
++	__dcp_recv_msg(cookie, endpoint, message, received_ns);
+ }
+ 
+ static void dcp_rtk_crashed(void *cookie, const void *crashlog, size_t crashlog_size)
+@@ -2773,6 +3053,7 @@ struct apple_rtkit_ops dcp_rtkit_ops = {
+ 	.syslog_is_debug = dcp_rtk_syslog_is_debug,
+ 	.crashed = dcp_rtk_crashed,
+ 	.recv_message = dcp_recv_msg,
++	.recv_message_early = dcp_recv_msg_early,
+ 	.recv_message_timed = dcp_recv_msg_timed,
+ 	.shmem_setup = dcp_rtk_shmem_setup,
+ 	.shmem_destroy = dcp_rtk_shmem_destroy,
+@@ -2783,6 +3064,7 @@ static const struct apple_rtkit_ops link_report_rtkit_ops = {
+ 	.syslog_is_debug = dcp_rtk_syslog_mode_set,
+ 	.crashed = dcp_rtk_crashed,
+ 	.recv_message = dcp_recv_msg,
++	.recv_message_early = dcp_recv_msg_early,
+ 	.shmem_setup = dcp_rtk_shmem_setup,
+ 	.shmem_destroy = dcp_rtk_shmem_destroy,
+ };
+@@ -2792,6 +3074,7 @@ static const struct apple_rtkit_ops external_h17p_rtkit_ops = {
+ 	.syslog_is_debug = dcp_rtk_syslog_is_debug,
+ 	.crashed = dcp_rtk_crashed,
+ 	.recv_message = dcp_recv_msg,
++	.recv_message_early = dcp_recv_msg_early,
+ 	.recv_message_timed = dcp_recv_msg_timed,
+ 	.shmem_setup = dcp_rtk_shmem_setup,
+ 	.shmem_destroy = dcp_rtk_shmem_destroy,
+@@ -9428,6 +9711,7 @@ static int dcp_ext26_start_resident(struct apple_dcp *dcp)
+ 	if (ret)
+ 		return ret;
+ 	control = readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
++	dcp_iomfb_rx_open(dcp);
+ 	dcp->rtk = apple_rtkit_init(dev, dcp, "mbox", 0, &dcp_rtkit_ops);
+ 	if (IS_ERR(dcp->rtk))
+ 		return dev_err_probe(dev, PTR_ERR(dcp->rtk), "native26 RTKit mailbox initialization failed\n");
+@@ -9913,6 +10197,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
+ 		goto err_piodma;
+ 	}
+ 	/* External H17P supplies shared-buffer addresses during RTKit startup. */
++	dcp_iomfb_rx_open(dcp);
+ 	if (live)
+ 		dcp->rtk = apple_rtkit_init_adopted_with_session(
+ 			dev, dcp, "mbox", 0,
+@@ -11197,6 +11482,11 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
+ 		device_enable_async_suspend(dev);
+ 	dcp_external_audio_init(dcp);
+ 	dcp->dev = dev;
++	if (!iomfb_is_m4(dcp) && !dcp_is_iboot(dcp)) {
++		ret = dcp_iomfb_rx_init(dcp, dev);
++		if (ret)
++			return ret;
++	}
+ 	/*
+ 	 * Type-C and Thunderbolt routes can be activated as soon as they are
+ 	 * registered below, before the DRM device binds.
+@@ -13296,7 +13586,7 @@ static int dcp_s2r_stop_firmware(struct apple_dcp *dcp)
+ 	if (ret)
+ 		return ret;
+ 
+-	apple_rtkit_mailbox_off(dcp->rtk);
++	dcp_rtkit_mailbox_off(dcp);
+ 	dcp_s2r_cpu_stop(dcp);
+ 	dcp->s2r_stopped = true;
+ 	WRITE_ONCE(dcp->s2r_fw_down, true);
+@@ -13396,7 +13686,7 @@ static int dcp_s2r_stop_crashed(struct apple_dcp *dcp)
+ 	int ret;
+ 
+ 	dev_warn(dcp->dev, "firmware crashed: stopped cold for the sleep, started again after it\n");
+-	apple_rtkit_mailbox_off(dcp->rtk);
++	dcp_rtkit_mailbox_off(dcp);
+ 	writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+ 	writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+ 	dcp_s2r_find_darts(dcp);
+@@ -13642,12 +13932,12 @@ void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
+ 		flush_work(&port->hotplug_wq);
+ 
+ 	apple_rtkit_poll(dcp->rtk);
+-	apple_rtkit_flush_rx(dcp->rtk);
++	dcp_rtkit_flush_rx(dcp);
+ 	for (i = 0; i < ARRAY_SIZE(eps); i++)
+ 		if (!IS_ERR_OR_NULL(eps[i]) && eps[i]->wq)
+ 			flush_workqueue(eps[i]->wq);
+ 	dcp_hdcp_flush_endpoints(dcp);
+-	apple_rtkit_flush_rx(dcp->rtk);
++	dcp_rtkit_flush_rx(dcp);
+ 	if (iomfb_wait_channels_idle(dcp, 100))
+ 		dev_warn(dcp->dev, "firmware calls still in flight before A500\n");
+ }
+@@ -13665,7 +13955,7 @@ static int dcp_s2r_ext_idle_stop(struct apple_dcp *dcp)
+ 	if (iomfb_wait_channels_idle(dcp, 100))
+ 		dev_warn(dcp->dev, "firmware calls still in flight before idle\n");
+ 	apple_rtkit_poll(dcp->rtk);
+-	apple_rtkit_flush_rx(dcp->rtk);
++	dcp_rtkit_flush_rx(dcp);
+ 
+ 	/*
+ 	 * Do not retry apple_rtkit_sleep_stop() on failure: if AP idle was
+@@ -13674,7 +13964,7 @@ static int dcp_s2r_ext_idle_stop(struct apple_dcp *dcp)
+ 	 * ("Invalid AP power"). Fall straight into the undo path while the
+ 	 * firmware is still alive (matching dcp_s2r_quiesce()).
+ 	 */
+-	ret = apple_rtkit_sleep_stop(dcp->rtk, control);
++	ret = dcp_rtkit_sleep_stop(dcp, control);
+ 	if (!ret)
+ 		return 0;
+ 
+@@ -13763,7 +14053,7 @@ static void dcp_s2r_ext_dptx_settle(struct apple_dcp *dcp, ktime_t deadline, con
+ 
+ 	for (;;) {
+ 		apple_rtkit_poll(dcp->rtk);
+-		apple_rtkit_flush_rx(dcp->rtk);
++		dcp_rtkit_flush_rx(dcp);
+ 		busy = 0;
+ 		for (i = 0; i < ARRAY_SIZE(eps); i++) {
+ 			if (IS_ERR_OR_NULL(eps[i]) || !eps[i]->wq)
+@@ -14730,7 +15020,7 @@ static void dcp_s2r_mailbox_off(struct apple_dcp *dcp)
+ 	}
+ #endif
+ 	if (!IS_ERR_OR_NULL(dcp->rtk))
+-		apple_rtkit_mailbox_off(dcp->rtk);
++		dcp_rtkit_mailbox_off(dcp);
+ }
+ 
+ /*
+@@ -15546,8 +15836,8 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
+ 		goto powered_off;
+ 	}
+ 
+-	ret = apple_rtkit_sleep_stop(dcp->rtk,
+-				     dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
++	ret = dcp_rtkit_sleep_stop(dcp,
++				   dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+ 	if (ret) {
+ 		dev_warn(dcp->dev, "dcpext idle: RTKit stop failed: %d\n", ret);
+ 		goto err_prestop_fail;
+@@ -16483,10 +16773,10 @@ static bool dcp_sleep_13_5_stop(struct apple_dcp *dcp)
+ 	if (ret)
+ 		dev_warn(dcp->dev, "A500 before the sleep: %d\n", ret);
+ 	control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+-	ret = apple_rtkit_sleep_stop(dcp->rtk, control);
++	ret = dcp_rtkit_sleep_stop(dcp, control);
+ 	if (ret) {
+ 		dev_warn(dcp->dev, "firmware did not stop for the sleep: %d\n", ret);
+-		apple_rtkit_mailbox_off(dcp->rtk);
++		dcp_rtkit_mailbox_off(dcp);
+ 		/* Twice, as apple_rtkit_sleep_stop() clears it. */
+ 		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+ 		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+@@ -16945,7 +17235,7 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
+ 		dev_err(dcp->dev, "13.5 S2R: restart failed (%d); the panel stays off until reboot\n",
+ 			ret);
+ 		/* Its domains are on: nothing half-started is left running or answered. */
+-		apple_rtkit_mailbox_off(dcp->rtk);
++		dcp_rtkit_mailbox_off(dcp);
+ 		writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+ 		WRITE_ONCE(dcp->crashed, true);
+ 		WRITE_ONCE(dcp->sleep_cold_stopped, true);
+@@ -17079,7 +17369,7 @@ static int dcp_platform_suspend(struct device *dev)
+ 		iomfb_pause_presentation(dcp, true);
+ 		iomfb_queue_settle(dcp, msecs_to_jiffies(500));
+ 		if (!IS_ERR_OR_NULL(dcp->rtk))
+-			apple_rtkit_mailbox_off(dcp->rtk);
++			dcp_rtkit_mailbox_off(dcp);
+ 		WRITE_ONCE(dcp->crashed, true);
+ 		WRITE_ONCE(dcp->s2r_fw_down, true);
+ 		WRITE_ONCE(dcp->sleep_cold_stopped, true);
+@@ -17390,7 +17680,7 @@ static bool dcp_sleep_13_5_start(struct apple_dcp *dcp)
+ 		dev_err(dcp->dev, "firmware did not start after the %s: %d; the display stays dark until a sleep that happens\n",
+ 			real ? "sleep" : "refused sleep", ret);
+ 		WRITE_ONCE(dcp->crashed, true);
+-		apple_rtkit_mailbox_off(dcp->rtk);
++		dcp_rtkit_mailbox_off(dcp);
+ 		/* Twice, as apple_rtkit_sleep_stop() clears it. */
+ 		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+ 		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+@@ -17443,7 +17733,7 @@ static void dcp_resume_check_fw_lost(struct apple_dcp *dcp)
+ 		return;
+ 	dev_warn(dcp->dev, "the deep sleep stopped the coprocessor: firmware down until reboot\n");
+ 	WRITE_ONCE(dcp->crashed, true);
+-	apple_rtkit_mailbox_off(dcp->rtk);
++	dcp_rtkit_mailbox_off(dcp);
+ }
+ 
+ /*
+@@ -18778,12 +19068,12 @@ static int dcp_platform_freeze_common(struct device *dev, bool keep_awake)
+ 	if (dcp_hib_can_restart(dcp) && !READ_ONCE(dcp->crashed) &&
+ 	    !dcp->hib_rx_held) {
+ 		apple_rtkit_hold_rx(dcp->rtk);
+-		apple_rtkit_flush_rx(dcp->rtk);
++		dcp_rtkit_flush_rx(dcp);
+ 		dcp->hib_rx_held = true;
+ 	} else if (!dcp_hib_can_restart(dcp) && dcp->hw.adopt_live_session) {
+ 		dcp_hold_for_sleep(dcp);
+ 		if (dcp->rx_held)
+-			apple_rtkit_flush_rx(dcp->rtk);
++			dcp_rtkit_flush_rx(dcp);
+ 	}
+ 	/*
+ 	 * On platforms where the display DART shares the DCP power domain
+@@ -19605,7 +19895,7 @@ static int dcp_t6041_halt_cpu(struct apple_dcp *dcp)
+ 	u32 ctrl;
+ 	int ret;
+ 
+-	apple_rtkit_mailbox_off(dcp->rtk);
++	dcp_rtkit_mailbox_off(dcp);
+ 	dcp_s2r_cpu_stop(dcp);
+ 	ret = readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL, ctrl,
+ 				 !(ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN), 100, 10000);
+@@ -19657,6 +19947,8 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
+ 	if (!apple_rtkit_is_running(dcp->rtk)) {
+ 		ret = 0;
+ 		if (external) {
++			if (READ_ONCE(dcp->crashed))
++				dcp_rtkit_mailbox_off(dcp);
+ 			if (dcp->coproc_reg &&
+ 			    (readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
+ 			     APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
+diff --git a/drivers/gpu/drm/apple/iomfb.c b/drivers/gpu/drm/apple/iomfb.c
+index dcf810ed6d08..b572e34492b9 100644
+--- a/drivers/gpu/drm/apple/iomfb.c
++++ b/drivers/gpu/drm/apple/iomfb.c
+@@ -1088,6 +1088,7 @@ void iomfb_queue_stop(struct apple_dcp *dcp)
+ 	iomfb_discard_pending(dcp);
+ 	mutex_unlock(&dcp->iomfb.lock);
+ 	hrtimer_cancel(&dcp->iomfb.pace_timer);
++	dcp_iomfb_rx_flush(dcp);
+ 	cancel_work_sync(&dcp->iomfb.work);
+ 	cancel_work_sync(&dcp->iomfb.callback_work);
+ 	while ((item = iomfb_pop_callback(dcp)))
+@@ -10597,6 +10598,47 @@ void iomfb_recv_msg(struct apple_dcp *dcp, u64 message)
+ 	mutex_unlock(&dcp->iomfb.lock);
+ }
+ 
++void iomfb_recv_msg_batch(struct apple_dcp *dcp,
++			  const struct dcp_iomfb_rx_entry *entries,
++			  unsigned int count)
++{
++	unsigned int i;
++
++	if (!count)
++		return;
++
++	if (!iomfb_uses_queue(dcp)) {
++		for (i = 0; i < count; i++) {
++			if (READ_ONCE(dcp->quiescing) || dcp_hib_tx_gated(dcp))
++				continue;
++			trace_dcp_recv_msg(dcp, IOMFB_ENDPOINT, entries[i].msg);
++			if (READ_ONCE(dcp->ext_dead))
++				continue;
++			if (dcp_is_ext26(dcp) && entries[i].rx_ns)
++				dcp->ext26_rx_ns = entries[i].rx_ns;
++			iomfb_recv_message(dcp, entries[i].msg);
++		}
++		return;
++	}
++
++	mutex_lock(&dcp->iomfb.lock);
++	for (i = 0; i < count; i++) {
++		if (READ_ONCE(dcp->quiescing) || dcp_hib_tx_gated(dcp))
++			continue;
++		trace_dcp_recv_msg(dcp, IOMFB_ENDPOINT, entries[i].msg);
++		if (READ_ONCE(dcp->ext_dead))
++			continue;
++		if (dcp_is_ext26(dcp) && entries[i].rx_ns)
++			dcp->ext26_rx_ns = entries[i].rx_ns;
++		WRITE_ONCE(dcp->iomfb.owner, current);
++		if (!dcp->iomfb.stopped)
++			iomfb_recv_message(dcp, entries[i].msg);
++		WRITE_ONCE(dcp->iomfb.owner, NULL);
++		iomfb_queue_advance(dcp);
++	}
++	mutex_unlock(&dcp->iomfb.lock);
++}
++
+ #if IS_ENABLED(CONFIG_APPLE_T8122_FW26)
+ void iomfb_ext26_start(struct apple_dcp *dcp)
+ {
+diff --git a/drivers/gpu/drm/apple/iomfb_ext26.inc b/drivers/gpu/drm/apple/iomfb_ext26.inc
+index ea24af355c71..1290257130f6 100644
+--- a/drivers/gpu/drm/apple/iomfb_ext26.inc
++++ b/drivers/gpu/drm/apple/iomfb_ext26.inc
+@@ -545,8 +545,10 @@ int iomfb_ext26_blank(struct apple_dcp *dcp)
+ 		 start, ext26_null_started, control);
+ 	ret = wait_for_completion_timeout(&control->done, msecs_to_jiffies(5000));
+ 	/* RX no longer owns a successful control before its storage is reclaimed. */
+-	if (ret)
++	if (ret) {
+ 		apple_rtkit_flush_rx(dcp->rtk);
++		dcp_iomfb_rx_flush(dcp);
++	}
+ 	mutex_lock(&dcp->iomfb.lock);
+ 	if (!ret || control->exchange.failed || dcp->crashed) {
+ 		WRITE_ONCE(dcp->crashed, true);
+diff --git a/tools/asahi/dcp-s2r-ext-idle-tests.py b/tools/asahi/dcp-s2r-ext-idle-tests.py
+index f6e64e5c4f98..c3318684c6f2 100644
+--- a/tools/asahi/dcp-s2r-ext-idle-tests.py
++++ b/tools/asahi/dcp-s2r-ext-idle-tests.py
+@@ -39,13 +39,13 @@
+         "\tapple_rtkit_poll(dcp->rtk);\n",
+     ),
+     "retry-on-refusal": (
+-        "\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
++        "\tret = dcp_rtkit_sleep_stop(dcp, control);\n"
+         "\tif (!ret)\n"
+         "\t\treturn 0;\n",
+-        "\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
++        "\tret = dcp_rtkit_sleep_stop(dcp, control);\n"
+         "\tif (ret && !READ_ONCE(dcp->crashed) &&\n"
+         "\t    (readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN))\n"
+-        "\t\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
++        "\t\tret = dcp_rtkit_sleep_stop(dcp, control);\n"
+         "\tif (!ret)\n"
+         "\t\treturn 0;\n",
+     ),
+@@ -314,6 +314,11 @@
+ 	record(EV_RTKIT_FLUSH_RX, 0);
+ }
+ 
++static void dcp_rtkit_flush_rx(struct apple_dcp *dcp)
++{
++	apple_rtkit_flush_rx(dcp->rtk);
++}
++
+ static int iomfb_wait_channels_idle(struct apple_dcp *dcp, unsigned int ms)
+ {
+ 	(void)dcp;
+@@ -349,6 +354,11 @@
+ }
+ #define apple_rtkit_sleep_stop apple_rtkit_sleep_stop_wrap
+ 
++static int dcp_rtkit_sleep_stop(struct apple_dcp *dcp, void *control)
++{
++	return apple_rtkit_sleep_stop(dcp->rtk, control);
++}
++
+ static bool dcp_is_typec_output(struct apple_dcp *dcp) { return dcp->is_typec; }
+ static int dcp_ext_idle_suspend(struct apple_dcp *dcp) { (void)dcp; return 0; }
+ static bool dcp_ext_idle_failed_dark(struct apple_dcp *dcp) { (void)dcp; return false; }
+diff --git a/tools/asahi/dcp-shutdown-idle-tests.py b/tools/asahi/dcp-shutdown-idle-tests.py
+index 934aff8068c4..cfdd7df67cc3 100755
+--- a/tools/asahi/dcp-shutdown-idle-tests.py
++++ b/tools/asahi/dcp-shutdown-idle-tests.py
+@@ -172,6 +172,11 @@
+ static void dcp_release_all_retained_framebuffers(struct apple_dcp *dcp) { (void)dcp; }
+ static bool dcp_indicator_scanout_held(struct apple_dcp *dcp) { (void)dcp; return false; }
+ static void dcp_indicator_swap_reset(struct apple_dcp *dcp) { (void)dcp; }
++static void dcp_iomfb_rx_close(struct apple_dcp *dcp)
++{
++	/* Close and flush the IOMFB RX ring before freeing RTKit. */
++	assert(dcp->rtk != NULL);
++}
+ 
+ %s
+ 
+diff --git a/tools/asahi/dcpext26-lifecycle-tests.py b/tools/asahi/dcpext26-lifecycle-tests.py
+index a4bb820d0dac..7d59d0e3a2e5 100644
+--- a/tools/asahi/dcpext26-lifecycle-tests.py
++++ b/tools/asahi/dcpext26-lifecycle-tests.py
+@@ -91,6 +91,7 @@ def body(file, name):
+ static int dptxport_set_hpd(int *s,bool on) { assert(s&&!on);return result('H'); }
+ static int dptxport_release_display(int *s) { assert(s);return result('R'); }
+ static void apple_rtkit_flush_rx(int r) { (void)r;note('X'); }
++static void dcp_rtkit_flush_rx(struct apple_dcp *d) { apple_rtkit_flush_rx(d->rtk); }
+ static void flush_workqueue(int q) { (void)q;note('W'); }
+ static int iomfb_ext26_retain_epoch(struct apple_dcp *d) { (void)d;return result('K'); }
+ static void dpavservep_detach(struct apple_dcp *d) { (void)d;note('E'); }
+diff --git a/tools/asahi/dcpext26-parity-tests.py b/tools/asahi/dcpext26-parity-tests.py
+index 6f00625ed989..1561263e0049 100644
+--- a/tools/asahi/dcpext26-parity-tests.py
++++ b/tools/asahi/dcpext26-parity-tests.py
+@@ -53,6 +53,7 @@ def run(name,code):
+ static void writel(u32 x,void *p){assert(x&16);note('R');memcpy(p,&x,4);}
+ static int dcp_pin_live_session(struct apple_dcp *d){return step('P');}
+ static const int dcp_rtkit_ops;
++static void dcp_iomfb_rx_open(struct apple_dcp *d){(void)d;}
+ static void *apple_rtkit_init(struct device *dev,struct apple_dcp *d,const char *name,int channel,const int *ops){assert(!strcmp(name,"mbox")&&!channel&&ops==&dcp_rtkit_ops);return step('I')?ERR_PTR(-EIO):d;}
+ static void dcp_release_rtkit(void *d){}
+ static int devm_add_action_or_reset(struct device *d,void (*action)(void *),void *p){return step('A');}
+diff --git a/tools/testing/selftests/drivers/gpu/apple-dcp/common.py b/tools/testing/selftests/drivers/gpu/apple-dcp/common.py
+index 2d11677955c7..fba9176ad499 100644
+--- a/tools/testing/selftests/drivers/gpu/apple-dcp/common.py
++++ b/tools/testing/selftests/drivers/gpu/apple-dcp/common.py
+@@ -119,7 +119,8 @@ def classic_unit(unit):
+         if 'struct apple_dcp_afkep *endpoints' in unit and 'struct apple_dcp_afkep {' not in unit:
+             unit = 'struct apple_dcp_afkep { void *wq; };\n' + unit
+         for name, expression in (('afk_host_idle', '1'), ('iomfb_ext26_retain_epoch', '0'),
+-                ('apple_rtkit_flush_rx', '((void)0)'), ('flush_workqueue', '((void)0)'),
++                ('apple_rtkit_flush_rx', '((void)0)'), ('dcp_rtkit_flush_rx', '((void)0)'),
++                ('flush_workqueue', '((void)0)'),
+                 ('flush_work', '((void)0)'), ('queue_work', '((void)0)'),
+                 ('dcp_modes_begin_attachment', '((void)0)')):
+             if name + '(' in unit and not re.search(r'^(?:static )?[^\n;]+\b' + name + r'\([^;]*\)\s*\{', unit, re.M):
+diff --git a/tools/testing/selftests/drivers/gpu/apple-dcp/edid.py b/tools/testing/selftests/drivers/gpu/apple-dcp/edid.py
+index 9560432150b9..af603de807c4 100644
+--- a/tools/testing/selftests/drivers/gpu/apple-dcp/edid.py
++++ b/tools/testing/selftests/drivers/gpu/apple-dcp/edid.py
+@@ -759,10 +759,14 @@ def function(file, signature):
+     struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
+     /* The T6030 firmware 27 service endpoints: none is started here. */
+     struct apple_dcp_afkep *v27_early_svc_ep[0x20];
++    void *iomfb_rx;
++    u64 ext26_rx_ns;
+ };
+ struct drm_edid { int identity; };
+ '''+internal_inline(root,'dcp_is_v14_7_external')+r'''/* No resume from disk in this control: the host session is never rebuilt. */
+ static bool dcp_hib_tx_gated(const struct apple_dcp *d) { (void)d; return false; }
++static bool dcp_is_ext26(const struct apple_dcp *d) { (void)d; return false; }
++static void dcp_iomfb_rx_deliver_slow(struct apple_dcp *d, u64 m, u64 ns) { (void)d; (void)m; (void)ns; }
+ static unsigned int reads, allocations, legacy_reads, receives;
+ static unsigned int event;
+ static struct apple_dcp_afkep *received_ep;
+@@ -807,6 +811,7 @@ def function(file, signature):
+              'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
+              '{ (void)dcp; (void)endpoint; return NULL; }\n',
+              function('dcp.c', 'struct apple_dcp_afkep *dcp_afkep('),
++             function('dcp.c', 'static void __dcp_recv_msg('),
+              function('dcp.c', 'static void dcp_recv_msg('),
+              function('epic/dpavservep.c', 'static bool dcpavserv_hdr_class('),
+              function('epic/dpavservep.c', 'static bool dcpavserv_identity('),
+@@ -1048,9 +1053,13 @@ def function(text, signature):
+     struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
+     /* The T6030 firmware 27 service endpoints: none is started here. */
+     struct apple_dcp_afkep *v27_early_svc_ep[0x20];
++    void *iomfb_rx;
++    u64 ext26_rx_ns;
+ };
+ /* No resume from disk in this control: the host session is never rebuilt. */
+ static bool dcp_hib_tx_gated(const struct apple_dcp *d) { (void)d; return false; }
++static bool dcp_is_ext26(const struct apple_dcp *d) { (void)d; return false; }
++static void dcp_iomfb_rx_deliver_slow(struct apple_dcp *d, u64 m, u64 ns) { (void)d; (void)m; (void)ns; }
+ struct afk_receive_message_work { struct apple_dcp_afkep *ep; u64 message; struct work_struct work; };
+ struct apple_rtkit_ops { void (*recv_message)(void *,u8,u64); void (*recv_message_timed)(void *,u8,u64,u64); };
+ struct apple_rtkit { bool shutting_down, sync_syslog_ack, pmp_registry_v2; const struct apple_rtkit_ops *ops; void *cookie,*dev;
+@@ -1108,6 +1117,7 @@ def function(text, signature):
+               'static struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, unsigned int endpoint)\n'
+               '{ (void)dcp; (void)endpoint; return NULL; }\n',
+               function(dcp,'struct apple_dcp_afkep *dcp_afkep('),
++              function(dcp,'static void __dcp_recv_msg('),
+               function(dcp,'static void dcp_recv_msg(')]
+     # The RX work's dispatch, shared with the messages a firmware sleep holds.
+     if 'static void apple_rtkit_rx_dispatch(' in rtkit:

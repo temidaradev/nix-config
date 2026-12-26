@@ -33,7 +33,7 @@ BarPopup {
         onToggled: v => { pop.adapter.discovering = v; if (v) pop.startedScan = true }
     }
 
-    PopupSection { text: Theme.lab("Devices"); visible: pop.enabled }
+    PopupSection { text: "Devices"; visible: pop.enabled }
     Text { visible: pop.enabled && pop.known.length === 0; text: "No paired devices"; color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize - 1 }
     Column {
         visible: pop.enabled
@@ -48,12 +48,15 @@ BarPopup {
                      + (modelData.batteryAvailable ? "  ·  󰁹 " + Math.round(modelData.battery * 100) + "%" : "")
                 active: modelData.connected
                 action: modelData.connected ? "Disconnect" : "Connect"
+                secondaryAction: "󰆴"
+                secondaryDanger: true
                 onActionClicked: { if (modelData.connected) modelData.disconnect(); else { modelData.trusted = true; modelData.connect() } }
+                onSecondaryClicked: modelData.forget()
                 onClicked: { if (modelData.connected) modelData.disconnect(); else { modelData.trusted = true; modelData.connect() } }
             }
         }
     }
-    PopupSection { text: Theme.lab("Nearby"); visible: pop.enabled && pop.found.length > 0 }
+    PopupSection { text: "Nearby"; visible: pop.enabled && pop.found.length > 0 }
     Column {
         visible: pop.enabled && pop.found.length > 0
         width: parent.width; spacing: 1
@@ -61,15 +64,27 @@ BarPopup {
             model: pop.found.slice(0, 8)
             PopupRow {
                 required property var modelData
-                glyph: "󰂯"; label: modelData.name; sub: modelData.address; action: "Pair"
-                onActionClicked: { modelData.trusted = true; modelData.pair() }
-                onClicked: { modelData.trusted = true; modelData.pair() }
+                glyph: "󰂯"; label: modelData.name
+                sub: modelData.pairing ? "Pairing…" : modelData.address
+                action: modelData.pairing ? "Cancel" : "Pair"
+                onActionClicked: {
+                    if (modelData.pairing) { modelData.cancelPair(); return }
+                    if (pop.adapter) pop.adapter.discovering = false
+                    modelData.trusted = true
+                    modelData.pair()
+                }
+                onClicked: {
+                    if (modelData.pairing) return
+                    if (pop.adapter) pop.adapter.discovering = false
+                    modelData.trusted = true
+                    modelData.pair()
+                }
             }
         }
     }
 
     Row {
         spacing: 6; topPadding: 4
-        PopupButton { label: "󰂯  Bluetooth settings"; onClicked: Launcher.openSidebar("bluetooth") }
+        PopupButton { label: "󰂯  Bluetooth settings"; onClicked: Launcher.openSidebar("bluetooth") }
     }
 }

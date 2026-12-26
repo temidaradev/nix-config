@@ -6,17 +6,19 @@ import qs
 import qs.services
 
 // Volume, microphone, brightness and layout changes. On the built-in screen
-// it slides out of the camera housing; elsewhere it is a pill under the bar.
+// it slides out of the camera housing; on other screens it expands out of the
+// centered Dynamic Island pill.
 PanelWindow {
     id: osd
-    readonly property bool notched: screen !== null && screen.name === "eDP-1" && Theme.notchWidth > 0
-    readonly property int lip: notched ? Theme.notchHeight : 0      // hidden behind the cutout
+    readonly property bool physicalNotch: screen !== null && screen.name === "eDP-1" && Theme.notchWidth > 0
+    readonly property int islandH: physicalNotch ? Theme.notchHeight : Math.max(28, Theme.barHeight - 8)
+    readonly property int lip: islandH
     anchors { top: true }
-    margins.top: notched ? 0 : Theme.barHeight + 8
-    implicitWidth: notched ? Theme.notchWidth + 140 : 300
-    readonly property real rest: Math.max(Theme.notchWidth, Launcher.notchSpan)   // width it grows from
-    readonly property real full: notched ? Math.max(Theme.notchWidth + 60, rest) : width
-    implicitHeight: lip + 44
+    margins.top: physicalNotch ? 0 : 4
+    readonly property real rest: Math.max(physicalNotch ? Theme.notchWidth : 132, Launcher.notchSpanFor(screen))
+    readonly property real full: Math.max(physicalNotch ? Theme.notchWidth + 60 : 284, rest)
+    implicitWidth: Math.max(300, full + 16)
+    implicitHeight: lip + 44 + (physicalNotch ? 0 : 4)
     exclusionMode: ExclusionMode.Ignore
     color: "transparent"
     mask: Region {}
@@ -66,18 +68,22 @@ PanelWindow {
         readonly property real t: osd.shown ? 1 : 0
         property real p: t
         Behavior on p { enabled: !Theme.reducedMotion; NumberAnimation { id: slide; duration: 200; easing.type: Easing.OutCubic } }
-        width: osd.notched ? osd.rest + (osd.full - osd.rest) * p : osd.width
-        height: osd.lip + 44 * (osd.notched ? p : 1)
-        opacity: osd.notched ? 1 : p
+        width: osd.rest + (osd.full - osd.rest) * p
+        height: osd.lip + 44 * p
+        opacity: 1
         clip: true
-        color: osd.notched ? "#000000" : Theme.panelBg
-        topLeftRadius: osd.notched ? 0 : 22; topRightRadius: topLeftRadius
-        bottomLeftRadius: 22; bottomRightRadius: 22
+        color: "#000000"
+        border.width: osd.physicalNotch ? 0 : 1
+        border.color: "#20ffffff"
+        topLeftRadius: osd.physicalNotch ? 0 : (osd.islandH / 2 + (22 - osd.islandH / 2) * p)
+        topRightRadius: topLeftRadius
+        bottomLeftRadius: osd.physicalNotch ? 22 : (osd.islandH / 2 + (22 - osd.islandH / 2) * p)
+        bottomRightRadius: bottomLeftRadius
 
         Item {
             width: osd.full; height: 44
             anchors.horizontalCenter: parent.horizontalCenter
-            y: osd.lip - 4 * (osd.notched ? 1 : 0)
+            y: osd.lip - 4 * (osd.physicalNotch ? 1 : 0)
             opacity: pill.p
             Text {
                 id: icon
@@ -90,8 +96,8 @@ PanelWindow {
                 visible: osd.kind !== "layout"
                 anchors.left: icon.right; anchors.leftMargin: 10; anchors.right: num.left; anchors.rightMargin: 10
                 anchors.verticalCenter: parent.verticalCenter
-                height: 6; radius: Theme.r(3); color: "#33ffffff"
-                Rectangle { width: parent.width * Math.max(0, Math.min(1, osd.level)); height: parent.height; radius: Theme.r(3); color: osd.isMuted ? Theme.fgDim : Theme.accent }
+                height: 6; radius: 3; color: "#33ffffff"
+                Rectangle { width: parent.width * Math.max(0, Math.min(1, osd.level)); height: parent.height; radius: 3; color: osd.isMuted ? Theme.fgDim : Theme.accent }
             }
             Text {
                 visible: osd.kind === "layout"

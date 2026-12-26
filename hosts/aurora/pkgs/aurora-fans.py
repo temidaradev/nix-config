@@ -71,6 +71,9 @@ def check(d, i, rpm):
     low, high = limits(d, i)
     if rpm and not low <= rpm <= high:
         raise ValueError(f'Fan {i} requires {low}–{high} RPM')
+    path = d / f'fan{i}_target'
+    if not (path.stat().st_mode & 0o200):
+        raise ValueError('Manual fan control is read-only in this kernel')
 
 
 def write(d, i, rpm):
@@ -145,10 +148,11 @@ class Controller:
             for i, rpm in enumerate(values, 1):
                 if not rpm and i not in self.pending:
                     continue
-                self.pending.add(i)
                 write(d, i, rpm)
-                if not rpm:
-                    self.pending.remove(i)
+                if rpm:
+                    self.pending.add(i)
+                else:
+                    self.pending.discard(i)
             verify_targets(d, values, started + min(8, interval * .75))
             self.active = values.copy()
             self.next = started + interval

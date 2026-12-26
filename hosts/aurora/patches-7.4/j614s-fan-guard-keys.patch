@@ -1,0 +1,25 @@
+diff --git a/arch/arm64/boot/dts/apple/t6040-j614s.dts b/arch/arm64/boot/dts/apple/t6040-j614s.dts
+index 041c8da9e0..ce3a1599a4 100644
+--- a/arch/arm64/boot/dts/apple/t6040-j614s.dts
++++ b/arch/arm64/boot/dts/apple/t6040-j614s.dts
+@@ -32,6 +32,20 @@ &smc {
+ 	apple,sleep-pmvc = <0x101>;
+ };
+ 
++/*
++ * Guard manual fan speeds with TCMz (hottest CPU die sensor) and the seven
++ * GPU die sensors in t6040-gpu-thermal.dtsi (whose
++ * apple,no-data-below-millicelsius properties skip powered-off GPU
++ * placeholders). The 100 C limit sits 15 C below the 115 C CPU passive trip
++ * (matching the other MacBook Pros), with 10 C hysteresis.
++ */
++&smc_hwmon {
++	apple,fan-guard-keys = "TCMz", "Tg05", "Tg0S", "Tg0Y", "Tg0k",
++			       "Tg0z", "Tg1V", "Tg1l";
++	apple,fan-guard-millicelsius = <100000>;
++	apple,fan-guard-hysteresis-millicelsius = <10000>;
++};
++
+ &panel {
+ 	compatible = "apple,panel-j614", "apple,panel-mini-led", "apple,panel";
+ 	width-mm = <302>;

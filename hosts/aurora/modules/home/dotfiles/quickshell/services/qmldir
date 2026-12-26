@@ -24,10 +24,12 @@ singleton Sony 1.0 Sony.qml
 singleton Mouse 1.0 Mouse.qml
 singleton AirPods 1.0 AirPods.qml
 singleton Workbench 1.0 Workbench.qml
-singleton Worldline 1.0 Worldline.qml
 singleton Fan 1.0 Fan.qml
 singleton Trackpad 1.0 Trackpad.qml
 singleton KbdLight 1.0 KbdLight.qml
 singleton TrueTone 1.0 TrueTone.qml
 BacklightDevice 1.0 BacklightDevice.qml
 SysFile 1.0 SysFile.qml
+singleton Activity 1.0 Activity.qml
+singleton Lyrics 1.0 Lyrics.qml
+singleton Finder 1.0 Finder.qml

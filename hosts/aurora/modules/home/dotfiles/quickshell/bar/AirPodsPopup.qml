@@ -61,13 +61,13 @@ BarPopup {
             id: track
             anchors.left: lvLabel.right; anchors.right: num.left; anchors.rightMargin: 10
             anchors.verticalCenter: parent.verticalCenter
-            height: 4; radius: Theme.r(2); color: Theme.bg3
+            height: 4; radius: 2; color: Theme.bg3
             readonly property real frac: (lv.shown - lv.from) / (lv.to - lv.from)
-            Rectangle { width: parent.width * track.frac; height: parent.height; radius: Theme.r(2); color: Theme.accent }
+            Rectangle { width: parent.width * track.frac; height: parent.height; radius: 2; color: Theme.accent }
             Rectangle {
                 x: (parent.width - width) * track.frac
                 anchors.verticalCenter: parent.verticalCenter
-                width: 14; height: 14; radius: Theme.r(7); rotation: Theme.knobRotation; color: Theme.fg
+                width: 14; height: 14; radius: 7; color: Theme.fg
             }
             MouseArea {
                 anchors.fill: parent; anchors.margins: -9
@@ -378,7 +378,7 @@ BarPopup {
 
     Row {
         spacing: 6; topPadding: 4
-        PopupButton { label: "󰕾  Sound"; onClicked: Launcher.toggleMenu("volume", Launcher.menuAnchorX) }
-        PopupButton { label: "󰂯  Bluetooth"; onClicked: Launcher.toggleMenu("bluetooth", Launcher.menuAnchorX) }
+        PopupButton { label: "󰕾  Sound"; onClicked: Launcher.toggleMenu("volume", Launcher.menuAnchorX) }
+        PopupButton { label: "󰂯  Bluetooth"; onClicked: Launcher.toggleMenu("bluetooth", Launcher.menuAnchorX) }
     }
 }

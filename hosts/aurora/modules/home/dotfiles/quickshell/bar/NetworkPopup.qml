@@ -36,7 +36,7 @@ BarPopup {
     }
     PopupKV { visible: Network.vpn !== null; k: "VPN"; v: Network.vpn ? Network.vpn.connection + (Network.vpn.ip4 ? "  " + Network.vpn.ip4 : "") : "" }
 
-    PopupSection { text: Theme.lab("Wi-Fi"); visible: Network.hasWifi }
+    PopupSection { text: "Wi-Fi"; visible: Network.hasWifi }
     PopupToggle { visible: Network.hasWifi; label: "Wi-Fi"; on: pop.wifiOn; onToggled: v => Network.toggleWifi(v) }
     Column {
         visible: Network.hasWifi
@@ -57,7 +57,7 @@ BarPopup {
     }
     Row {
         spacing: 6; topPadding: 4
-        PopupButton { label: "󰛳  Network settings"; onClicked: Launcher.openSidebar("network") }
+        PopupButton { label: "󰛳  Network settings"; onClicked: Launcher.openSidebar("network") }
         PopupButton { label: "Connections"; onClicked: { Launcher.menu = ""; Apps.spawn(["nm-connection-editor"]) } }
     }
 }

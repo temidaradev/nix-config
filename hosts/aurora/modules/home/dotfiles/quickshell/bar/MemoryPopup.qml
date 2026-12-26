@@ -26,11 +26,11 @@ BarPopup {
         PopupKV { k: "Cache & buffers"; v: SysStats.fmtBytes(SysStats.memCached) }
         PopupKV { visible: SysStats.swapTotal > 0; k: "Swap"; v: SysStats.fmtBytes(SysStats.swapUsed) + " / " + SysStats.fmtBytes(SysStats.swapTotal, 0) + "  (" + Math.round(pop.swapPct) + "%)" }
     }
-    PopupSection { text: Theme.lab("Top processes") }
+    PopupSection { text: "Top processes" }
     TopProcs { by: "mem"; active: pop.visible }
     Row {
         spacing: 6; topPadding: 4
-        PopupButton { label: "󰍛  System monitor"; onClicked: { Launcher.menu = ""; Apps.spawn(["ghostty", "--title=btop", "-e", "btop"]) } }
+        PopupButton { label: "󰍛  System monitor"; onClicked: { Launcher.menu = ""; Apps.spawn(["ghostty", "--title=btop", "-e", "btop"]) } }
         PopupButton { label: "Details"; onClicked: Launcher.openSidebar("system") }
     }
 }

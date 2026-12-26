@@ -12,9 +12,11 @@
   # Silence stage-1 initrd cloud IMDS generator failure (no hwdb.bin in initrd).
   boot.kernelParams = [ "systemd.imds=no" ];
 
-  # Silence 16 KiB-page mTHP khugepaged max_ptes_none boot warning.
+  # Silence 16 KiB-page mTHP khugepaged max_ptes_none boot warning and disable
+  # Apple Force Touch deep click (Force Click) at runtime.
   systemd.tmpfiles.rules = [
     "w /sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none - - - - 0"
+    "w /sys/module/hid_magicmouse/parameters/haptic_deep_threshold - - - - 0"
   ];
 
   # Allow clamshell mode: keep the system awake on lid close when an external display is connected.
@@ -52,6 +54,7 @@
   networking.networkmanager.wifi.scanRandMacAddress = false;
   boot.extraModprobeConfig = ''
     options cfg80211 ieee80211_regdom=TR
+    options hid_magicmouse haptic_deep_threshold=0 haptic_deep_keycode=0
   '';
 
   # Periodic Btrfs checksum scrub & Nix store hygiene.

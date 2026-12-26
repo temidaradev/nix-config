@@ -90,7 +90,7 @@ Singleton {
     SysFile { id: cycleF; path: "/sys/class/power_supply/macsmc-battery/cycle_count"; onLoaded: root.cycleCount = num(-1) }
     SysFile { id: healthF; path: "/sys/class/power_supply/macsmc-battery/health"; onLoaded: root.condition = text().trim() }
     // the SMC only answers these in the matching state
-    SysFile { id: tteF; path: root.onAc ? "" : "/sys/class/power_supply/macsmc-battery/time_to_empty_now"; onLoaded: root.smcTimeToEmpty = num(-1); onLoadFailed: root.smcTimeToEmpty = -1 }
+    SysFile { id: tteF; path: !root.present || root.onAc ? "" : "/sys/class/power_supply/macsmc-battery/time_to_empty_now"; onLoaded: root.smcTimeToEmpty = num(-1); onLoadFailed: root.smcTimeToEmpty = -1 }
     SysFile { id: ttfF; path: root.charging ? "/sys/class/power_supply/macsmc-battery/time_to_full_now" : ""; onLoaded: root.smcTimeToFull = num(-1); onLoadFailed: root.smcTimeToFull = -1 }
     SysFile { id: behF; path: "/sys/class/power_supply/macsmc-battery/charge_behaviour"; onLoaded: root.chargeBehaviour = (text().match(/\[([^\]]*)\]/) || ["", "auto"])[1] }
     SysFile { id: acF; path: "/sys/class/power_supply/macsmc-ac/online"; onLoaded: root.acOnline = text().trim() === "1" }

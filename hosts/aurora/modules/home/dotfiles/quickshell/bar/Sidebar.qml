@@ -97,7 +97,7 @@ PanelWindow {
     component Section: Text { color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize - 1; font.bold: true; topPadding: 10 }
     component Card: Plate {
         width: parent.width
-        radius: Theme.r(16); color: Theme.ink(0x10)
+        radius: 16; color: Theme.ink(0x10)
         default property alias content: inner.data
         property alias spacing: inner.spacing
         signal clicked
@@ -118,16 +118,17 @@ PanelWindow {
     component SmallButton: BarButton {
         property string label
         property bool on: false
-        padding: 12; implicitHeight: 28; radius: Theme.r(14)
-        color: on ? Theme.accent : (hovered ? Theme.ink(0x2a) : Theme.ink(0x18))
-        BarText { text: label; font.pointSize: Theme.smallSize - 1; color: on ? Theme.onAccent : Theme.fg }
+        property bool danger: false
+        padding: 12; implicitHeight: 28; radius: 14
+        color: on ? Theme.accent : danger && hovered ? Theme.red : (hovered ? Theme.ink(0x2a) : Theme.ink(0x18))
+        BarText { text: label; font.pointSize: Theme.smallSize - 1; color: on || (danger && hovered) ? Theme.onAccent : Theme.fg }
     }
     component Toggle: Rectangle {
         property bool on: false
         signal toggled(bool value)
-        width: 44; height: 24; radius: Theme.r(12)
+        width: 44; height: 24; radius: 12
         color: on ? Theme.accent : Theme.bg3
-        Rectangle { x: parent.on ? parent.width - width - 3 : 3; y: 3; width: 18; height: 18; radius: Theme.r(9); color: Theme.fg; Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 120 } } }
+        Rectangle { x: parent.on ? parent.width - width - 3 : 3; y: 3; width: 18; height: 18; radius: 9; color: Theme.fg; Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 120 } } }
         MouseArea { anchors.fill: parent; onClicked: parent.toggled(!parent.on) }
     }
     component ToggleRow: Row {
@@ -148,32 +149,37 @@ PanelWindow {
         onMoved: if (node?.audio) node.audio.volume = value
     }
     component ListRow: Plate {
+        id: lr
         property string glyph
         property string label
         property string sub: ""
         property bool active: false
         property string action: ""
+        property string secondaryAction: ""
+        property bool secondaryDanger: false
         signal clicked
         signal actionClicked
+        signal secondaryClicked
         width: parent.width; height: 34
         radius: Theme.radius
         color: ma.containsMouse ? Theme.ink(0x2a) : "transparent"
         Row {
             anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 6; spacing: 8
-            Text { anchors.verticalCenter: parent.verticalCenter; width: 20; text: glyph; color: active ? Theme.accent : Theme.fg; font.family: Theme.font; font.pointSize: 13 }
-            Column { anchors.verticalCenter: parent.verticalCenter; width: parent.width - 28 - (action !== "" ? 90 : 0)
-                Label { width: parent.width; elide: Text.ElideRight; text: label; color: active ? Theme.accent : Theme.fg; font.pointSize: Theme.smallSize }
-                Dim { visible: sub !== ""; width: parent.width; elide: Text.ElideRight; text: sub } }
-            SmallButton { visible: action !== ""; anchors.verticalCenter: parent.verticalCenter; label: action; onClicked: parent.parent.actionClicked() }
+            Text { anchors.verticalCenter: parent.verticalCenter; width: 20; text: lr.glyph; color: lr.active ? Theme.accent : Theme.fg; font.family: Theme.font; font.pointSize: 13 }
+            Column { anchors.verticalCenter: parent.verticalCenter; width: parent.width - 28 - (lrBtn.visible ? lrBtn.width + 8 : 0) - (lrBtn2.visible ? lrBtn2.width + 8 : 0)
+                Label { width: parent.width; elide: Text.ElideRight; text: lr.label; color: lr.active ? Theme.accent : Theme.fg; font.pointSize: Theme.smallSize }
+                Dim { visible: lr.sub !== ""; width: parent.width; elide: Text.ElideRight; text: lr.sub } }
+            SmallButton { id: lrBtn; visible: lr.action !== ""; anchors.verticalCenter: parent.verticalCenter; label: lr.action; onClicked: lr.actionClicked() }
+            SmallButton { id: lrBtn2; visible: lr.secondaryAction !== ""; anchors.verticalCenter: parent.verticalCenter; label: lr.secondaryAction; danger: lr.secondaryDanger; onClicked: lr.secondaryClicked() }
         }
-        MouseArea { id: ma; anchors.fill: parent; anchors.rightMargin: action !== "" ? 90 : 0; hoverEnabled: true; onClicked: parent.clicked() }
+        MouseArea { id: ma; anchors.fill: parent; anchors.rightMargin: (lrBtn.visible ? lrBtn.width + 10 : 0) + (lrBtn2.visible ? lrBtn2.width + 8 : 0); hoverEnabled: true; onClicked: lr.clicked() }
     }
     component Shortcut: Plate {
         property string glyph; property string label
         property bool on: false
         signal clicked
         width: (parent.width - 3 * 8) / 4; height: 66
-        radius: Theme.r(14)
+        radius: 14
         color: on ? Theme.red : (sm.containsMouse ? Theme.ink(0x2a) : Theme.ink(0x14))
         Column { anchors.centerIn: parent; spacing: 4
             Text { anchors.horizontalCenter: parent.horizontalCenter; text: glyph; color: on ? Theme.onAccent : Theme.fg; font.family: Theme.font; font.pointSize: 18 }
@@ -183,16 +189,16 @@ PanelWindow {
 
     Reveal { id: reveal; duration: 220 }
 
-    Plate {   // docked to the right edge: cut the two inner corners
+    Plate {
         id: dock
-        readonly property int gap: Theme.steins ? 0 : 8
+        readonly property int gap: 8
         anchors.rightMargin: gap; anchors.bottomMargin: gap
         transform: Translate { x: (1 - reveal.value) * (dock.width + dock.gap) }
         anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.right: parent.right
-        anchors.topMargin: Theme.barHeight + (Theme.steins ? 0 : 4)
+        anchors.topMargin: Theme.barHeight + 4
         width: Math.min(Settings.s.sidebar?.width || 600, win.width - 16)
         color: Theme.panelBg
-        stroke: Theme.cardBorder; strokeWidth: 1; radius: Theme.panelRadius; tl: true; bl: true; br: false; cut: 14
+        stroke: Theme.cardBorder; strokeWidth: 1; radius: Theme.panelRadius
         MouseArea { anchors.fill: parent }
 
         // ---------- tab rail ----------
@@ -222,7 +228,7 @@ PanelWindow {
                         NavItem {
                             required property var modelData
                             width: tabColumn.width
-                            glyph: modelData.glyph; label: Theme.lab(modelData.label); tint: win.tints[modelData.id]
+                            glyph: modelData.glyph; label: modelData.label; tint: win.tints[modelData.id]
                             selected: win.tab === modelData.id
                             badge: modelData.id === "notifications" ? Notifs.count : 0
                             onClicked: win.tab = modelData.id
@@ -241,7 +247,7 @@ PanelWindow {
             id: header
             anchors.left: rail.right; anchors.right: parent.right; anchors.top: parent.top
             anchors.margins: 18; anchors.topMargin: 14; spacing: 4
-            Text { text: Theme.lab(win.tabs.find(t => t.id === win.tab)?.label ?? ""); color: Theme.fg; font.family: Theme.font; font.bold: true; font.pointSize: Theme.fontSize + 9 }
+            Text { text: win.tabs.find(t => t.id === win.tab)?.label ?? ""; color: Theme.fg; font.family: Theme.font; font.bold: true; font.pointSize: Theme.fontSize + 9 }
             Extra.SHint { visible: Workbench.message !== ""; text: Workbench.message; color: Workbench.failed ? Theme.red : Theme.fgDim; maximumLineCount: 7; elide: Text.ElideRight }
         }
 
@@ -276,7 +282,7 @@ PanelWindow {
                                 id: avatarBox
                                 property bool hasFace: false
                                 FileView { path: Quickshell.env("HOME") + "/.face"; printErrors: false; onLoaded: avatarBox.hasFace = true }
-                                width: 56; height: 56; radius: Theme.r(28); color: Theme.accent; clip: true
+                                width: 56; height: 56; radius: 28; color: Theme.accent; clip: true
                                 Text { anchors.centerIn: parent; text: Quickshell.env("USER").slice(0, 1).toUpperCase(); color: Theme.onAccent; font.bold: true; font.family: Theme.font; font.pointSize: 22; visible: face.status !== Image.Ready }
                                 Image { id: face; anchors.fill: parent; source: avatarBox.hasFace ? "file://" + Quickshell.env("HOME") + "/.face" : ""; fillMode: Image.PreserveAspectCrop; asynchronous: true; smooth: true; sourceSize: Qt.size(112, 112) }
                             }
@@ -302,7 +308,7 @@ PanelWindow {
                         Card {   // media summary
                             width: (parent.width - 8) / 2
                             Row { width: parent.width; spacing: 10
-                                Rectangle { width: 40; height: 40; radius: Theme.r(4); color: Theme.bg3; clip: true
+                                ClippingRectangle { width: 40; height: 40; radius: 8; color: Theme.bg3
                                     Image { anchors.fill: parent; source: Media.artUrl; fillMode: Image.PreserveAspectCrop; asynchronous: true; smooth: true; mipmap: true; sourceSize: Qt.size(80, 80) }
                                     Text { visible: Media.artUrl === ""; anchors.centerIn: parent; text: "󰝚"; color: Theme.fgDim; font.family: Theme.font; font.pointSize: 14 } }
                                 Column { anchors.verticalCenter: parent.verticalCenter; width: parent.width - 50
@@ -312,7 +318,7 @@ PanelWindow {
                         }
                     }
                     Loader { active: win.tab === "home"; width: parent.width; sourceComponent: Component { Extra.HomeTools { tabs: win.tabs } } }
-                    Section { text: Theme.lab("Shortcuts") }
+                    Section { text: "Shortcuts" }
                     Card {
                         Flow {
                             width: parent.width; spacing: 8
@@ -330,7 +336,7 @@ PanelWindow {
                             visible: Capture.colors.length > 0
                             spacing: 6
                             Repeater { model: Capture.colors
-                                Rectangle { required property string modelData; width: 44; height: 22; radius: Theme.r(3); color: modelData; border.color: "#44ffffff"; border.width: 1
+                                Rectangle { required property string modelData; width: 44; height: 22; radius: 3; color: modelData; border.color: "#44ffffff"; border.width: 1
                                     Text { anchors.centerIn: parent; text: modelData.slice(1); color: Qt.color(modelData).hslLightness > 0.6 ? "#000" : "#fff"; font.family: Theme.font; font.pointSize: Theme.smallSize - 4 }
                                     MouseArea { anchors.fill: parent; onClicked: Capture.copyColor(modelData) } } }
                         }
@@ -338,12 +344,12 @@ PanelWindow {
                             visible: Capture.recent.length > 0
                             width: parent.width; spacing: 6
                             Repeater { model: Capture.recent
-                                Rectangle { required property string modelData; width: (parent.width - 30) / 6; height: width * 9 / 16; radius: Theme.r(3); color: Theme.bg3; clip: true
+                                Rectangle { required property string modelData; width: (parent.width - 30) / 6; height: width * 9 / 16; radius: 3; color: Theme.bg3; clip: true
                                     Image { anchors.fill: parent; source: "file://" + modelData; fillMode: Image.PreserveAspectCrop; asynchronous: true; smooth: true; sourceSize: Qt.size(120, 68) }
                                     MouseArea { anchors.fill: parent; onClicked: Quickshell.execDetached(["sh", "-c", "wl-copy < '" + modelData + "' && notify-send -a Screenshots 'Copied to clipboard' '" + modelData.split("/").pop() + "'"]) } } }
                         }
                     }
-                    Section { text: Theme.lab("Clipboard") }
+                    Section { text: "Clipboard" }
                     Card {
                         Repeater {
                             model: Clipboard.items.slice(0, 6)
@@ -386,22 +392,22 @@ PanelWindow {
                         Column {
                             width: parent.width; spacing: 8
                     Card {
-                        Section { text: Theme.lab("Output  ·  ") + (win.sink ? win.nodeName(win.sink) : "none"); topPadding: 0 }
+                        Section { text: "Output  ·  " + (win.sink ? win.nodeName(win.sink) : "none"); topPadding: 0 }
                         Vol { glyph: mutedState ? "󰖁" : "󰕾"; node: win.sink; mutedState: win.sink?.audio?.muted ?? false; onToggleMute: if (win.sink?.audio) win.sink.audio.muted = !win.sink.audio.muted }
-                        Section { text: Theme.lab("Input  ·  ") + (win.source ? win.nodeName(win.source) : "none") }
+                        Section { text: "Input  ·  " + (win.source ? win.nodeName(win.source) : "none") }
                         Vol { glyph: mutedState ? "󰍭" : "󰍬"; node: win.source; mutedState: win.source?.audio?.muted ?? false; onToggleMute: if (win.source?.audio) win.source.audio.muted = !win.source.audio.muted }
                     }
-                    Section { text: Theme.lab("Output devices") }
+                    Section { text: "Output devices" }
                     Card {
                         Repeater { model: win.sinks
                             ListRow { required property var modelData; glyph: modelData === win.sink ? "󰄬" : "󰓃"; label: win.nodeName(modelData); active: modelData === win.sink; onClicked: Pipewire.preferredDefaultAudioSink = modelData } }
                     }
-                    Section { text: Theme.lab("Input devices") }
+                    Section { text: "Input devices" }
                     Card {
                         Repeater { model: win.sources
                             ListRow { required property var modelData; glyph: modelData === win.source ? "󰄬" : "󰍬"; label: win.nodeName(modelData); active: modelData === win.source; onClicked: Pipewire.preferredDefaultAudioSource = modelData } }
                     }
-                    Section { text: Theme.lab("Applications") }
+                    Section { text: "Applications" }
                     Card {
                         Dim { visible: win.streams.length === 0; text: "No application is playing or recording" }
                         Repeater {
@@ -409,7 +415,7 @@ PanelWindow {
                             Column {
                                 required property var modelData
                                 width: parent.width; spacing: 2
-                                Dim { width: parent.width; elide: Text.ElideRight; text: (modelData.isSink ? "󰝚  " : "󰍬  ") + win.streamName(modelData) }
+                                Dim { width: parent.width; elide: Text.ElideRight; text: (modelData.isSink ? "󰝚  " : "󰍬  ") + win.streamName(modelData) }
                                 Vol { glyph: mutedState ? "󰖁" : "󰕾"; node: modelData; mutedState: modelData.audio?.muted ?? false; onToggleMute: modelData.audio.muted = !modelData.audio.muted }
                             }
                         }
@@ -439,7 +445,7 @@ PanelWindow {
                             }
                         }
                     }
-                    Section { text: Theme.lab("Hardware") }
+                    Section { text: "Hardware" }
                     Card {
                         spacing: 10
                         KV { k: "Device"; v: SysInfo.host; sub: SysInfo.board !== SysInfo.host ? SysInfo.board : "" }
@@ -460,7 +466,7 @@ PanelWindow {
                         }
                         KV { visible: SysInfo.bios !== ""; k: "Firmware"; v: SysInfo.bios }
                     }
-                    Section { text: Theme.lab("Software") }
+                    Section { text: "Software" }
                     Card {
                         spacing: 10
                         KV { k: "OS"; v: SysInfo.os }
@@ -470,7 +476,7 @@ PanelWindow {
                         KV { k: "Shell"; v: SysInfo.shell }
                         KV { k: "Locale"; v: SysInfo.locale }
                     }
-                    Section { text: Theme.lab("Live") }
+                    Section { text: "Live" }
                     Card {
                         spacing: 8
                         Row { width: parent.width
@@ -492,18 +498,18 @@ PanelWindow {
                         KV { visible: SysStats.swapTotal > 0; k: "Swap"; v: SysStats.fmtBytes(SysStats.swapUsed, 0) + " / " + SysStats.fmtBytes(SysStats.swapTotal, 0) }
                         KV { k: "Network"; v: "󰁅 " + SysStats.fmtRate(SysStats.rx) + "   󰁝 " + SysStats.fmtRate(SysStats.tx) }
                     }
-                    Section { text: Theme.lab("Storage") }
+                    Section { text: "Storage" }
                     Card {
                         Repeater { model: SysStats.disks
                             DiskRow { required property var modelData; disk: modelData; width: parent.width } }
                         KV { visible: SysStats.nvmeTemp > 0; k: "NVMe temp"; v: Math.round(SysStats.nvmeTemp) + " °C" }
                     }
-                    Section { text: Theme.lab("NixOS") }
+                    Section { text: "NixOS" }
                     Card {
                         Row { spacing: 6
-                            SmallButton { label: "󱄅  Rebuild"; onClicked: { Launcher.sidebarOpen = false; Power.rebuild() } }
-                            SmallButton { label: "󰚰  Update flake"; onClicked: { Launcher.sidebarOpen = false; Power.update() } }
-                            SmallButton { label: "󰃢  Clean store"; onClicked: { Launcher.sidebarOpen = false; Power.clean() } } }
+                            SmallButton { label: "󱄅  Rebuild"; onClicked: { Launcher.sidebarOpen = false; Power.rebuild() } }
+                            SmallButton { label: "󰚰  Update flake"; onClicked: { Launcher.sidebarOpen = false; Power.update() } }
+                            SmallButton { label: "󰃢  Clean store"; onClicked: { Launcher.sidebarOpen = false; Power.clean() } } }
                     }
                         }
                     }
@@ -523,7 +529,7 @@ PanelWindow {
                         KV { visible: Network.vpn !== null; k: "VPN"; v: Network.vpn ? Network.vpn.connection + "  " + Network.vpn.ip4 : "" }
                         KV { visible: Network.current !== null; k: "Wi-Fi"; v: Network.current ? Network.current.ssid + "  ·  " + Network.current.signal + "%  ·  " + Network.current.band : "" }
                     }
-                    Section { text: Theme.lab("Wi-Fi"); visible: Network.hasWifi }
+                    Section { text: "Wi-Fi"; visible: Network.hasWifi }
                     Card {
                         visible: Network.hasWifi
                         ToggleRow { label: "Wi-Fi"; on: Network.wifiEnabled; onToggled: v => Network.toggleWifi(v) }
@@ -540,7 +546,7 @@ PanelWindow {
                             }
                         }
                     }
-                    Section { text: Theme.lab("Interfaces") }
+                    Section { text: "Interfaces" }
                     Card {
                         Repeater { model: Network.devices
                             ListRow { required property var modelData
@@ -567,7 +573,7 @@ PanelWindow {
                         ToggleRow { label: "Bluetooth"; sub: win.adapter ? (win.adapter.enabled ? "On" : "Off") : "Off (radio blocked)"; on: win.adapter?.enabled ?? false; onToggled: v => Devices.setBluetooth(v) }
                         ToggleRow { visible: win.adapter?.enabled ?? false; label: "Discover nearby devices"; sub: (win.adapter?.discovering ?? false) ? "Scanning…" : ""; on: win.adapter?.discovering ?? false; onToggled: v => { if (win.adapter) win.adapter.discovering = v } }
                     }
-                    Section { text: Theme.lab("My devices") }
+                    Section { text: "My devices" }
                     Card {
                         Dim { visible: win.btKnown.length === 0; text: "No paired devices" }
                         Repeater {
@@ -579,21 +585,36 @@ PanelWindow {
                                 sub: (modelData.connected ? "Connected" : "Paired") + (modelData.batteryAvailable ? "  ·  󰁹 " + Math.round(modelData.battery * 100) + "%" : "")
                                 active: modelData.connected
                                 action: modelData.connected ? "Disconnect" : "Connect"
+                                secondaryAction: "Forget"
+                                secondaryDanger: true
                                 onActionClicked: { if (modelData.connected) modelData.disconnect(); else { modelData.trusted = true; modelData.connect() } }
+                                onSecondaryClicked: modelData.forget()
                                 onClicked: { if (modelData.connected) modelData.disconnect(); else { modelData.trusted = true; modelData.connect() } }
                             }
                         }
                     }
-                    Section { text: Theme.lab("Nearby"); visible: win.btFound.length > 0 }
+                    Section { text: "Nearby"; visible: win.btFound.length > 0 }
                     Card {
                         visible: win.btFound.length > 0
                         Repeater {
                             model: win.btFound.slice(0, 10)
                             ListRow {
                                 required property var modelData
-                                glyph: "󰂯"; label: modelData.name; sub: modelData.address; action: "Pair"
-                                onActionClicked: { modelData.trusted = true; modelData.pair() }
-                                onClicked: { modelData.trusted = true; modelData.pair() }
+                                glyph: "󰂯"; label: modelData.name
+                                sub: modelData.pairing ? "Pairing…" : modelData.address
+                                action: modelData.pairing ? "Cancel" : "Pair"
+                                onActionClicked: {
+                                    if (modelData.pairing) { modelData.cancelPair(); return }
+                                    if (win.adapter) win.adapter.discovering = false
+                                    modelData.trusted = true
+                                    modelData.pair()
+                                }
+                                onClicked: {
+                                    if (modelData.pairing) return
+                                    if (win.adapter) win.adapter.discovering = false
+                                    modelData.trusted = true
+                                    modelData.pair()
+                                }
                             }
                         }
                     }
@@ -623,7 +644,7 @@ PanelWindow {
                         KV { visible: Weather.ready; k: "Wind"; v: Weather.ready ? Weather.current.wind + " km/h" : "" }
                         KV { visible: Weather.ready; k: "Humidity"; v: Weather.ready ? Weather.current.humidity + "%" : "" }
                     }
-                    Section { text: Theme.lab("Forecast") }
+                    Section { text: "Forecast" }
                     Card {
                         Repeater {
                             model: Weather.daily
@@ -704,7 +725,7 @@ PanelWindow {
                                     width: (parent.width - 6 * (st.days.length - 1)) / st.days.length
                                     height: parent.height
                                     Item { width: parent.width; height: parent.height - 16
-                                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; radius: Theme.r(3)
+                                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; radius: 3
                                             height: Math.max(2, parent.height * modelData.seconds / st.maxDay)
                                             color: modelData.date === ScreenTime.today() ? Theme.accent : Theme.accentSoft } }
                                     Dim { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.label; font.pointSize: Theme.smallSize - 3 }
@@ -712,7 +733,7 @@ PanelWindow {
                             }
                         }
                     }
-                    Section { text: Theme.lab("By application") }
+                    Section { text: "By application" }
                     Card {
                         Dim { visible: st.apps.length === 0; text: "Nothing tracked yet" }
                         Repeater {
@@ -725,8 +746,8 @@ PanelWindow {
                                     IconImage { anchors.verticalCenter: parent.verticalCenter; implicitSize: 18; asynchronous: true; source: Apps.icon(modelData.app) }
                                     Label { anchors.verticalCenter: parent.verticalCenter; width: parent.width - 26 - 110; elide: Text.ElideRight; text: Apps.entry(modelData.app)?.name ?? modelData.app; font.pointSize: Theme.smallSize }
                                     Dim { anchors.verticalCenter: parent.verticalCenter; width: 110; horizontalAlignment: Text.AlignRight; text: ScreenTime.fmt(modelData.seconds) + "  ·  " + Math.round(frac * 100) + "%" } }
-                                Rectangle { width: parent.width; height: 4; radius: Theme.r(2); color: Theme.bg3
-                                    Rectangle { width: parent.width * frac; height: parent.height; radius: Theme.r(2); color: Theme.accent } }
+                                Rectangle { width: parent.width; height: 4; radius: 2; color: Theme.bg3
+                                    Rectangle { width: parent.width * frac; height: parent.height; radius: 2; color: Theme.accent } }
                             }
                         }
                     }
@@ -749,14 +770,14 @@ PanelWindow {
                             Column { anchors.verticalCenter: parent.verticalCenter
                                 Label { text: Battery.pct + "%"; font.bold: true; font.pointSize: Theme.fontSize + 6 }
                                 Dim { text: (Battery.charging ? "Charging" : Battery.full ? "Full" : "Discharging") + (Battery.timeText ? "  ·  " + Battery.timeText : "") } } }
-                        Rectangle { width: parent.width; height: 6; radius: Theme.r(3); color: Theme.bg3
-                            Rectangle { width: parent.width * Battery.pct / 100; height: parent.height; radius: Theme.r(3); color: Battery.low ? Theme.red : (Battery.charging ? Theme.green : Theme.accent) } }
+                        Rectangle { width: parent.width; height: 6; radius: 3; color: Theme.bg3
+                            Rectangle { width: parent.width * Battery.pct / 100; height: parent.height; radius: 3; color: Battery.low ? Theme.red : (Battery.charging ? Theme.green : Theme.accent) } }
                     }
                     Card {
                         visible: !Battery.present
                         Dim { text: "Desktop: no battery" }
                     }
-                    Section { text: Theme.lab("Display"); visible: Brightness.present }
+                    Section { text: "Display"; visible: Brightness.present }
                     Card {
                         visible: Brightness.present
                         Vol {
@@ -766,7 +787,7 @@ PanelWindow {
                             onMoved: Brightness.set(value)
                         }
                     }
-                    Section { text: Theme.lab("Idle") }
+                    Section { text: "Idle" }
                     Card {
                         ToggleRow { label: "Stay awake"; sub: Idle.inhibit ? "Dimming, locking and sleep are paused" : "Pauses idle dimming, locking and sleep"; on: Idle.inhibit; onToggled: v => Idle.inhibit = v }
                         KV { k: !Battery.present ? "Timeouts" : Battery.saving ? "On battery" : Power.eco ? "Power saver" : "Plugged in"; v: [Idle.cur.dim > 0 ? "dim " + Idle.fmt(Idle.cur.dim) : "", "lock " + Idle.fmt(Idle.cur.lock), "screen off " + Idle.fmt(Idle.cur.screenOff), Idle.cur.suspend > 0 ? "sleep " + Idle.fmt(Idle.cur.suspend) : ""].filter(s => s !== "").join("  ·  ") }
@@ -782,15 +803,15 @@ PanelWindow {
                                 Label { text: Battery.onAc ? "Wall power: maximum performance" : "Battery: power saving"; font.bold: true; font.pointSize: Theme.smallSize; anchors.verticalCenter: parent.verticalCenter } }
                             Dim { text: "Managed by watt; live thresholds and charging controls below" } }
                     }
-                    Section { text: Theme.lab("Peripherals"); visible: Devices.all.length > 0 }
+                    Section { text: "Peripherals"; visible: Devices.all.length > 0 }
                     Card {
                         visible: Devices.all.length > 0
                         Repeater { model: Devices.all
                             Row { required property var modelData; width: parent.width; spacing: 8
                                 Text { text: modelData.glyph; width: 20; color: Theme.fg; font.family: Theme.font; font.pointSize: 12 }
                                 Label { text: modelData.name; width: parent.width - 28 - 120; elide: Text.ElideRight; font.pointSize: Theme.smallSize; anchors.verticalCenter: parent.verticalCenter }
-                                Rectangle { width: 80; height: 6; radius: Theme.r(3); color: Theme.bg3; anchors.verticalCenter: parent.verticalCenter
-                                    Rectangle { width: parent.width * modelData.pct / 100; height: parent.height; radius: Theme.r(3); color: modelData.pct < 20 ? Theme.red : Theme.green } }
+                                Rectangle { width: 80; height: 6; radius: 3; color: Theme.bg3; anchors.verticalCenter: parent.verticalCenter
+                                    Rectangle { width: parent.width * modelData.pct / 100; height: parent.height; radius: 3; color: modelData.pct < 20 ? Theme.red : Theme.green } }
                                 Dim { text: modelData.pct + "%" + (modelData.charging ? " 󱐋" : ""); width: 40; horizontalAlignment: Text.AlignRight; anchors.verticalCenter: parent.verticalCenter } } }
                     }
                         }

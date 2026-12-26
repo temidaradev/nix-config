@@ -25,14 +25,19 @@ PanelWindow {
         spacing: 8
         Repeater {
             model: Notifs.popups
-            NotificationCard {
+            Swipeable {
+                id: sw
                 required property Notification modelData
-                n: modelData
                 width: stack.width
-                // the stack is rebuilt on every change: only slide in new cards
-                NumberAnimation on x { running: !Theme.reducedMotion && Date.now() - arrived.getTime() < 200; from: 60; to: 0; duration: 200; easing.type: Easing.OutCubic }
-                onClicked: Notifs.activate(n)
-                onClosed: Notifs.dismiss(n)
+                onSwiped: Notifs.dismiss(sw.modelData)
+                NotificationCard {
+                    id: card
+                    n: sw.modelData; width: sw.width
+                    // the stack is rebuilt on every change: only slide in new cards
+                    NumberAnimation on x { running: !Theme.reducedMotion && Date.now() - card.arrived.getTime() < 200; from: 60; to: 0; duration: 200; easing.type: Easing.OutCubic }
+                    onClicked: Notifs.activate(n)
+                    onClosed: Notifs.dismiss(n)
+                }
             }
         }
     }

@@ -11,7 +11,7 @@ Plate {
     readonly property MprisPlayer p: player
     readonly property bool several: Media.players.length > 1
     width: parent.width; height: col.implicitHeight + 36
-    radius: Theme.r(20); color: Theme.ink(0x10)
+    radius: 20; color: Theme.ink(0x10)
 
     Column {
         id: col
@@ -22,7 +22,7 @@ Plate {
             width: parent.width; height: 132
             ClippingRectangle {
                 id: art
-                width: 132; height: 132; radius: Theme.r(18); color: Theme.ink(0x1c)
+                width: 132; height: 132; radius: 18; color: Theme.ink(0x1c)
                 Text { anchors.centerIn: parent; text: "󰝚"; color: Theme.fgDim; font.family: Theme.iconFont; font.pointSize: 40 }
                 Image { anchors.fill: parent; source: card.p.trackArtUrl || ""; fillMode: Image.PreserveAspectCrop; asynchronous: true; sourceSize: Qt.size(264, 264) }
             }

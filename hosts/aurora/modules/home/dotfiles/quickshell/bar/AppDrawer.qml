@@ -31,7 +31,7 @@ PanelWindow {
         if (q.startsWith(":")) return "run"
         if (q.startsWith("/")) {
             const w = q.slice(1).split(" ")[0]
-            if (["win", "wall", "clip", "session", "calc"].indexOf(w) >= 0) return w
+            if (["win", "wall", "clip", "session", "calc", "timer", "file", "emoji"].indexOf(w) >= 0) return w
             return "providers"
         }
         return "apps"
@@ -47,7 +47,7 @@ PanelWindow {
         command: ["qalc", "-t", win.arg]
         stdout: StdioCollector { onStreamFinished: win.calcResult = text.trim() }
     }
-    Timer { id: calcDebounce; interval: 120; onTriggered: if (win.mode === "calc" && win.arg !== "") qalc.running = true }
+    Timer { id: calcDebounce; interval: 120; onTriggered: if ((win.mode === "calc" || win.sum) && win.arg !== "") qalc.running = true }
 
     // ---- results: [{icon (image path) | glyph | image, title, sub, run()}] ----
     readonly property var providers: [
@@ -55,6 +55,9 @@ PanelWindow {
         { key: "wall", glyph: "󰸉", title: "/wall", sub: "Wallpapers" },
         { key: "clip", glyph: "󰅍", title: "/clip", sub: "Clipboard history" },
         { key: "session", glyph: "⏻", title: "/session", sub: "Lock, suspend, log out, reboot, shut down" },
+        { key: "file", glyph: "󰈔", title: "/file", sub: "Files and folders in your home" },
+        { key: "emoji", glyph: "󰞅", title: "/emoji", sub: "Copy an emoji" },
+        { key: "timer", glyph: "󰔛", title: "/timer", sub: "Countdown in minutes, shown in the notch" },
         { key: "calc", glyph: "󰃬", title: "/calc  or  =", sub: "Calculator (qalc)" },
         { key: "run", glyph: "󰆍", title: ":", sub: "Run a shell command" }
     ]
@@ -75,9 +78,14 @@ PanelWindow {
                 if ((e.comment || "").toLowerCase().includes(q)) return 5
                 return -1
             }
-            return all.map(e => ({ e, s: score(e), w: Apps.weight(e.id) })).filter(x => x.s >= 0)
+            const found = all.map(e => ({ e, s: score(e), w: Apps.weight(e.id) })).filter(x => x.s >= 0)
                 .sort((a, b) => a.s - b.s || b.w - a.w || a.e.name.localeCompare(b.e.name))
                 .map(x => ({ icon: Quickshell.iconPath(x.e.icon, "application-x-executable"), title: x.e.name, sub: x.e.genericName || x.e.comment || "", run: () => Apps.launch(x.e) }))
+            if (q.length < 2) return found
+            const sum = win.calcResult !== "" ? [{ glyph: "󰃬", title: win.calcResult, sub: arg + "  ·  Enter copies", run: () => win.copy(win.calcResult) }] : []
+            const files = Finder.query === arg ? Finder.files.slice(0, 5).map(fileRow) : []
+            const web = [{ glyph: "󰖟", title: "Search the web for “" + arg + "”", sub: "", run: () => Apps.spawn(["xdg-open", Settings.s.search + encodeURIComponent(arg)]) }]
+            return sum.concat(found, files, web)
         }
         case "providers":
             return providers.filter(p => query.length <= 1 || p.title.includes(query.slice(0, 5))).map(p => ({ glyph: p.glyph, title: p.title, sub: p.sub, keep: true, run: () => { search.text = p.key === "calc" ? "=" : p.key === "run" ? ":" : "/" + p.key + " " } }))
@@ -86,7 +94,7 @@ PanelWindow {
                 icon: Apps.icon(w.app_id), title: w.title || w.app_id, sub: (Apps.entry(w.app_id)?.name ?? w.app_id) + "  ·  workspace " + (Niri.workspaces.find(s => s.id === w.workspace_id)?.idx ?? "?"),
                 run: () => Niri.focusWindow(w.id) }))
         case "wall":
-            return Wallpaper.available.filter(p => p !== Wallpaper.scene && has(p.split("/").pop())).map(p => ({
+            return Wallpaper.available.filter(p => has(p.split("/").pop())).map(p => ({
                 image: p, title: p.split("/").pop(), sub: p === Wallpaper.current ? "current" : p.replace(/^\/home\/[^/]+/, "~"), run: () => Wallpaper.set(p) }))
         case "clip":
             return Clipboard.items.filter(c => c.image ? has("image") : has(c.text)).map(c => ({
@@ -99,17 +107,43 @@ PanelWindow {
                 { glyph: "󰜉", title: "Reboot", run: () => Quickshell.execDetached(["systemctl", "reboot"]) },
                 { glyph: "⏻", title: "Shut down", run: () => Quickshell.execDetached(["systemctl", "poweroff"]) }
             ].filter(a => has(a.title)).map(a => ({ glyph: a.glyph, title: a.title, sub: "", run: a.run }))
+        case "file":
+            return Finder.files.map(fileRow)
+        case "emoji": {
+            const words = argLower.split(/\s+/).filter(w => w !== "")
+            return Finder.emoji.filter(e => words.every(w => e[1].includes(w))).slice(0, 60).map(e => ({ glyph: e[0], title: e[1], sub: "", run: () => win.copy(e[0]) }))
+        }
+        case "timer": {
+            const m = parseFloat(arg)
+            const start = [5, 10, 25, 60].map(x => ({ glyph: "󰔛", title: x + " minutes", sub: "", run: () => Activity.setTimer(x) }))
+            const stop = Activity.timerUntil > 0 ? [{ glyph: "󰜺", title: "Cancel the running timer", sub: Activity.left(Activity.timerUntil - Date.now()) + " left", run: () => Activity.setTimer(0) }] : []
+            return m > 0 ? [{ glyph: "󰔛", title: m + (m === 1 ? " minute" : " minutes"), sub: "Enter starts it", run: () => Activity.setTimer(m) }] : stop.concat(start)
+        }
         case "calc":
             return [{ glyph: "󰃬", title: arg === "" ? "Type an expression" : (calcResult || "…"), sub: arg === "" ? "e.g. =2^10, =5 km in mi, =100 usd to eur" : "Enter copies the result",
-                      run: () => { if (calcResult !== "") Quickshell.execDetached(["sh", "-c", "printf %s " + JSON.stringify(calcResult) + " | wl-copy"]) } }]
+                      run: () => { if (calcResult !== "") win.copy(calcResult) } }]
         case "run":
             return [{ glyph: "󰆍", title: arg === "" ? "Type a command" : arg, sub: "Enter runs it in a shell", run: () => { if (arg !== "") Apps.spawn(["sh", "-c", arg]) } }]
         }
         return []
     }
 
-    Component.onCompleted: search.forceActiveFocus()
-    onQueryChanged: { current = 0; if (mode === "calc") calcDebounce.restart(); else calcResult = "" }
+    function copy(text) { Quickshell.execDetached(["wl-copy", "--", text]) }
+    function fileRow(p) {
+        const dir = p.endsWith("/"), clean = p.replace(/\/$/, "")
+        return { glyph: dir ? "󰉋" : "󰈔", title: clean.split("/").pop(), sub: clean.replace(/\/[^/]*$/, "").replace(Quickshell.env("HOME"), "~"), run: () => Apps.spawn(["xdg-open", clean]) }
+    }
+    // "12*7", "5 km in mi", "30% of 80": worth asking qalc without the = prefix
+    readonly property bool sum: mode === "apps" && /^[\d(.][\d\s().,]*([-+*\/^%]|[a-z°$€£]+\s+(in|to)\s)/i.test(arg) && /[\d)a-z]$/i.test(arg)
+    Component.onCompleted: { search.forceActiveFocus(); search.text = Launcher.query; Launcher.query = "" }
+    // after the mode and argument bindings have caught up with the text
+    onQueryChanged: { current = 0; Qt.callLater(lookup) }
+    function lookup() {
+        if (mode === "calc" || sum) calcDebounce.restart(); else calcResult = ""
+        if (mode === "file" || mode === "apps" && arg.length > 2) Finder.search(arg)
+        if (mode === "emoji") Finder.wantEmoji = true
+        if (mode === "clip") Clipboard.refresh()
+    }
     function submit() {
         const r = results[current]
         if (!r) return
@@ -125,7 +159,7 @@ PanelWindow {
         id: panel
         anchors.horizontalCenter: parent.horizontalCenter
         y: Math.round((win.height - 640) / 2.6)      // fixed top edge, so it only grows downwards
-        width: 640; height: Math.min(640, 116 + Math.max(1, win.results.length) * (win.mode === "wall" ? 64 : 42))
+        width: 640; height: Math.min(640, 128 + Math.max(1, win.results.length) * (win.mode === "wall" ? 64 : 42))
         opacity: reveal.value
         scale: 0.96 + 0.04 * reveal.value
         radius: Theme.panelRadius
@@ -203,7 +237,7 @@ PanelWindow {
                             width: modelData.image ? 90 : 28; height: parent.height
                             IconImage { visible: !!modelData.icon; anchors.centerIn: parent; implicitSize: 26; asynchronous: true; source: modelData.icon || "" }
                             Text { visible: !!modelData.glyph; anchors.centerIn: parent; text: modelData.glyph || ""; color: Theme.accent; font.family: Theme.font; font.pointSize: 16 }
-                            Rectangle { visible: !!modelData.image; anchors.centerIn: parent; width: 88; height: 50; radius: Theme.r(3); color: Theme.bg3; clip: true
+                            Rectangle { visible: !!modelData.image; anchors.centerIn: parent; width: 88; height: 50; radius: 3; color: Theme.bg3; clip: true
                                 Image { anchors.fill: parent; source: modelData.image ? "file://" + modelData.image : ""; fillMode: Image.PreserveAspectCrop; asynchronous: true; smooth: true; sourceSize: Qt.size(176, 100) } }
                         }
                         Column {
@@ -238,7 +272,7 @@ PanelWindow {
                 SessionButton { glyph: "󰌾"; onClicked: { Launcher.hide(); Lock.lock() } }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    text: win.results.length + (win.mode === "apps" ? " apps" : " results") + "   ·   /win  /wall  /clip  /session  =calc  :run"
+                    text: win.results.length + (win.mode === "apps" ? " apps" : " results") + "   ·   /file  /emoji  /clip  /win  /timer"
                     color: Theme.fgDim
                     font.family: Theme.font; font.pointSize: Theme.smallSize - 1
                 }

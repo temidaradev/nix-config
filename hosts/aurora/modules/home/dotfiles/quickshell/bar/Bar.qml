@@ -22,18 +22,6 @@ PanelWindow {
     readonly property real volume: sink?.audio?.volume ?? 0
     readonly property bool muted: sink?.audio?.muted ?? false
 
-    // Steins;Gate: a nixie-amber filament along the bar's lower edge
-    Rectangle {
-        visible: Theme.steins
-        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-        height: 1
-        gradient: Gradient {
-            orientation: Gradient.Horizontal
-            GradientStop { position: 0.0; color: "transparent" }
-            GradientStop { position: 0.5; color: Theme.accent }
-            GradientStop { position: 1.0; color: "transparent" }
-        }
-    }
 
     component Sep: Rectangle {
         width: 1; height: 14
@@ -46,11 +34,12 @@ PanelWindow {
         anchors.fill: parent
         anchors.leftMargin: Theme.islands ? 14 : 4
         anchors.rightMargin: Theme.islands ? 14 : 4
-        readonly property bool notched: bar.screen.name === "eDP-1" && Theme.notchWidth > 0
-        readonly property real notchHalf: Theme.notchWidth / 2 + ((Media.player !== null && Media.playing) || AirPods.connected ? 50 : 0)
-        readonly property real leftBudget: notched
-            ? Math.max(120, width / 2 - notchHalf - 12)
-            : Math.max(120, width - rightRow.width - 16)
+        readonly property bool physicalNotch: bar.screen !== null && bar.screen.name === "eDP-1" && Theme.notchWidth > 0
+        readonly property real fallbackSpan: physicalNotch
+            ? Theme.notchWidth + (Activity.current !== null ? 124 : (Media.player !== null && Media.playing) ? 88 : (AirPods.connected ? 96 : 0))
+            : (Activity.current !== null ? 196 : (Media.player !== null && Media.playing) ? 256 : (AirPods.connected ? 208 : 132))
+        readonly property real notchHalf: (Launcher.notchSpanFor(bar.screen) || fallbackSpan) / 2 + 6
+        readonly property real leftBudget: Math.max(120, width / 2 - notchHalf - 12)
         HoverHandler { onHoveredChanged: if (hovered) Launcher.pointerScreen = bar.screen }
 
         Island { x: leftRow.x - 6; width: leftRow.width + 12 }
@@ -82,11 +71,17 @@ PanelWindow {
             }
         }
 
+        LyricIsland {
+            visible: on
+            room: barInner.width / 2 - barInner.notchHalf - leftRow.width - 34
+            x: barInner.width / 2 - barInner.notchHalf - width - 4
+        }
+
         // ---------------- right ----------------
         Row {
             id: rightRow
-            readonly property bool notched: barInner.notched
-            property bool compact: notched
+            readonly property bool notched: barInner.physicalNotch
+            property bool compact: barInner.physicalNotch || barInner.width < 1500
             anchors.right: parent.right
             height: parent.height
             spacing: 3

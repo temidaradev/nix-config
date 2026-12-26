@@ -2,15 +2,26 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Services.Notifications
+import qs.services
 
 // The shell is the notification daemon. Popups are shown for a few seconds;
 // everything stays in history until dismissed from the control center.
 Singleton {
     id: root
     property bool dnd: false
+    Connections { target: Launcher; function onNotifOpenChanged() { if (Launcher.notifOpen) root.popups = [] } }   // the panel lists them all
     property var popups: []                                   // Notification[] currently on screen
     readonly property var history: server.trackedNotifications.values
     readonly property int count: history.length
+    readonly property var groups: {                           // [{ app, items }], newest first
+        const out = [], by = {}
+        for (const n of history.slice().reverse()) {
+            const app = n.appName || ""
+            if (!by[app]) out.push(by[app] = { app, items: [] })
+            by[app].items.push(n)
+        }
+        return out
+    }
 
     NotificationServer {
         id: server

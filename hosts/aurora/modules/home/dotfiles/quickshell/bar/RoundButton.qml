@@ -13,7 +13,7 @@ Item {
     implicitWidth: Math.max(size, 72); implicitHeight: size + (label !== "" ? 19 : 0)
     Rectangle {
         anchors.horizontalCenter: parent.horizontalCenter
-        width: b.size; height: b.size; radius: Theme.r(b.size / 2)
+        width: b.size; height: b.size; radius: b.size / 2
         color: b.on ? b.tint : ma.pressed ? Theme.ink(0x4a) : ma.containsMouse ? Theme.ink(0x34) : Theme.ink(0x22)
         Text { anchors.centerIn: parent; text: b.glyph; color: b.on ? Theme.onAccent : Theme.fg; font.family: Theme.iconFont; font.pointSize: b.size * 0.33 }
     }

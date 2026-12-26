@@ -125,6 +125,6 @@ Singleton {
 
     function windName(deg) { return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(((deg ?? 0) % 360) / 45) % 8] }
 
-    Timer { interval: (Power.eco ? 60 : 15) * 60000; running: (root.lat !== 0 || root.lon !== 0) && !Idle.screensOff; repeat: true; onTriggered: forecast.running = true }
+    Timer { interval: (Power.frugal ? 60 : 15) * 60000; running: (root.lat !== 0 || root.lon !== 0) && !Idle.screensOff; repeat: true; onTriggered: forecast.running = true }
     Connections { target: Idle; function onScreensOffChanged() { if (!Idle.screensOff) root.refresh() } }
 }

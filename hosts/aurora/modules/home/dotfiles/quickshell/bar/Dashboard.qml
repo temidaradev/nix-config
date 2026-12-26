@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQml.Models as QM
 import Quickshell
 import Quickshell.Services.Mpris
+import Quickshell.Widgets
 import qs
 import qs.services
 
@@ -60,17 +61,17 @@ BarPopup {
         id: meter
         property real pct: 0
         property color tint: Theme.accent
-        height: 4; radius: Theme.r(2); color: Theme.bg3
+        height: 4; radius: 2; color: Theme.bg3
         Rectangle {
             width: meter.width * Math.max(0, Math.min(1, meter.pct / 100)); height: meter.height; radius: meter.radius
             color: meter.pct > 90 ? Theme.red : meter.tint
             Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 400 } }
         }
     }
-    component Art: Rectangle {
+    component Art: ClippingRectangle {
         id: art
         property real size: 48
-        width: size; height: size; radius: Theme.r(size > 100 ? 6 : 4); color: Theme.bg3; clip: true
+        width: size; height: size; radius: size > 100 ? 10 : 8; color: Theme.bg3
         Image { anchors.fill: parent; source: Media.artUrl; fillMode: Image.PreserveAspectCrop; asynchronous: true; smooth: true; mipmap: true; sourceSize: Qt.size(art.size * 2, art.size * 2) }
         Text { visible: Media.artUrl === ""; anchors.centerIn: parent; text: "󰝚"; color: Theme.fgDim; font.family: Theme.font; font.pointSize: Math.max(12, art.size / 5) }
     }
@@ -339,13 +340,13 @@ BarPopup {
                                         onMoved: if (dash.p) dash.p.position = value
                                         background: Rectangle {
                                             x: seek.leftPadding; y: seek.topPadding + seek.availableHeight / 2 - 2
-                                            width: seek.availableWidth; height: 4; radius: Theme.r(2); color: Theme.bg3
-                                            Rectangle { width: seek.visualPosition * parent.width; height: parent.height; radius: Theme.r(2); color: Theme.accent }
+                                            width: seek.availableWidth; height: 4; radius: 2; color: Theme.bg3
+                                            Rectangle { width: seek.visualPosition * parent.width; height: parent.height; radius: 2; color: Theme.accent }
                                         }
                                         handle: Rectangle {
                                             x: seek.leftPadding + seek.visualPosition * (seek.availableWidth - width)
                                             y: seek.topPadding + seek.availableHeight / 2 - height / 2
-                                            width: 12; height: 12; radius: Theme.r(6); rotation: Theme.knobRotation; color: Theme.fg; visible: seek.enabled
+                                            width: 12; height: 12; radius: 6; color: Theme.fg; visible: seek.enabled
                                         }
                                     }
                                     Item {
@@ -586,11 +587,11 @@ BarPopup {
                                         Text { anchors.horizontalCenter: parent.horizontalCenter; text: day.modelData.max + "°"; color: Theme.fg; font.family: Theme.font; font.bold: true; font.pointSize: Theme.smallSize }
                                         Item {
                                             width: 56; height: 4; anchors.horizontalCenter: parent.horizontalCenter
-                                            Rectangle { anchors.fill: parent; radius: Theme.r(2); color: Theme.bg3 }
+                                            Rectangle { anchors.fill: parent; radius: 2; color: Theme.bg3 }
                                             Rectangle {
                                                 x: parent.width * (day.modelData.min - week.lo) / week.span
                                                 width: Math.max(4, parent.width * (day.modelData.max - day.modelData.min) / week.span)
-                                                height: parent.height; radius: Theme.r(2); color: Theme.accent
+                                                height: parent.height; radius: 2; color: Theme.accent
                                             }
                                         }
                                         Dim { anchors.horizontalCenter: parent.horizontalCenter; text: day.modelData.min + "°" }

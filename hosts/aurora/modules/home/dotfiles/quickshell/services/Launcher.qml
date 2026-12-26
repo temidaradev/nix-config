@@ -12,7 +12,21 @@ Singleton {
     property bool controlOpen: false
     property bool notchOpen: false
     property int notchPage: 0
+    property var notchScreen: null
     property real notchSpan: 0           // current width of the closed notch, wings included
+    property var notchSpans: ({})        // per-screen closed notch/island widths
+    signal airPodsHudRequested(string mode)
+
+    function setNotchSpan(s, w) {
+        if (!s || !s.name) return
+        const next = Object.assign({}, notchSpans)
+        next[s.name] = w
+        notchSpans = next
+        if (s === focusedScreen || notchSpan === 0) notchSpan = w
+    }
+    function notchSpanFor(s) {
+        return (s && s.name && notchSpans[s.name]) ? notchSpans[s.name] : notchSpan
+    }
     property bool mediaOpen: false
     property bool dashOpen: false
     property real dashAnchorX: 0
@@ -24,6 +38,15 @@ Singleton {
     property bool notifOpen: false
     property bool tempOpen: false
     property bool sessionOpen: false
+    property bool overviewOpen: false
+    property bool switching: false       // the overview is acting as Alt+Tab
+    signal switchNext
+    property bool dockOpen: false
+    property var dockScreen: null
+    function showDock(s) { dockScreen = s; dockOpen = true }
+    property string query: ""            // text the launcher opens with
+    function openWith(q) { closeAll(); query = q; open = true }
+    signal switchCommit
     property real notifAnchorX: 0
     property real tempAnchorX: 0
     property real diskAnchorX: 0
@@ -41,13 +64,19 @@ Singleton {
 
     function closeAll() {
         open = false; controlOpen = false; mediaOpen = false; dashOpen = false; wallpaperOpen = false; sidebarOpen = false
-        notchOpen = false; diskOpen = false; notifOpen = false; tempOpen = false; sessionOpen = false; trayItem = null; menu = ""
+        notchOpen = false; diskOpen = false; notifOpen = false; tempOpen = false; sessionOpen = false; trayItem = null; menu = ""; closeOverview()
         screen = !_keyboard && pointerScreen ? pointerScreen : focusedScreen
         _keyboard = false
     }
     function closeOthersForNotch() {
         open = false; controlOpen = false; mediaOpen = false; dashOpen = false; wallpaperOpen = false; sidebarOpen = false
-        diskOpen = false; notifOpen = false; tempOpen = false; sessionOpen = false; trayItem = null; menu = ""
+        diskOpen = false; notifOpen = false; tempOpen = false; sessionOpen = false; trayItem = null; menu = ""; closeOverview()
+    }
+    function closeOverview() { overviewOpen = false; switching = false }
+    function toggleOverview() { const o = !overviewOpen; closeAll(); overviewOpen = o }
+    function switcher() {
+        if (overviewOpen) { switchNext(); return }
+        closeAll(); switching = true; overviewOpen = true
     }
     function fromKeyboard() { _keyboard = true; return root }
 
@@ -59,9 +88,10 @@ Singleton {
     function toggleMedia(x) { toggleDash(x) }
     function toggleDash(x) { const o = !dashOpen; closeAll(); dashOpen = o; dashAnchorX = x }
     function openNotch(page) {
-        const same = notchOpen && notchPage === page
+        const target = !_keyboard && pointerScreen ? pointerScreen : focusedScreen
+        const same = notchOpen && notchPage === page && notchScreen === target
         closeAll()
-        if (!same) { notchPage = page; notchOpen = true }
+        if (!same) { notchScreen = target; notchPage = page; notchOpen = true }
     }
     function toggleSidebar() { const o = !sidebarOpen; closeAll(); sidebarOpen = o }
     function openSidebar(tab) { closeAll(); sidebarTab = tab; sidebarOpen = true }
@@ -78,6 +108,7 @@ Singleton {
         function toggle(): void { root.fromKeyboard().toggle() }
         function show(): void { root.fromKeyboard().show() }
         function hide(): void { root.hide() }
+        function search(text: string): void { root.openWith(text) }
     }
     IpcHandler { target: "media"; function toggle(): void { root.fromKeyboard().toggleMedia(root.focusedScreen ? root.focusedScreen.width / 2 : 0) } }
     IpcHandler {
@@ -86,6 +117,8 @@ Singleton {
         function hide(): void { root.hideControl() }
     }
     IpcHandler { target: "notifications"; function toggle(): void { root.fromKeyboard().toggleNotifs(root.notifAnchorX) } }
+    IpcHandler { target: "dock"; function toggle(): void { root.dockOpen ? root.dockOpen = false : root.showDock(root.focusedScreen) } }
+    IpcHandler { target: "overview"; function toggle(): void { root.fromKeyboard().toggleOverview() } function next(): void { root.fromKeyboard().switcher() } }
     IpcHandler { target: "session"; function toggle(): void { root.fromKeyboard().toggleSession() } }
     IpcHandler {
         target: "sidebar"
@@ -94,4 +127,27 @@ Singleton {
     }
     IpcHandler { target: "menu"; function toggle(name: string): void { root.fromKeyboard().toggleMenu(name, root.focusedScreen ? root.focusedScreen.width / 2 : 0); if (root.menu === name) root.locate(name) } }
     IpcHandler { target: "dashboard"; function toggle(): void { root.fromKeyboard().toggleDash(root.focusedScreen ? root.focusedScreen.width / 2 : 0) } }
+    IpcHandler {
+        target: "notch"
+        function openAt(page: int): void {
+            root.fromKeyboard()
+            root.closeOthersForNotch()
+            root.notchScreen = root.focusedScreen
+            root.notchPage = Math.max(0, Math.min(4, page))
+            root.notchOpen = true
+        }
+        function closeNow(): void { root.notchOpen = false }
+        function toggle(): void {
+            if (root.notchOpen) {
+                root.notchOpen = false
+            } else {
+                root.fromKeyboard()
+                root.closeOthersForNotch()
+                root.notchScreen = root.focusedScreen
+                root.notchOpen = true
+            }
+        }
+        function go(page: int): void { root.notchPage = Math.max(0, Math.min(4, page)) }
+        function airpodsHud(mode: string): void { root.airPodsHudRequested(mode) }
+    }
 }

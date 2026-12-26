@@ -1,6 +1,8 @@
 { pkgs, ... }:
 {
   environment.systemPackages = with pkgs; [
+    nushell
+    carapace
     zsh
     zsh-autosuggestions
     zsh-syntax-highlighting

@@ -97,7 +97,7 @@ BarPopup {
         color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.smallSize - 1
     }
 
-    PopupSection { text: Theme.lab("PCIe link power"); visible: Power.watt && Power.aspm !== "" }
+    PopupSection { text: "PCIe link power"; visible: Power.watt && Power.aspm !== "" }
     Flow {
         visible: Power.watt && Power.aspm !== ""
         width: parent.width; spacing: 6
@@ -113,7 +113,7 @@ BarPopup {
         color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize - 2
     }
 
-    PopupSection { text: Theme.lab("Brightness"); visible: Brightness.present }
+    PopupSection { text: "Brightness"; visible: Brightness.present }
     PopupSlider {
         id: bri
         visible: Brightness.present
@@ -129,6 +129,6 @@ BarPopup {
 
     Row {
         spacing: 6; topPadding: 4
-        PopupButton { label: "󰁹  Power settings"; onClicked: Launcher.openSidebar("power") }
+        PopupButton { label: "󰁹  Power settings"; onClicked: Launcher.openSidebar("power") }
     }
 }

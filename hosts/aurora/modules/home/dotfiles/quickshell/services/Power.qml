@@ -12,6 +12,8 @@ Singleton {
     // Power saver: the shell drops every effect and polls as little as it can.
     // Balanced and performance get animations and the audio visualizer.
     readonly property bool eco: profile !== "" ? profile === "power-saver" : Battery.saving
+    // Background work also slows down on battery in the other two profiles.
+    readonly property bool frugal: eco || Battery.saving
     // hyprland.lua makes the same choice when it loads
     onEcoChanged: if (Niri.hyprland) Niri.hyprEval(`hl.config({ animations = { enabled = ${!eco} } })`)
     readonly property var profiles: ["power-saver", "balanced", "performance"]

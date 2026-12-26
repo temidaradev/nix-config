@@ -1,8 +1,8 @@
 diff --git a/drivers/gpu/drm/apple/connector.c b/drivers/gpu/drm/apple/connector.c
-index 6bf759c495..5d1a81385d 100644
+index afd05e6f20..dc5f25f715 100644
 --- a/drivers/gpu/drm/apple/connector.c
 +++ b/drivers/gpu/drm/apple/connector.c
-@@ -309,6 +309,8 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
+@@ -310,6 +310,8 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
  		iomfb_m4_debugfs_init(dcp, root);
  	if (dcp && dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->main_display)
  		iomfb_v27_debugfs_init(dcp, root);
@@ -12,10 +12,10 @@ index 6bf759c495..5d1a81385d 100644
  		debugfs_create_file("notch", 0444, root, dcp, &notch_fops);
  
 diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
-index fa17631979..9e64f76c03 100644
+index 301288fe8d..0aea7f2edd 100644
 --- a/drivers/gpu/drm/apple/dcp-internal.h
 +++ b/drivers/gpu/drm/apple/dcp-internal.h
-@@ -3002,6 +3002,8 @@ dcp_scale_limits_for_mode(const struct apple_dcp *dcp,
+@@ -3104,6 +3104,8 @@ dcp_scale_limits_for_mode(const struct apple_dcp *dcp,
  				     phys->hdisplay, phys->vdisplay);
  }
  
@@ -23,9 +23,9 @@ index fa17631979..9e64f76c03 100644
 +void dcp_t6041_debugfs_init(struct apple_dcp *dcp, struct dentry *root);
  int dcpext_verify_memory(struct apple_dcp *dcp);
  
- #endif /* __APPLE_DCP_INTERNAL_H__ */
+ /* How long a sent swap may stay without its completion (dcp_swap_watchdog()). */
 diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
-index 73b9c236c5..951cb523f6 100644
+index 626e3918f2..3fe9004326 100644
 --- a/drivers/gpu/drm/apple/dcp.c
 +++ b/drivers/gpu/drm/apple/dcp.c
 @@ -9,6 +9,7 @@
@@ -44,7 +44,7 @@ index 73b9c236c5..951cb523f6 100644
  #include <linux/slab.h>
  #include <linux/soc/apple/rtkit.h>
  #include <linux/soc/apple/pmc.h>
-@@ -888,12 +890,21 @@ MODULE_PARM_DESC(t6041_dcpext,
+@@ -873,12 +875,21 @@ MODULE_PARM_DESC(t6041_dcpext,
  		 "T6041: drive the external display processors (default 1; 0 leaves them alone)");
  
  /*
@@ -69,7 +69,7 @@ index 73b9c236c5..951cb523f6 100644
  
  #define DCP_EXT_IDLE_OFF_DELAY_MS	5000U
  static struct platform_driver apple_platform_driver;
-@@ -13569,6 +13580,12 @@ static bool dcp_s2r_rtkit_crashed(struct apple_dcp *dcp)
+@@ -13388,6 +13399,12 @@ static bool dcp_s2r_rtkit_crashed(struct apple_dcp *dcp)
  	return apple_rtkit_is_crashed(dcp->rtk);
  }
  
@@ -82,7 +82,7 @@ index 73b9c236c5..951cb523f6 100644
  /*
   * macOS's order up to RTKit idle. On success the firmware is idle and its run bit
   * is still set.
-@@ -15700,9 +15717,6 @@ static int __dcp_ext_idle_suspend(struct apple_dcp *dcp, bool keep_v27_dark)
+@@ -15569,9 +15586,6 @@ int dcp_ext_idle_suspend_v27(struct apple_dcp *dcp, bool keep_v27_dark)
  			return 0;
  		return dcp_ext_idle_wake_locked(dcp);
  	}
@@ -92,7 +92,7 @@ index 73b9c236c5..951cb523f6 100644
  	if (dcp_ext_idle_failed_dark_locked(dcp))
  		return 0;
  	if (dcp->ext_idle_domains_off || dcp->ext_idle_power != DCP_EXT_POWER_ON)
-@@ -20071,14 +20085,18 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
+@@ -19968,16 +19982,18 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
  	v27_ext = relink && dcp->fw_compat == DCP_FIRMWARE_V_27_0;
  	bound_d572 = relink_ext && !v27_ext;
  	/*
@@ -110,12 +110,13 @@ index 73b9c236c5..951cb523f6 100644
 +	    (external && READ_ONCE(dcp->crashed))) {
  		ret = 0;
  		if (external) {
-+			if (READ_ONCE(dcp->crashed))
+ 			if (READ_ONCE(dcp->crashed))
+-				dcp_rtkit_mailbox_off(dcp);
 +				dcp_s2r_mailbox_off(dcp);
  			if (dcp->coproc_reg &&
  			    (readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL) &
  			     APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
-@@ -20102,6 +20120,11 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
+@@ -20001,6 +20017,11 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
  								 false, true);
  			if (!ret && dcp->s2r_dcp_dart)
  				ret = dcp_s2r_stop_streams(dcp);
@@ -127,7 +128,7 @@ index 73b9c236c5..951cb523f6 100644
  			if (!ret)
  				dcp->t6041_ext_seen = true;
  		}
-@@ -20294,7 +20317,11 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
+@@ -20193,7 +20214,11 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
  	}
  	idle_attempted = true;
  	ret = apple_rtkit_idle(dcp->rtk);
@@ -140,7 +141,7 @@ index 73b9c236c5..951cb523f6 100644
  		poller = kthread_run(dcp_stop_poller, dcp->rtk, "dcpstop");
  		ret = apple_rtkit_idle(dcp->rtk);
  		if (!IS_ERR(poller))
-@@ -21234,14 +21261,22 @@ static int dcp_ext_start_one(struct device *dev, void *data)
+@@ -21178,14 +21203,22 @@ static int dcp_ext_start_one(struct device *dev, void *data)
  	int ret;
  
  	if (!dcp || dcp == host || IS_ERR_OR_NULL(dcp->rtk) || !dcp->t6041_ext_seen ||
@@ -165,7 +166,7 @@ index 73b9c236c5..951cb523f6 100644
  
  	piodma = of_get_child_by_name(dev->of_node, "piodma");
  	dcp_t6041_dart_dark(piodma, false);
-@@ -21283,6 +21318,9 @@ static int dcp_ext_start_one(struct device *dev, void *data)
+@@ -21227,6 +21260,9 @@ static int dcp_ext_start_one(struct device *dev, void *data)
  	}
  	WRITE_ONCE(dcp->s2r_fw_down, false);
  	dcp->t6041_ext_seen = false;
@@ -174,8 +175,8 @@ index 73b9c236c5..951cb523f6 100644
 +		dcp_ext_idle_open(dcp);
  	/* The restarted firmware has no mode and its pipe is off. */
  	WRITE_ONCE(dcp->mode_state.valid, false);
- 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
-@@ -21350,8 +21388,9 @@ static void dcp_fixed_phy_up(struct apple_dcp *dcp)
+ 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) {
+@@ -21296,8 +21332,9 @@ static void dcp_fixed_phy_up(struct apple_dcp *dcp)
  
  static bool dcp_t6041_dp2hdmi_can_idle_off(struct apple_dcp *dcp, int hpd)
  {
@@ -187,7 +188,7 @@ index 73b9c236c5..951cb523f6 100644
  }
  
  static bool dcp_t6041_ext_idle_can_undo(int err, u32 ctrl, bool crashed)
-@@ -21769,6 +21808,105 @@ int dcp_t6041_s2idle(bool start)
+@@ -21839,6 +21876,105 @@ int dcp_t6041_s2idle(bool start)
  	return ret;
  }
  
@@ -294,7 +295,7 @@ index 73b9c236c5..951cb523f6 100644
  /* Ahead of the per-DCP notifiers (priority -5). */
  static int dcp_hib_global_notify(struct notifier_block *nb, unsigned long action,
 diff --git a/drivers/gpu/drm/apple/dcp_t6041_wake_test.c b/drivers/gpu/drm/apple/dcp_t6041_wake_test.c
-index ba83e925f1..7a9687b851 100644
+index b760890abd..ee356e0fd8 100644
 --- a/drivers/gpu/drm/apple/dcp_t6041_wake_test.c
 +++ b/drivers/gpu/drm/apple/dcp_t6041_wake_test.c
 @@ -828,18 +828,20 @@ static void dcp_t6041_start_internal_hw_resets_opaque_x(struct kunit *test)
@@ -367,8 +368,8 @@ index ba83e925f1..7a9687b851 100644
  	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), -ETIMEDOUT);
  	dcp->ext_idle_err = 0;
  	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), -EIO);
-@@ -912,10 +935,168 @@ static void dcp_t6041_ext_idle_host_stop(struct kunit *test)
- 	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), -EIO);
+@@ -1215,10 +1238,168 @@ static void dcp_t6041_refused_sleep_starts_externals(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, dcp_t6041_restart.step_starts, 0);
  }
  
 +struct dcp_t6041_stop_dev_stub_ctx {
@@ -535,4 +536,4 @@ index ba83e925f1..7a9687b851 100644
 +	KUNIT_CASE(dcp_t6041_power_status_format_test),
  	KUNIT_CASE(dcp_t6041_wake_shown_swap),
  	KUNIT_CASE(dcp_t6041_s2idle_guards),
- 	KUNIT_CASE(dcp_t6041_dpms_policy),
+ 	KUNIT_CASE(dcp_t6041_26_6_pair_stop_order),

@@ -1,5 +1,5 @@
 diff --git a/drivers/hwmon/macsmc-hwmon-test.c b/drivers/hwmon/macsmc-hwmon-test.c
-index a663455daf..4d2b3d4a17 100644
+index 583ced301e5ac..0192f65192c08 100644
 --- a/drivers/hwmon/macsmc-hwmon-test.c
 +++ b/drivers/hwmon/macsmc-hwmon-test.c
 @@ -111,11 +111,21 @@ static void macsmc_hwmon_test_find_temp(struct kunit *test)
@@ -505,7 +505,7 @@ index a663455daf..4d2b3d4a17 100644
  #endif
  
  #if IS_ENABLED(CONFIG_THERMAL)
-@@ -574,6 +902,7 @@ static struct macsmc_hwmon *hwmon_test_channels(struct kunit *test, struct hwmon
+@@ -622,6 +950,7 @@ static struct macsmc_hwmon *hwmon_test_channels(struct kunit *test, struct hwmon
  
  	hwmon = devm_kzalloc(dev, sizeof(*hwmon), GFP_KERNEL);
  	KUNIT_ASSERT_NOT_NULL(test, hwmon);
@@ -513,7 +513,7 @@ index a663455daf..4d2b3d4a17 100644
  	hwmon->dev = dev;
  	hwmon->smc = &bus->smc;
  	KUNIT_ASSERT_EQ(test, macsmc_hwmon_populate_sensors(hwmon, dev->of_node), 0);
-@@ -701,6 +1030,7 @@ static void macsmc_hwmon_test_groups_of(struct kunit *test)
+@@ -768,6 +1097,7 @@ static void macsmc_hwmon_test_groups_of(struct kunit *test)
  	for (i = 0; i < ARRAY_SIZE(samples); i++) {
  		long value = LONG_MIN;
  
@@ -521,7 +521,7 @@ index a663455daf..4d2b3d4a17 100644
  		bus->die = samples[i].die;
  		bus->gpu = samples[i].gpu;
  		bus->error = samples[i].error;
-@@ -733,6 +1063,9 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
+@@ -802,6 +1132,9 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
  	KUNIT_CASE(macsmc_hwmon_test_group_read),
  	KUNIT_CASE(macsmc_hwmon_test_die_skips_no_data),
  	KUNIT_CASE(macsmc_hwmon_test_die_never_valid_and_recovery),
@@ -531,15 +531,15 @@ index a663455daf..4d2b3d4a17 100644
  #endif
  	{}
  };
-@@ -988,6 +1321,7 @@ static int macsmc_fan_test_init(struct kunit *test)
- 	t->hwmon.fan.unlock_key = SMC_KEY(Ftst);
+@@ -1069,6 +1402,7 @@ static int macsmc_fan_test_init(struct kunit *test)
  	t->hwmon.fan.unlock_readable = true;
  	mutex_init(&t->hwmon.fan.lock);
+ 	mutex_init(&t->hwmon.die_lock);
 +	spin_lock_init(&t->hwmon.cache_lock);
- 	INIT_DELAYED_WORK(&t->hwmon.fan.watch, macsmc_hwmon_fans_watch);
+ 	INIT_DELAYED_WORK(&t->hwmon.fan.watch, fan_test_watch_expired);
  	fan_test_key(&t->temps[0], "TCMb", flt);
  	fan_test_key(&t->temps[1], "TVD0", flt);
-@@ -2274,6 +2608,7 @@ static void fan_test_sample(struct kunit *test, struct thermal_zone_device *tz,
+@@ -2567,6 +2901,7 @@ static void fan_test_sample(struct kunit *test, struct thermal_zone_device *tz,
  
  	t->temp[sensor] = value;
  	t->hwmon.die_cache_valid = false;
@@ -547,7 +547,7 @@ index a663455daf..4d2b3d4a17 100644
  	thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
  	KUNIT_EXPECT_EQ(test, t->hwmon.fan.cooling_state, state);
  	fan_test_watch(t);
-@@ -2313,6 +2648,7 @@ static void macsmc_fan_test_cooling_trips(struct kunit *test)
+@@ -2606,6 +2941,7 @@ static void macsmc_fan_test_cooling_trips(struct kunit *test)
  	for (int step = 0; step < 12; step++) {
  		t->temp[1] = FAN_TEST_T80;
  		t->hwmon.die_cache_valid = false;
@@ -556,10 +556,10 @@ index a663455daf..4d2b3d4a17 100644
  		fan_test_watch(t);
  	}
 diff --git a/drivers/hwmon/macsmc-hwmon.c b/drivers/hwmon/macsmc-hwmon.c
-index 1064a26c72..b26d37d174 100644
+index 7098b7538dcd2..364a6476f56eb 100644
 --- a/drivers/hwmon/macsmc-hwmon.c
 +++ b/drivers/hwmon/macsmc-hwmon.c
-@@ -36,6 +36,7 @@
+@@ -37,6 +37,7 @@
  #include <linux/platform_device.h>
  #include <linux/pm.h>
  #include <linux/seq_file.h>
@@ -567,7 +567,7 @@ index 1064a26c72..b26d37d174 100644
  #include <linux/soc/apple/clpc.h>
  #include <linux/soc/apple/cpufreq-thermal.h>
  #include <linux/soc/apple/pmp-telemetry.h>
-@@ -104,6 +105,10 @@ struct macsmc_hwmon_sensor {
+@@ -107,6 +108,10 @@ struct macsmc_hwmon_sensor {
  	/* Readings below no_data_below are powered-down placeholders, not temperatures. */
  	bool has_no_data_below;
  	s32 no_data_below;
@@ -578,7 +578,7 @@ index 1064a26c72..b26d37d174 100644
  };
  
  /* The binding limits apple,soc-die-keys to 32 entries. */
-@@ -169,6 +174,7 @@ struct macsmc_hwmon_sensors {
+@@ -179,6 +184,7 @@ struct macsmc_hwmon_sensors {
  #define MACSMC_DIE_MIN_MC		-40000
  #define MACSMC_DIE_MAX_MC		150000
  #define MACSMC_DIE_CACHE_MS		200
@@ -586,7 +586,7 @@ index 1064a26c72..b26d37d174 100644
  
  struct macsmc_hwmon_fans {
  	struct hwmon_channel_info channel_info;
-@@ -224,6 +230,9 @@ struct macsmc_hwmon {
+@@ -236,6 +242,9 @@ struct macsmc_hwmon {
  	struct macsmc_hwmon_fans fan;
  	struct macsmc_hwmon_sensor pressure;
  	bool register_thermal_zones;
@@ -596,7 +596,7 @@ index 1064a26c72..b26d37d174 100644
  	/* Serialises SoC die sampling, its TTL cache, and die_seen/die_warned state. */
  	struct mutex die_lock;
  	/* Cached hottest SoC die temperature (mC) and timestamp (MACSMC_DIE_CACHE_MS). */
-@@ -451,6 +460,74 @@ static int macsmc_hwmon_read_key(struct apple_smc *smc,
+@@ -476,6 +485,74 @@ static int macsmc_hwmon_read_key(struct apple_smc *smc,
  	return 0;
  }
  
@@ -671,7 +671,7 @@ index 1064a26c72..b26d37d174 100644
  static int macsmc_hwmon_write_f32(struct apple_smc *smc, smc_key key, long value)
  {
  	u64 val;
-@@ -1603,7 +1680,7 @@ static void macsmc_hwmon_fans_restore_action(void *data)
+@@ -1732,7 +1809,7 @@ static void macsmc_hwmon_fans_restore_action(void *data)
   * A partial maximum can hide the hottest member. Require every sample,
   * including on the first read, without changing the thermal zone's history.
   */
@@ -680,7 +680,7 @@ index 1064a26c72..b26d37d174 100644
  				   const struct macsmc_hwmon_die_group *group, long *val)
  {
  	long hottest = LONG_MIN;
-@@ -1614,7 +1691,7 @@ static int macsmc_hwmon_read_group(struct apple_smc *smc,
+@@ -1743,7 +1820,7 @@ static int macsmc_hwmon_read_group(struct apple_smc *smc,
  		long value;
  		int ret;
  
@@ -689,7 +689,7 @@ index 1064a26c72..b26d37d174 100644
  		if (ret)
  			return ret;
  		if (sensor->has_no_data_below && value < sensor->no_data_below)
-@@ -1642,7 +1719,7 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+@@ -1771,7 +1848,7 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
  			channel -= hwmon->temp.count;
  			if (channel >= hwmon->group_count || attr != hwmon_temp_input)
  				return -EOPNOTSUPP;
@@ -698,7 +698,7 @@ index 1064a26c72..b26d37d174 100644
  		}
  		sensor = &hwmon->temp.sensors[channel];
  
-@@ -1656,7 +1733,7 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+@@ -1785,7 +1862,7 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
  			*val = macsmc_hwmon_guard_release(hwmon);
  			return 0;
  		}
@@ -707,7 +707,7 @@ index 1064a26c72..b26d37d174 100644
  		/* A powered-down sensor's placeholder is not a temperature. */
  		if (!ret && sensor->has_no_data_below && *val < sensor->no_data_below)
  			ret = -ENODATA;
-@@ -2419,6 +2496,7 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
+@@ -2555,6 +2632,7 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
  {
  	bool found = false;
  	long hottest = 0, value;
@@ -715,7 +715,7 @@ index 1064a26c72..b26d37d174 100644
  	int first_err = 0;
  	u32 i;
  	int ret;
-@@ -2438,7 +2516,8 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
+@@ -2574,7 +2652,8 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
  
  		if (!sensor->die)
  			continue;
@@ -725,7 +725,7 @@ index 1064a26c72..b26d37d174 100644
  		if (!ret) {
  			/* A powered-down sensor (a GPU key while the GPU is off) has no say. */
  			if (sensor->has_no_data_below && value < sensor->no_data_below)
-@@ -2465,13 +2544,15 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
+@@ -2601,13 +2680,15 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
  		sensor->die_seen = true;
  		if (!found || value > hottest)
  			hottest = value;
@@ -742,7 +742,7 @@ index 1064a26c72..b26d37d174 100644
  	hwmon->die_cache_valid = true;
  	*temp = hottest;
  	return 0;
-@@ -3461,6 +3542,7 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
+@@ -3615,6 +3696,7 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
  	ret = devm_mutex_init(&pdev->dev, &hwmon->die_lock);
  	if (ret)
  		return ret;
@@ -750,7 +750,7 @@ index 1064a26c72..b26d37d174 100644
  
  	ret = macsmc_hwmon_populate_sensors(hwmon, hwmon->dev->of_node);
  	if (ret) {
-@@ -3603,6 +3685,7 @@ static int macsmc_hwmon_resume(struct device *dev)
+@@ -3759,6 +3841,7 @@ static int macsmc_hwmon_resume(struct device *dev)
  
  	scoped_guard(mutex, &hwmon->die_lock)
  		hwmon->die_cache_valid = false;

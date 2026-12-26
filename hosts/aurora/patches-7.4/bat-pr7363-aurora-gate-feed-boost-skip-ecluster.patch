@@ -1,8 +1,8 @@
 diff --git a/drivers/gpu/drm/aurora/aurora_core.rs b/drivers/gpu/drm/aurora/aurora_core.rs
-index e068deadff..5773836050 100644
+index 8b0345de7b..c607dcd6dc 100644
 --- a/drivers/gpu/drm/aurora/aurora_core.rs
 +++ b/drivers/gpu/drm/aurora/aurora_core.rs
-@@ -13398,6 +13398,157 @@ fn test_feed_detector_no_mod16_eviction() {
+@@ -15922,6 +15922,157 @@ fn test_feed_detector_no_mod16_eviction() {
          assert!(!det.wanted(last_now + fw::FeedDetector::FEED_LINGER_NS));
      }
  
@@ -158,13 +158,13 @@ index e068deadff..5773836050 100644
 +    }
 +
      #[test]
-     fn test_footprint_same_vm_aliases_and_overflow() {
-         let att = |start: u64, end: u64| {
+     fn test_clpc_busy_share_honest_exec() {
+         use fence::{FwTimes, COMMAND_TIMESTAMP_HZ as HZ};
 diff --git a/drivers/gpu/drm/aurora/fw.rs b/drivers/gpu/drm/aurora/fw.rs
-index 3891314af9..395b6ea710 100644
+index 43d27935a4..e1ffb8ba35 100644
 --- a/drivers/gpu/drm/aurora/fw.rs
 +++ b/drivers/gpu/drm/aurora/fw.rs
-@@ -4046,7 +4046,11 @@ pub(crate) struct FeedDetector {
+@@ -4386,7 +4386,11 @@ pub(crate) struct FeedDetector {
      max_refill_ticks: u64,
      min_run_ticks: u64,
      turnaround_busy_sum_ticks: u64,
@@ -173,10 +173,10 @@ index 3891314af9..395b6ea710 100644
 +    busy_win_start: AtomicU64,
 +    busy_win_prev: AtomicU64,
 +    busy_win_cur: AtomicU64,
-     context_tag: [AtomicU32; crate::chip::MAX_ASIDS],
-     context_end: [AtomicU64; crate::chip::MAX_ASIDS],
-     context_streak: [AtomicU32; crate::chip::MAX_ASIDS],
-@@ -4065,6 +4069,9 @@ pub(crate) struct FeedDetector {
+     last_start: AtomicU64,
+     exec_ticks: AtomicU64,
+     unmeasured_pass: AtomicBool,
+@@ -4408,6 +4412,9 @@ pub(crate) struct FeedDetector {
  impl FeedDetector {
      const MAX_REFILL_PER_SEC: u64 = 500;
      const FEED_MIN_RUN_PER_SEC: u64 = 125;
@@ -186,7 +186,7 @@ index 3891314af9..395b6ea710 100644
      const EWMA_WINDOW: u64 = 8;
      const STREAK_ON: u32 = 8;
      const STREAK_MAX: u32 = 64;
-@@ -4080,7 +4087,11 @@ const fn new_inner(counter_hz: u64, min_run_ticks: u64) -> Self {
+@@ -4424,7 +4431,11 @@ const fn new_inner(counter_hz: u64, min_run_ticks: u64) -> Self {
              max_refill_ticks: counter_hz / Self::MAX_REFILL_PER_SEC, min_run_ticks,
              turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
                  * Self::EWMA_WINDOW,
@@ -195,10 +195,10 @@ index 3891314af9..395b6ea710 100644
 +            busy_win_start: AtomicU64::new(0),
 +            busy_win_prev: AtomicU64::new(0),
 +            busy_win_cur: AtomicU64::new(0),
-             context_tag: [const { AtomicU32::new(u32::MAX) }; crate::chip::MAX_ASIDS],
-             context_end: [const { AtomicU64::new(0) }; crate::chip::MAX_ASIDS],
-             context_streak: [const { AtomicU32::new(0) }; crate::chip::MAX_ASIDS],
-@@ -4113,11 +4124,104 @@ fn decay_add(sum: &AtomicU64, add: u64) -> u64 {
+             last_start: AtomicU64::new(0),
+             exec_ticks: AtomicU64::new(0),
+             unmeasured_pass: AtomicBool::new(false),
+@@ -4457,6 +4468,97 @@ fn decay_add(sum: &AtomicU64, add: u64) -> u64 {
          next
      }
  
@@ -293,17 +293,25 @@ index 3891314af9..395b6ea710 100644
 +        Self::busy_share_permille(prev, cur, end.saturating_sub(cur_start), w)
 +    }
 +
+     #[cfg(CONFIG_KUNIT)]
      pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
-         if start == 0 || end <= start || self.max_refill_ticks == 0 { return; }
-         let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
-         let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
-         if global_prev != 0 && end <= global_prev { return; }
+         self.note_pass(context, start, end, now_ns, true);
+@@ -4477,12 +4579,13 @@ pub(crate) fn note_pass(
+             }
+             return;
+         }
 +        let eff_start = if global_prev == 0 || start >= global_prev { start } else { global_prev };
 +        let busy_permille = self.note_busy_window(eff_start, end);
-         let prev_tag = self.context_tag[slot].swap(context, Ordering::AcqRel);
-         let ctx_prev = if prev_tag == context {
-             self.context_end[slot].fetch_max(end, Ordering::AcqRel)
-@@ -4184,11 +4288,16 @@ pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
+         if measured {
+             let prev_start = self.last_start.fetch_max(start, Ordering::AcqRel);
+             if prev_start != 0 && start < prev_start {
+                 self.unmeasured_pass.store(true, Ordering::Release);
+             } else {
+-                let eff_start = start.max(global_prev);
+                 self.exec_ticks.fetch_add(end - eff_start, Ordering::Relaxed);
+             }
+         }
+@@ -4552,11 +4655,16 @@ pub(crate) fn note_pass(
          };
          if streak < Self::STREAK_ON { return; }
          let refill_bound = idle_sum.saturating_mul(4) >= busy_sum;
@@ -324,7 +332,7 @@ index 3891314af9..395b6ea710 100644
          if refill_bound || turnaround_exposed {
              if ctx_sustained {
                  self.until.fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
-@@ -4196,7 +4305,7 @@ pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
+@@ -4564,7 +4672,7 @@ pub(crate) fn note_pass(
                      self.pending.store(true, Ordering::Release);
                  }
              }
@@ -333,11 +341,11 @@ index 3891314af9..395b6ea710 100644
              self.bound_until
                  .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
          }
-diff --git a/drivers/gpu/drm/aurora/shim.c b/drivers/gpu/drm/aurora/shim.c
-index e22a086c64..2859b2229a 100644
---- a/drivers/gpu/drm/aurora/shim.c
-+++ b/drivers/gpu/drm/aurora/shim.c
-@@ -5363,25 +5363,84 @@ struct aurora_feed_qos {
+diff --git a/drivers/gpu/drm/aurora/shim_clpc.c b/drivers/gpu/drm/aurora/shim_clpc.c
+index f2a2648b7f..32bd9c077f 100644
+--- a/drivers/gpu/drm/aurora/shim_clpc.c
++++ b/drivers/gpu/drm/aurora/shim_clpc.c
+@@ -1170,25 +1170,84 @@ struct aurora_feed_qos {
  	atomic_t stopping;
  };
  
@@ -426,7 +434,7 @@ index e22a086c64..2859b2229a 100644
  		if (q->applied[i] != value) {
  			if (freq_qos_update_request(&q->reqs[i], (s32)value) >= 0)
  				q->applied[i] = value;
-@@ -5392,6 +5451,12 @@ static bool aurora_feed_apply_locked(struct aurora_feed_qos *q, bool enabled)
+@@ -1199,6 +1258,12 @@ static bool aurora_feed_apply_locked(struct aurora_feed_qos *q, bool enabled)
  	return applied_any;
  }
  
@@ -439,7 +447,7 @@ index e22a086c64..2859b2229a 100644
  static void aurora_feed_add_locked(struct aurora_feed_qos *q,
  				   struct cpufreq_policy *policy)
  {
-@@ -5533,6 +5598,140 @@ void aurora_shim_feed_qos_destroy(void *ctx)
+@@ -1340,6 +1405,140 @@ void aurora_shim_feed_qos_destroy(void *ctx)
  	mutex_unlock(&q->lock);
  	kfree(q);
  }

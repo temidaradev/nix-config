@@ -6,7 +6,7 @@ import ".."
 
 Column {
     width: parent.width; spacing: 8
-    SHeading { text: Theme.lab("Traffic") }
+    SHeading { text: "Traffic" }
     SCard {
         SHint { text: "Download " + SysStats.fmtRate(SysStats.rx) + " · Upload " + SysStats.fmtRate(SysStats.tx) }
         Sparkline { width: parent.width; height: 45; anchors.verticalCenter: undefined; values: SysStats.rxHist; max: Math.max(1, ...SysStats.rxHist) }
@@ -17,7 +17,7 @@ Column {
         SAction { text: "Copy connection details"; onClicked: Workbench.copy(JSON.stringify({ connection: Network.primary, dns: Workbench.network.dns, tailscale: Workbench.network.tailIP }, null, 2)) }
         SHint { text: "DNS: " + (Workbench.network.dns || "—") }
     }
-    SHeading { text: Theme.lab("Tailscale") }
+    SHeading { text: "Tailscale" }
     SCard {
         visible: Workbench.network.tailscale || false
         SLabel { text: Workbench.network.tailState + (Workbench.network.tailIP ? " · " + Workbench.network.tailIP : "") }
@@ -43,7 +43,7 @@ Column {
             SAction { text: "Disconnect"; onClicked: Workbench.act({ op: "vpn", provider: "mullvad", on: false }) }
         }
     }
-    SHeading { visible: Workbench.network.awdlAvailable || false; text: Theme.lab("AirDrop · AWDL") }
+    SHeading { visible: Workbench.network.awdlAvailable || false; text: "AirDrop · AWDL" }
     SCard {
         visible: Workbench.network.awdlAvailable || false
         SLabel {
@@ -71,7 +71,7 @@ Column {
             }
         }
     }
-    SHeading { text: Theme.lab("Connection test") }
+    SHeading { text: "Connection test" }
     SCard {
         SAction { visible: Network.hasWifi; text: "Rescan Wi-Fi"; onClicked: { Network._rescan = true; Network.scanWifi() } }
         SField { id: host; placeholderText: "Hostname or IP"; text: "1.1.1.1" }

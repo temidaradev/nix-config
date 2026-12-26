@@ -37,7 +37,7 @@ Row {
                 model: 35
                 Rectangle {
                     required property int index
-                    width: root.dot; height: root.dot; radius: Theme.r(root.dot / 2)
+                    width: root.dot; height: root.dot; radius: root.dot / 2
                     color: parent.bits[index] === "1" ? root.color : root.offColor
                 }
             }

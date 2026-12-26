@@ -17,11 +17,11 @@ Slider {
     Component.onCompleted: value = target
 
     background: Rectangle {
-        radius: Theme.r(height / 2)
+        radius: height / 2
         color: Theme.ink(0x18)
         Rectangle {
             width: s.height + s.visualPosition * (parent.width - s.height); height: parent.height
-            radius: Theme.r(height / 2)
+            radius: height / 2
             color: s.muted ? Theme.fgDim : Theme.accent
         }
         Text {

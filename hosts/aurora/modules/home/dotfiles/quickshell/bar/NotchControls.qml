@@ -22,7 +22,7 @@ Item {
     readonly property real memPct: SysStats.memTotal > 0 ? SysStats.memUsed / SysStats.memTotal * 100 : 0
     function run(cmd) { done(); Quickshell.execDetached(cmd) }
 
-    component Box: Rectangle { radius: Theme.r(26); color: Theme.ink(0x14); height: page.rowH }
+    component Box: Rectangle { radius: 26; color: Theme.ink(0x14); height: page.rowH }
     component Toggle: Item {
         id: t
         property string glyph
@@ -34,7 +34,7 @@ Item {
         Rectangle {
             id: disc
             anchors.verticalCenter: parent.verticalCenter
-            width: 46; height: 46; radius: Theme.r(23)
+            width: 46; height: 46; radius: 23
             color: t.on ? Theme.accent : Theme.ink(tma.containsMouse ? 0x34 : 0x22)
             Text { anchors.centerIn: parent; text: t.glyph; color: t.on ? Theme.onAccent : Theme.fg; font.family: Theme.iconFont; font.pointSize: 17 }
         }
@@ -82,7 +82,7 @@ Item {
         width: page.sideW
         ClippingRectangle {
             id: art
-            x: 16; y: 16; width: 60; height: 60; radius: Theme.r(14); color: Theme.ink(0x22)
+            x: 16; y: 16; width: 60; height: 60; radius: 14; color: Theme.ink(0x22)
             Text { anchors.centerIn: parent; text: "󰝚"; color: Theme.fgDim; font.family: Theme.iconFont; font.pointSize: 20 }
             Image { anchors.fill: parent; source: Media.artUrl; fillMode: Image.PreserveAspectCrop; asynchronous: true; sourceSize: Qt.size(120, 120) }
         }
@@ -135,7 +135,7 @@ Item {
                 Text { anchors.right: parent.right; anchors.bottom: parent.bottom; text: Fan.error !== "" ? "Not responding" : Fan.rpm > 0 ? Fan.rpm + " rpm" : "Off"; color: Fan.error !== "" ? Theme.red : Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize - 1 }
             }
             Segmented {
-                visible: Fan.present; enabled: !Fan.busy
+                visible: Fan.present; enabled: Fan.writable && !Fan.busy; opacity: Fan.writable ? 1 : 0.45
                 options: [{ label: "Auto", value: 0 }, { label: "5200", value: 5200 }, { label: "Max", value: Fan.maxRpm }]
                 current: Fan.manual ? Fan.activeRpm : 0
                 onChosen: v => v === 0 ? Fan.auto() : Fan.set(v)
@@ -157,7 +157,7 @@ Item {
             Act { glyph: "󰐥"; label: "Shut down"; onClicked: page.run(["systemctl", "poweroff"]) }
             Act { glyph: "󰶐"; label: "Screen off"; onClicked: { page.done(); Niri.powerOffMonitors() } }
             Act { glyph: "󰩭"; label: "Screenshot"; onClicked: { page.done(); Capture.shotArea() } }
-            Act { glyph: "󰅐"; label: "Steins;Gate"; on: Theme.steins; onClicked: Theme.toggle() }
+            Act { glyph: "󰕰"; label: "Overview"; onClicked: { page.done(); Launcher.toggleOverview() } }
             Act { glyph: "󰒓"; label: "Settings"; onClicked: { page.done(); Launcher.openSidebar("home") } }
         }
     }

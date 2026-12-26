@@ -1,10 +1,10 @@
 import QtQuick
 import Quickshell
+import Quickshell.Io
 import Quickshell.Wayland
 import Quickshell.Services.Pam
 import Quickshell.Widgets
 import qs
-import qs.desktop
 import qs.services
 
 // Session lock drawn by the shell: blurred wallpaper, clock, password.
@@ -15,6 +15,9 @@ Scope {
     // going to sleep (closing the lid locks right then); the stack then falls
     // through to a password prompt nobody answers. Treat that as "not armed"
     // and start again, instead of leaving a dead session behind.
+    property string face: ""
+    FileView { path: Quickshell.env("HOME") + "/.face"; printErrors: false; onLoaded: root.face = "file://" + path }
+
     property bool fpArmed: false     // the reader is really waiting for a finger
     property int fpFails: 0          // sessions in a row that never got that far
     property int fpMisses: 0         // wrong fingers; like macOS, 5 means password
@@ -84,7 +87,7 @@ Scope {
 
             Image {
                 anchors.fill: parent
-                visible: !Wallpaper.isScene && Wallpaper.blurred !== ""
+                visible: Wallpaper.blurred !== ""
                 source: visible ? "file://" + Wallpaper.blurred : ""
                 sourceSize: Qt.size(Math.min(1920, Math.max(1, Math.round(surface.width))), Math.min(1200, Math.max(1, Math.round(surface.height))))
                 fillMode: Image.PreserveAspectCrop
@@ -94,7 +97,7 @@ Scope {
             }
             Image {
                 anchors.fill: parent
-                visible: !Wallpaper.isScene && Wallpaper.blurred === ""
+                visible: Wallpaper.blurred === ""
                 source: visible ? "file://" + Wallpaper.current : ""
                 sourceSize: Qt.size(Math.max(1, surface.width / 10), Math.max(1, surface.height / 10))
                 fillMode: Image.PreserveAspectCrop
@@ -102,58 +105,26 @@ Scope {
                 smooth: true
                 cache: false
             }
-            Loader {
-                anchors.fill: parent
-                active: Theme.steins && Wallpaper.isScene
-                sourceComponent: SteinsScene { showMeter: false; showText: false; interactive: false }
-            }
             Rectangle { anchors.fill: parent; color: "#40000000" }
 
             Column {
                 x: (parent.width - width) / 2
-                y: Theme.steins ? (parent.height - height) / 2 - 125 : parent.height * 0.1
-                spacing: Theme.steins ? 12 : 6
+                y: parent.height * 0.1
+                spacing: 6
                 Text {
-                    visible: !Theme.steins
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: Qt.formatDateTime(clock.date, "dddd, d MMMM")
                     color: "#e6ffffff"; font.family: Theme.font; font.pointSize: 18; font.weight: Font.Medium
                 }
                 Text {
-                    visible: !Theme.steins
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: Qt.formatDateTime(clock.date, "HH:mm")
                     color: "#f2ffffff"; font.family: Theme.font; font.pointSize: 96; font.bold: true
                 }
 
-                // Steins;Gate: the divergence meter, centred and large
-                Loader {
-                    active: Theme.steins
-                    visible: active
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    sourceComponent: NixieMeter {
-                        text: Worldline.display
-                        tubeWidth: Math.round(Math.min(84, surface.width / 16, surface.height / 13))
-                    }
-                }
-                Text {
-                    visible: Theme.steins
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: "El Psy Kongroo."
-                    color: "#ffe4bd"; font.family: Theme.font; font.italic: true
-                    font.pointSize: Theme.fontSize + 10; font.letterSpacing: 4
-                    style: Text.Outline; styleColor: "#60000000"
-                }
-                Text {
-                    visible: Theme.steins
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: Qt.formatDateTime(clock.date, "HH:mm") + "   ·   " + Qt.formatDateTime(clock.date, "dddd d MMMM").toUpperCase()
-                    color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.fontSize + 1; font.letterSpacing: 3
-                }
             }
 
             Column {   // who is logging in
-                visible: !Theme.steins
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.bottom: box.top; anchors.bottomMargin: 16
                 spacing: 10
@@ -161,7 +132,7 @@ Scope {
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: 76; height: 76; radius: 38; color: Theme.accent
                     Text { anchors.centerIn: parent; text: (Quickshell.env("USER") || "?")[0].toUpperCase(); color: Theme.onAccent; font.family: Theme.font; font.bold: true; font.pointSize: 28 }
-                    Image { anchors.fill: parent; source: "file://" + Quickshell.env("HOME") + "/.face"; sourceSize: Qt.size(152, 152); fillMode: Image.PreserveAspectCrop; visible: status === Image.Ready }
+                    Image { anchors.fill: parent; source: root.face; sourceSize: Qt.size(152, 152); fillMode: Image.PreserveAspectCrop; visible: status === Image.Ready }
                 }
                 Text { anchors.horizontalCenter: parent.horizontalCenter; text: Quickshell.env("USER"); color: "#ffffff"; font.family: Theme.font; font.bold: true; font.pointSize: Theme.fontSize + 2 }
             }
@@ -170,9 +141,9 @@ Scope {
                 id: box
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.verticalCenterOffset: Theme.steins ? 110 : parent.height * 0.3
-                width: Theme.steins ? 340 : 260; height: 44
-                radius: Theme.r(22)
+                anchors.verticalCenterOffset: parent.height * 0.3
+                width: 260; height: 44
+                radius: 22
                 color: Theme.panelBg
                 stroke: surface.error !== "" ? Theme.red : (input.activeFocus ? Theme.accent : Theme.cardBorder); strokeWidth: 1
 
@@ -199,7 +170,7 @@ Scope {
                         text: surface.password
                         onTextChanged: surface.password = text
                         onAccepted: surface.submit()
-                        Text { visible: input.text === ""; anchors.verticalCenter: parent.verticalCenter; text: surface.busy ? (Theme.steins ? "Leaping…" : "Checking…") : (Theme.steins ? "Password, Lab Mem" : "Password"); color: Theme.ink(0x66); font.family: Theme.font; font.pointSize: Theme.fontSize }
+                        Text { visible: input.text === ""; anchors.verticalCenter: parent.verticalCenter; text: surface.busy ? "Checking…" : "Password"; color: Theme.ink(0x66); font.family: Theme.font; font.pointSize: Theme.fontSize }
                     }
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
@@ -213,7 +184,7 @@ Scope {
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.top: box.bottom; anchors.topMargin: 12
-                text: surface.error !== "" ? surface.error : Theme.steins ? Quickshell.env("USER") + "@" + Niri.hostname : root.fpArmed ? "Touch ID or enter password" : ""
+                text: surface.error !== "" ? surface.error : root.fpArmed ? "Touch ID or enter password" : ""
                 color: surface.error !== "" ? Theme.red : Theme.fgDim
                 font.family: Theme.font; font.pointSize: Theme.smallSize
             }
@@ -221,14 +192,13 @@ Scope {
             Row {   // bottom-left: keyboard layout + Touch ID indicator
                 anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 24
                 spacing: 14
-                Text { visible: Niri.layout !== ""; text: "󰌌  " + Niri.layout.toUpperCase(); color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize }
-                Text { visible: root.fpArmed && Theme.steins; text: "󰈷  Touch ID ready"; color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize }
+                Text { visible: Niri.layout !== ""; text: "󰌌  " + Niri.layout.toUpperCase(); color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize }
             }
 
             Row {   // bottom-right: battery + now playing, when relevant
                 anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 24
                 spacing: 18
-                Text { visible: Media.player !== null && Media.playing; text: "󰝚  " + Media.title; color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize }
+                Text { visible: Media.player !== null && Media.playing; text: "󰝚  " + Media.title; color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize }
                 Text { visible: Battery.present; text: Battery.glyph + "  " + Battery.pct + "%"; color: Battery.low ? Theme.red : Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize }
             }
         }

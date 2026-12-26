@@ -5,7 +5,7 @@ import qs.services
 
 Column {
     width: parent.width; spacing: 8
-    SHeading { text: Theme.lab("Capture & recording") }
+    SHeading { text: "Capture & recording" }
     SCard {
         Flow {
             width: parent.width; spacing: 6
@@ -35,7 +35,7 @@ Column {
             SAction { text: "Open screenshots"; onClicked: Apps.spawn(["xdg-open", Capture.shotDir]) }
         }
     }
-    SHeading { text: Theme.lab("Recent recordings") }
+    SHeading { text: "Recent recordings" }
     Repeater {
         model: Workbench.capture.recent || []
         SCard {

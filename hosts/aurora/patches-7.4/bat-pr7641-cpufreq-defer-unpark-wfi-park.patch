@@ -1,5 +1,5 @@
 diff --git a/drivers/cpufreq/apple-soc-cpufreq-test.c b/drivers/cpufreq/apple-soc-cpufreq-test.c
-index 0e2d195e3b..baa70871a3 100644
+index 63e48966f55a4..51e61eb7ff96a 100644
 --- a/drivers/cpufreq/apple-soc-cpufreq-test.c
 +++ b/drivers/cpufreq/apple-soc-cpufreq-test.c
 @@ -22,6 +22,7 @@
@@ -10,7 +10,7 @@ index 0e2d195e3b..baa70871a3 100644
  #include <linux/irqflags.h>
  #include <linux/kernfs.h>
  #include <linux/kthread.h>
-@@ -2037,13 +2038,36 @@ static bool cft_park_both(struct cft_ctx *ctx)
+@@ -2122,13 +2123,36 @@ static bool cft_park_both(struct cft_ctx *ctx)
  	return cft_parked(ctx);
  }
  
@@ -49,27 +49,7 @@ index 0e2d195e3b..baa70871a3 100644
  	return cft_thaw(ctx, flags);
  }
  
-@@ -2228,7 +2252,8 @@ static void cft_test_park_conditions(struct kunit *test)
- 	priv->expected_pstate = 10;
- 	cft_set_cmd(ctx->regs, 10);
- 
--	/* The verify timer has yet to check the last request. */
-+	/* A queued verify timer with a still-busy transition keeps it unparked. */
-+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 10);
- 	local_irq_save(flags);
- 	hrtimer_start(&priv->verify_timer, ms_to_ktime(1000), HRTIMER_MODE_REL_HARD);
- 	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-@@ -2236,7 +2261,8 @@ static void cft_test_park_conditions(struct kunit *test)
- 	parked = priv->parked;
- 	cft_thaw(ctx, flags);
- 	KUNIT_EXPECT_FALSE(test, parked);
--	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 10);
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 10);
-+	cft_set_cmd(ctx->regs, 10);
- 	cft_park_wake(ctx);
- 	cft_park_wake(ctx);
- 
-@@ -2398,7 +2424,8 @@ static int cft_drain_waker(void *data)
+@@ -2485,7 +2509,8 @@ static int cft_drain_waker(void *data)
  
  	local_irq_save(flags);
  	start = ktime_get();
@@ -79,590 +59,62 @@ index 0e2d195e3b..baa70871a3 100644
  	t->wake_ns = ktime_to_ns(ktime_sub(ktime_get(), start));
  	local_irq_restore(flags);
  	/* Then the park request finishes. */
-@@ -2569,157 +2596,797 @@ static void cft_test_park_min_floor(struct kunit *test)
- 	KUNIT_EXPECT_EQ(test, priv->parks, 3);
- }
- 
--/* A refused park stops parking; the request is written once all the same. */
--static void cft_test_park_refused(struct kunit *test)
-+static int cft_arm_verify_cpu1(void *data)
-+{
-+	struct cft_cpu1 *t = data;
-+	ktime_t start = ktime_get();
-+
-+	WRITE_ONCE(t->in_hooks, true);
-+	while (!READ_ONCE(t->release) && ktime_ms_delta(ktime_get(), start) < 2000)
-+		cpu_relax();
-+	hrtimer_start(&t->ctx->priv->verify_timer, ns_to_ktime(1000),
-+		      HRTIMER_MODE_REL_HARD);
-+	complete(&t->done);
-+	return 0;
-+}
-+
-+/*
-+ * When the last transition has already settled in hardware, parking verifies it
-+ * inline, cancels the queued lazy verify timer, and parks immediately without
-+ * waiting for the 1-1.5 ms timer. Busy, refused, pending, short-idle, or
-+ * concurrently executing verify callbacks must not park or cancel the timer.
-+ */
-+static void cft_test_park_inline_verify(struct kunit *test)
- {
- 	struct cft_ctx *ctx = cft_park_setup(test);
- 	struct apple_cpu_priv *priv = ctx->priv;
-+	struct cft_cpu1 t = {};
-+	unsigned long flags;
-+	bool parked, active, running, from_restore;
-+	ktime_t start;
- 
--	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
--	cft_set_cmd(ctx->regs, 4);
-+	/* 1. Settled transition with queued verify_timer: inline-verify and park. */
-+	local_irq_save(flags);
-+	hrtimer_start(&priv->verify_timer, ms_to_ktime(1000), HRTIMER_MODE_REL_HARD);
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
-+	parked = priv->parked;
-+	active = hrtimer_active(&priv->verify_timer);
-+	cft_thaw(ctx, flags);
-+	KUNIT_EXPECT_TRUE(test, parked);
-+	KUNIT_EXPECT_FALSE(test, active);
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), CFT_PARK_CMD);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
-+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
-+
-+	/* Waking unparks cleanly and restores expected_pstate. */
- 	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
- 	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
--	KUNIT_EXPECT_TRUE(test, priv->park_failed);
--	KUNIT_EXPECT_EQ(test, priv->park_failures, 1);
- 	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_SET | 10);
- 	KUNIT_EXPECT_EQ(test, priv->restores, 1);
--	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 10);
--	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 2400000);
--
--	/* The timer reports it, and finds the request taken. */
--	KUNIT_EXPECT_TRUE(test, priv->park_unreported);
- 	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
--	KUNIT_EXPECT_FALSE(test, priv->park_unreported);
--	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
--
- 	cft_park_wake(ctx);
--	KUNIT_EXPECT_FALSE(test, cft_park_both(ctx));
-+
-+	/* 2. Still busy: must not park and must keep verify_timer queued. */
-+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 10);
-+	local_irq_save(flags);
-+	hrtimer_start(&priv->verify_timer, ms_to_ktime(1000), HRTIMER_MODE_REL_HARD);
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
-+	parked = priv->parked;
-+	active = hrtimer_is_queued(&priv->verify_timer);
-+	cft_thaw(ctx, flags);
-+	KUNIT_EXPECT_FALSE(test, parked);
-+	KUNIT_EXPECT_TRUE(test, active);
- 	KUNIT_EXPECT_EQ(test, priv->parks, 1);
- 	cft_park_wake(ctx);
- 	cft_park_wake(ctx);
--
--	/* A cluster that stayed where it was needs no write. */
--	ctx = cft_park_setup(test);
--	priv = ctx->priv;
--	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
- 	cft_set_cmd(ctx->regs, 10);
-+
-+	/* 3. Pending switch queued: must not park and must keep verify_timer queued. */
-+	priv->pending_pstate = 7;
-+	local_irq_save(flags);
-+	hrtimer_start(&priv->verify_timer, ms_to_ktime(1000), HRTIMER_MODE_REL_HARD);
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
-+	parked = priv->parked;
-+	active = hrtimer_is_queued(&priv->verify_timer);
-+	cft_thaw(ctx, flags);
-+	KUNIT_EXPECT_FALSE(test, parked);
-+	KUNIT_EXPECT_TRUE(test, active);
-+	priv->pending_pstate = -1;
-+	cft_park_wake(ctx);
- 	cft_park_wake(ctx);
--	KUNIT_EXPECT_TRUE(test, priv->park_failed);
--	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 10);
--	KUNIT_EXPECT_EQ(test, priv->restores, 0);
--	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
--}
- 
--/*
-- * A CPU that wakes while the park request runs does not wait for it: the
-- * restore is owed, and the verify timer writes it once the request is done.
-- * A fast switch meanwhile is pending, as on a busy cluster, until then.
-- */
--static void cft_test_park_busy(struct kunit *test)
--{
--	struct cft_ctx *ctx = cft_park_setup(test);
--	struct apple_cpu_priv *priv = ctx->priv;
--	unsigned int freq;
-+	/* 4. Short idle (< APPLE_PARK_MIN_IDLE_NS): do not park or cancel timer. */
-+	local_irq_save(flags);
-+	hrtimer_start(&priv->verify_timer, ms_to_ktime(1000), HRTIMER_MODE_REL_HARD);
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 1, ktime_add_us(ktime_get(), 100), S64_MAX);
-+	parked = priv->parked;
-+	active = hrtimer_is_queued(&priv->verify_timer);
-+	cft_thaw(ctx, flags);
-+	KUNIT_EXPECT_FALSE(test, parked);
-+	KUNIT_EXPECT_TRUE(test, active);
-+	cft_park_wake(ctx);
-+	cft_park_wake(ctx);
- 
--	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
--	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
--	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
--	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
--	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
-+	/* 5. Refused state: keep verify_timer queued so verify() catches failure. */
-+	cft_set_cmd(ctx->regs, 7);
-+	local_irq_save(flags);
-+	hrtimer_start(&priv->verify_timer, ms_to_ktime(1000), HRTIMER_MODE_REL_HARD);
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
-+	parked = priv->parked;
-+	active = hrtimer_is_queued(&priv->verify_timer);
-+	cft_thaw(ctx, flags);
-+	KUNIT_EXPECT_FALSE(test, parked);
-+	KUNIT_EXPECT_TRUE(test, active);
- 	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
--	KUNIT_EXPECT_FALSE(test, priv->park_failed);
--	KUNIT_EXPECT_EQ(test, priv->restores, 0);
--	/* Nor does the second CPU, and a CPU idling again does not park again. */
--	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
--	cft_park_both(ctx);
--	KUNIT_EXPECT_EQ(test, priv->parks, 1);
--	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
- 	cft_park_wake(ctx);
- 	cft_park_wake(ctx);
-+	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
-+	KUNIT_EXPECT_TRUE(test, priv->transition_failed);
- 
--	/* Still running: the timer comes back. */
--	KUNIT_EXPECT_TRUE(test, cft_verify(ctx));
--	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
--	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
-+	/* 6. Running verify callback on CPU 1: try_to_cancel returns -1, bails safely. */
-+	ctx = cft_park_setup(test);
-+	priv = ctx->priv;
-+	cft_pin_cpu0(test);
-+	priv->waited = true;
-+	cft_park_enter(ctx, 0, KTIME_MAX, S64_MAX);
-+	cft_park_enter(ctx, 1, KTIME_MAX, S64_MAX);
-+	priv->waited = false;
- 
--	/* A fast switch is pending, not accepted, and does not wait. */
--	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 2, &freq));
--	KUNIT_EXPECT_EQ(test, freq, 1800000);
--	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
--	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 10);
--	KUNIT_EXPECT_EQ(test, priv->pending_pstate, 7);
--	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000);
--	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
-+	t.ctx = ctx;
-+	cft_cpu1_start(test, &t, cft_arm_verify_cpu1);
-+	start = ktime_get();
-+	while (!READ_ONCE(t.in_hooks) && ktime_ms_delta(ktime_get(), start) < 2000)
-+		cpu_relax();
-+	KUNIT_ASSERT_TRUE(test, READ_ONCE(t.in_hooks));
- 
--	/* Done: the timer writes the restore, and then verifies it. */
--	cft_set_cmd(ctx->regs, 1);
--	KUNIT_EXPECT_TRUE(test, cft_verify(ctx));
--	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
--	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_SET | 7);
--	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 7);
--	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
--	KUNIT_EXPECT_EQ(test, priv->restores, 1);
--	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
--	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
--	KUNIT_EXPECT_FALSE(test, priv->park_failed);
--	KUNIT_EXPECT_TRUE(test, cft_park_both(ctx));
--}
-+	raw_spin_lock_irqsave(&priv->lock, flags);
-+	WRITE_ONCE(t.release, true);
-+	start = ktime_get();
-+	while (!(hrtimer_active(&priv->verify_timer) &&
-+		 !hrtimer_is_queued(&priv->verify_timer)) &&
-+	       ktime_ms_delta(ktime_get(), start) < 2000)
-+		cpu_relax();
-+	running = hrtimer_active(&priv->verify_timer) &&
-+		  !hrtimer_is_queued(&priv->verify_timer);
-+	apple_soc_cpufreq_park(priv, atomic64_read(&priv->park_idle));
-+	parked = priv->parked;
-+	raw_spin_unlock_irqrestore(&priv->lock, flags);
- 
--/*
-- * A park request still running a transition timeout after it was written is
-- * a transition failure like any other: requests stop, and nothing is written.
-- * A fast switch pending behind it is dropped, and policy->cur with it.
-- */
--static void cft_test_park_timeout(struct kunit *test)
--{
--	struct cft_ctx *ctx = cft_park_setup(test);
--	struct apple_cpu_priv *priv = ctx->priv;
--	unsigned int freq;
-+	cft_cpu1_join(test, &t);
-+	hrtimer_cancel(&priv->verify_timer);
-+	/* Inline park bailed while callback ran; verify() then parked on unlock. */
-+	KUNIT_ASSERT_TRUE(test, running);
-+	KUNIT_EXPECT_FALSE(test, parked);
-+	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), CFT_PARK_CMD);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
-+	cft_park_wake(ctx);
-+	cft_park_wake(ctx);
- 
-+	/*
-+	 * 7. Floor drop immediately after unpark restore respects the restore
-+	 * dwell and keeps verify_timer queued; once APPLE_PARK_MIN_IDLE_NS has
-+	 * elapsed, a floor drop verifies inline, cancels the timer, and parks.
-+	 */
- 	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
--	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
--	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
--	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
--	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 2, &freq));
--	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000);
-+	local_irq_save(flags);
-+	raw_spin_lock(&priv->lock);
-+	priv->policy_min_freq = 1800000;
-+	priv->policy_max_freq = 2400000;
-+	priv->policy_bounds_valid = true;
-+	apple_soc_cpufreq_lazy_reconcile(priv, priv->expected_pstate);
-+	parked = priv->parked;
-+	from_restore = priv->verify_from_restore;
-+	priv->policy_min_freq = 600000;
-+	apple_soc_cpufreq_lazy_reconcile(priv, priv->expected_pstate);
-+	active = hrtimer_is_queued(&priv->verify_timer);
-+	raw_spin_unlock(&priv->lock);
-+	KUNIT_EXPECT_FALSE(test, parked);
-+	KUNIT_EXPECT_TRUE(test, from_restore);
-+	KUNIT_EXPECT_FALSE(test, READ_ONCE(priv->parked));
-+	KUNIT_EXPECT_TRUE(test, active);
- 
--	priv->park_time = ktime_sub_us(ktime_get(),
--				       soc_t6050_info.transition_timeout_us + 1);
--	cft_verify(ctx);
--	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
--	KUNIT_EXPECT_TRUE(test, priv->park_failed);
--	KUNIT_EXPECT_TRUE(test, priv->transition_failed);
--	KUNIT_EXPECT_FALSE(test, priv->failure_unreported);
--	KUNIT_EXPECT_FALSE(test, priv->park_unreported);
--	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
--	KUNIT_EXPECT_EQ(test, priv->restores, 0);
--	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 10);
--	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
--	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 2400000);
-+	raw_spin_lock(&priv->lock);
-+	priv->unpark_time = ktime_sub_ns(ktime_get(), APPLE_PARK_MIN_IDLE_NS);
-+	apple_soc_cpufreq_lazy_reconcile(priv, priv->expected_pstate);
-+	parked = priv->parked;
-+	active = hrtimer_active(&priv->verify_timer);
-+	from_restore = priv->verify_from_restore;
-+	raw_spin_unlock(&priv->lock);
-+	cft_thaw(ctx, flags);
-+	KUNIT_EXPECT_TRUE(test, parked);
-+	KUNIT_EXPECT_FALSE(test, active);
-+	KUNIT_EXPECT_FALSE(test, from_restore);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 3);
-+	cft_park_wake(ctx);
-+	cft_park_wake(ctx);
- 
-+	/*
-+	 * 8. from_verify with a newly queued verify_timer must neither park
-+	 * nor clear verify_from_restore for the newly queued timer.
-+	 */
-+	priv->waited = true;
-+	cft_park_enter(ctx, 0, KTIME_MAX, S64_MAX);
-+	cft_park_enter(ctx, 1, KTIME_MAX, S64_MAX);
-+	priv->waited = false;
-+	local_irq_save(flags);
-+	raw_spin_lock(&priv->lock);
-+	priv->verify_from_restore = true;
-+	hrtimer_start(&priv->verify_timer, ms_to_ktime(1000), HRTIMER_MODE_REL_HARD);
-+	raw_spin_unlock(&priv->lock);
-+	apple_soc_cpufreq_verify(&priv->verify_timer);
-+	raw_spin_lock(&priv->lock);
-+	parked = priv->parked;
-+	active = hrtimer_is_queued(&priv->verify_timer);
-+	from_restore = priv->verify_from_restore;
-+	priv->verify_from_restore = false;
-+	raw_spin_unlock(&priv->lock);
-+	cft_thaw(ctx, flags);
-+	KUNIT_EXPECT_FALSE(test, parked);
-+	KUNIT_EXPECT_TRUE(test, active);
-+	KUNIT_EXPECT_TRUE(test, from_restore);
-+	cft_park_wake(ctx);
- 	cft_park_wake(ctx);
--	cft_set_cmd(ctx->regs, 10);
--	KUNIT_EXPECT_FALSE(test, cft_park_both(ctx));
- }
- 
- /*
-- * A CPU that wakes while another one, the first to wake, has yet to restore
-- * the cluster, restores it itself before it runs anything.
-+ * Repeated rapid park/unpark cycles must not thrash: within
-+ * APPLE_PARK_MIN_IDLE_NS of an unpark restore, idle entries refuse inline-verify
-+ * re-parking and keep verify_timer armed (even across repeated wake/idle loops
-+ * or same-state fast switches). Once APPLE_PARK_MIN_IDLE_NS has elapsed, after
-+ * a normal fast-switch write to a new P-state, or when verify_timer fires,
-+ * parking proceeds immediately.
-  */
--static void cft_test_park_second_wake(struct kunit *test)
-+static void cft_test_park_restore_dwell(struct kunit *test)
- {
- 	struct cft_ctx *ctx = cft_park_setup(test);
- 	struct apple_cpu_priv *priv = ctx->priv;
-+	unsigned long flags;
-+	unsigned int freq;
-+	bool parked, queued, active, from_restore;
-+	int i;
- 
--	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
--	/* CPU 0 counts itself out, and stops there. */
--	atomic64_add(APPLE_PARK_LEAVE, &priv->park_idle);
--	/* CPU 1 wakes after it. */
--	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
--	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
--	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_SET | 10);
-+	/* Initial park and wake: unpark writes restore and arms verify_timer. */
-+	local_irq_save(flags);
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
-+	parked = priv->parked;
+@@ -2896,8 +2921,10 @@ static void cft_test_park_restore_dwell(struct kunit *test)
+ 	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
+ 	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+ 	parked = priv->parked;
+-	apple_soc_cpufreq_park_wake(priv);
+-	apple_soc_cpufreq_park_wake(priv);
 +	if (apple_soc_cpufreq_park_leave(priv))
 +		apple_soc_cpufreq_park_restore(priv);
 +	if (apple_soc_cpufreq_park_leave(priv))
 +		apple_soc_cpufreq_park_restore(priv);
-+	queued = hrtimer_is_queued(&priv->verify_timer);
-+	from_restore = priv->verify_from_restore;
-+	KUNIT_EXPECT_TRUE(test, parked);
-+	KUNIT_EXPECT_FALSE(test, priv->parked);
-+	KUNIT_EXPECT_TRUE(test, queued);
-+	KUNIT_EXPECT_TRUE(test, from_restore);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
- 	KUNIT_EXPECT_EQ(test, priv->restores, 1);
--	KUNIT_EXPECT_EQ(test, cft_park_nr_idle(ctx), 0);
-+
-+	/*
-+	 * Repeated rapid idle/wake cycles (< 1 ms after unpark) must not
-+	 * re-park inline or cancel verify_timer, nor may a same-state
-+	 * fast_switch clear the restore dwell.
-+	 */
-+	for (i = 0; i < 5; i++) {
-+		if (i == 2) {
-+			freq = apple_soc_cpufreq_lazy_request(ctx->policy, 3);
-+			KUNIT_EXPECT_EQ(test, freq, 2400000);
-+		}
-+		apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+		apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
-+		KUNIT_EXPECT_FALSE(test, priv->parked);
-+		KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&priv->verify_timer));
-+		KUNIT_EXPECT_TRUE(test, priv->verify_from_restore);
-+		KUNIT_EXPECT_EQ(test, priv->parks, 1);
-+		KUNIT_EXPECT_EQ(test, priv->restores, 1);
+ 	queued = hrtimer_is_queued(&priv->verify_timer);
+ 	from_restore = priv->verify_from_restore;
+ 	KUNIT_EXPECT_TRUE(test, parked);
+@@ -2924,8 +2951,10 @@ static void cft_test_park_restore_dwell(struct kunit *test)
+ 		KUNIT_EXPECT_TRUE(test, priv->verify_from_restore);
+ 		KUNIT_EXPECT_EQ(test, priv->parks, 1);
+ 		KUNIT_EXPECT_EQ(test, priv->restores, 1);
+-		apple_soc_cpufreq_park_wake(priv);
+-		apple_soc_cpufreq_park_wake(priv);
 +		if (apple_soc_cpufreq_park_leave(priv))
 +			apple_soc_cpufreq_park_restore(priv);
 +		if (apple_soc_cpufreq_park_leave(priv))
 +			apple_soc_cpufreq_park_restore(priv);
-+	}
-+
-+	/*
-+	 * Once >= APPLE_PARK_MIN_IDLE_NS has elapsed since unpark while
-+	 * verify_timer is still queued, inline verify cancels it and parks.
-+	 */
-+	raw_spin_lock(&priv->lock);
-+	priv->unpark_time = ktime_sub_ns(ktime_get(), APPLE_PARK_MIN_IDLE_NS);
-+	raw_spin_unlock(&priv->lock);
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
-+	KUNIT_EXPECT_TRUE(test, priv->parked);
-+	KUNIT_EXPECT_FALSE(test, hrtimer_active(&priv->verify_timer));
-+	KUNIT_EXPECT_FALSE(test, priv->verify_from_restore);
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), CFT_PARK_CMD);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 2);
-+
-+	/*
-+	 * Unpark again (< 1 ms ago), then issue a normal fast_switch write to
-+	 * a new P-state (15): that clears verify_from_restore so the burst
-+	 * inline-verifies and parks immediately on idle.
-+	 */
+ 	}
+ 
+ 	/*
+@@ -2948,8 +2977,10 @@ static void cft_test_park_restore_dwell(struct kunit *test)
+ 	 * a new P-state (15): that clears verify_from_restore so the burst
+ 	 * inline-verifies and parks immediately on idle.
+ 	 */
+-	apple_soc_cpufreq_park_wake(priv);
+-	apple_soc_cpufreq_park_wake(priv);
 +	if (apple_soc_cpufreq_park_leave(priv))
 +		apple_soc_cpufreq_park_restore(priv);
 +	if (apple_soc_cpufreq_park_leave(priv))
 +		apple_soc_cpufreq_park_restore(priv);
-+	KUNIT_EXPECT_FALSE(test, priv->parked);
-+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&priv->verify_timer));
-+	KUNIT_EXPECT_TRUE(test, priv->verify_from_restore);
-+	KUNIT_EXPECT_EQ(test, priv->restores, 2);
-+
-+	freq = apple_soc_cpufreq_lazy_request(ctx->policy, 4);
-+	KUNIT_EXPECT_EQ(test, freq, 3000000);
-+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 15);
-+	KUNIT_EXPECT_FALSE(test, priv->verify_from_restore);
-+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&priv->verify_timer));
-+
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
-+	KUNIT_EXPECT_TRUE(test, priv->parked);
-+	KUNIT_EXPECT_FALSE(test, hrtimer_active(&priv->verify_timer));
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), CFT_PARK_CMD);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 3);
-+
-+	/*
-+	 * Unpark once more, go idle within < 1 ms (blocked by restore dwell),
-+	 * then let verify_timer fire: it clears verify_from_restore and parks.
-+	 */
+ 	KUNIT_EXPECT_FALSE(test, priv->parked);
+ 	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&priv->verify_timer));
+ 	KUNIT_EXPECT_TRUE(test, priv->verify_from_restore);
+@@ -2972,8 +3003,10 @@ static void cft_test_park_restore_dwell(struct kunit *test)
+ 	 * Unpark once more, go idle within < 1 ms (blocked by restore dwell),
+ 	 * then let verify_timer fire: it clears verify_from_restore and parks.
+ 	 */
+-	apple_soc_cpufreq_park_wake(priv);
+-	apple_soc_cpufreq_park_wake(priv);
 +	if (apple_soc_cpufreq_park_leave(priv))
 +		apple_soc_cpufreq_park_restore(priv);
 +	if (apple_soc_cpufreq_park_leave(priv))
 +		apple_soc_cpufreq_park_restore(priv);
-+	KUNIT_EXPECT_EQ(test, priv->restores, 3);
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
-+	KUNIT_EXPECT_FALSE(test, priv->parked);
-+	KUNIT_EXPECT_TRUE(test, hrtimer_is_queued(&priv->verify_timer));
-+
-+	hrtimer_cancel(&priv->verify_timer);
-+	apple_soc_cpufreq_verify(&priv->verify_timer);
-+	parked = priv->parked;
-+	active = hrtimer_active(&priv->verify_timer);
-+	from_restore = priv->verify_from_restore;
-+	cft_thaw(ctx, flags);
-+
-+	KUNIT_EXPECT_TRUE(test, parked);
-+	KUNIT_EXPECT_FALSE(test, active);
-+	KUNIT_EXPECT_FALSE(test, from_restore);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 4);
-+	cft_park_wake(ctx);
-+	cft_park_wake(ctx);
-+}
-+
-+static int cft_arm_verify_remote_cpu1(void *data)
-+{
-+	struct cft_cpu1 *t = data;
-+	struct apple_cpu_priv *priv = t->ctx->priv;
-+	unsigned long flags;
-+
-+	raw_spin_lock_irqsave(&priv->lock, flags);
-+	hrtimer_start(&priv->verify_timer, ms_to_ktime(10 * MSEC_PER_SEC),
-+		      HRTIMER_MODE_REL_PINNED_HARD);
-+	raw_spin_unlock_irqrestore(&priv->lock, flags);
-+	complete(&t->done);
-+	return 0;
-+}
-+
-+/*
-+ * Cancelling a remote hrtimer does not reprogram the remote CPU's clockevent.
-+ * When another cluster CPU already has a wakeup due at or before verify_timer's
-+ * expiry (including verify_timer itself queued on that CPU), inline parking
-+ * must bail out and leave verify_timer queued. When verify_timer is on the
-+ * calling CPU or outside the cluster and all other cluster CPUs wake strictly
-+ * after verify_timer's expiry, inline parking cancels it and parks cleanly.
-+ */
-+static void cft_test_park_inline_remote_timer(struct kunit *test)
-+{
-+	struct cft_ctx *ctx = cft_park_setup(test);
-+	struct apple_cpu_priv *priv = ctx->priv;
-+	struct cft_cpu1 t = {};
-+	unsigned long flags;
-+	bool parked, queued, active;
-+	ktime_t expires;
-+
-+	cft_pin_cpu0(test);
-+
-+	/*
-+	 * 1. verify_timer queued on CPU 1 with CPU 1's park_next == verify
-+	 * expiry; CPU 0 idles last: must not park and must keep timer queued.
-+	 */
-+	t.ctx = ctx;
-+	cft_cpu1_start(test, &t, cft_arm_verify_remote_cpu1);
-+	cft_cpu1_join(test, &t);
-+
-+	local_irq_save(flags);
-+	expires = hrtimer_get_expires(&priv->verify_timer);
-+	apple_soc_cpufreq_park_idle(priv, 1, expires, S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	parked = priv->parked;
-+	queued = hrtimer_is_queued(&priv->verify_timer);
-+	cft_thaw(ctx, flags);
-+	KUNIT_EXPECT_FALSE(test, parked);
-+	KUNIT_EXPECT_TRUE(test, queued);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 0);
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 10);
-+	cft_park_wake(ctx);
-+	cft_park_wake(ctx);
-+
-+	/*
-+	 * 2. Other cluster CPU wakes strictly before verify_timer's expiry
-+	 * (still beyond APPLE_PARK_MIN_IDLE_NS): refuse inline parking.
-+	 */
-+	local_irq_save(flags);
-+	hrtimer_start(&priv->verify_timer, ms_to_ktime(10 * MSEC_PER_SEC),
-+		      HRTIMER_MODE_REL_PINNED_HARD);
-+	expires = hrtimer_get_expires(&priv->verify_timer);
-+	apple_soc_cpufreq_park_idle(priv, 1, ktime_sub_ms(expires, 500), S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	parked = priv->parked;
-+	queued = hrtimer_is_queued(&priv->verify_timer);
-+	cft_thaw(ctx, flags);
-+	KUNIT_EXPECT_FALSE(test, parked);
-+	KUNIT_EXPECT_TRUE(test, queued);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 0);
-+	cft_park_wake(ctx);
-+	cft_park_wake(ctx);
-+
-+	/*
-+	 * 3. Contrasting: verify_timer on calling CPU 0 with CPU 0's own
-+	 * park_next == verify expiry and CPU 1 waking strictly later: inline
-+	 * park succeeds and cancels verify_timer cleanly.
-+	 */
-+	local_irq_save(flags);
-+	hrtimer_start(&priv->verify_timer, ms_to_ktime(10 * MSEC_PER_SEC),
-+		      HRTIMER_MODE_REL_PINNED_HARD);
-+	expires = hrtimer_get_expires(&priv->verify_timer);
-+	apple_soc_cpufreq_park_idle(priv, 1, ktime_add_ns(expires, 1), S64_MAX);
-+	apple_soc_cpufreq_park_idle(priv, 0, expires, S64_MAX);
-+	parked = priv->parked;
-+	active = hrtimer_active(&priv->verify_timer);
-+	cft_thaw(ctx, flags);
-+	KUNIT_EXPECT_TRUE(test, parked);
-+	KUNIT_EXPECT_FALSE(test, active);
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), CFT_PARK_CMD);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
-+	cft_park_wake(ctx);
-+	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
-+	cft_park_wake(ctx);
-+
-+	/*
-+	 * 4. Contrasting: verify_timer queued on CPU 1 outside a single-CPU
-+	 * cluster {0}: no other cluster CPU wakes by expiry, so CPU 0 cancels
-+	 * verify_timer and parks cleanly.
-+	 */
-+	ctx = cft_park_setup_on(test, &soc_t6050_info, cpumask_of(0));
-+	priv = ctx->priv;
-+	memset(&t, 0, sizeof(t));
-+	t.ctx = ctx;
-+	cft_cpu1_start(test, &t, cft_arm_verify_remote_cpu1);
-+	cft_cpu1_join(test, &t);
-+
-+	local_irq_save(flags);
-+	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
-+	parked = priv->parked;
-+	active = hrtimer_active(&priv->verify_timer);
-+	cft_thaw(ctx, flags);
-+	KUNIT_EXPECT_TRUE(test, parked);
-+	KUNIT_EXPECT_FALSE(test, active);
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), CFT_PARK_CMD);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
-+	cft_park_wake(ctx);
-+}
-+
+ 	KUNIT_EXPECT_EQ(test, priv->restores, 3);
+ 	apple_soc_cpufreq_park_idle(priv, 0, KTIME_MAX, S64_MAX);
+ 	apple_soc_cpufreq_park_idle(priv, 1, KTIME_MAX, S64_MAX);
+@@ -3009,6 +3042,13 @@ static int cft_arm_verify_remote_cpu1(void *data)
+ 	return 0;
+ }
+ 
 +static ktime_t cft_next_hrtimer_stub_val;
 +
 +static ktime_t cft_stub_next_hrtimer(void)
@@ -670,6 +122,23 @@ index 0e2d195e3b..baa70871a3 100644
 +	return cft_next_hrtimer_stub_val;
 +}
 +
+ /*
+  * Cancelling a remote hrtimer does not reprogram the remote CPU's clockevent.
+  * When another cluster CPU already has a wakeup due at or before verify_timer's
+@@ -3027,6 +3067,9 @@ static void cft_test_park_inline_remote_timer(struct kunit *test)
+ 	ktime_t expires;
+ 
+ 	cft_pin_cpu0(test);
++	cft_next_hrtimer_stub_val = KTIME_MAX;
++	kunit_activate_static_stub(test, apple_soc_cpufreq_next_hrtimer,
++				   cft_stub_next_hrtimer);
+ 
+ 	/*
+ 	 * 1. verify_timer queued on CPU 1 with CPU 1's park_next == verify
+@@ -3155,6 +3198,172 @@ static void cft_test_park_inline_remote_timer(struct kunit *test)
+ 	cft_park_wake(ctx);
+ }
+ 
 +/*
 + * Cancelling verify_timer at park_pstate and before the APPLE_PARK_MIN_IDLE_NS
 + * gate:
@@ -836,161 +305,10 @@ index 0e2d195e3b..baa70871a3 100644
 +	cft_park_wake(ctx);
 +}
 +
-+/* A refused park stops parking; the request is written once all the same. */
-+static void cft_test_park_refused(struct kunit *test)
-+{
-+	struct cft_ctx *ctx = cft_park_setup(test);
-+	struct apple_cpu_priv *priv = ctx->priv;
-+
-+	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
-+	cft_set_cmd(ctx->regs, 4);
-+	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
-+	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
-+	KUNIT_EXPECT_TRUE(test, priv->park_failed);
-+	KUNIT_EXPECT_EQ(test, priv->park_failures, 1);
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_SET | 10);
-+	KUNIT_EXPECT_EQ(test, priv->restores, 1);
-+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 10);
-+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 2400000);
-+
-+	/* The timer reports it, and finds the request taken. */
-+	KUNIT_EXPECT_TRUE(test, priv->park_unreported);
-+	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
-+	KUNIT_EXPECT_FALSE(test, priv->park_unreported);
-+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
-+
-+	cft_park_wake(ctx);
-+	KUNIT_EXPECT_FALSE(test, cft_park_both(ctx));
-+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
-+	cft_park_wake(ctx);
-+	cft_park_wake(ctx);
-+
-+	/* A cluster that stayed where it was needs no write. */
-+	ctx = cft_park_setup(test);
-+	priv = ctx->priv;
-+	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
-+	cft_set_cmd(ctx->regs, 10);
-+	cft_park_wake(ctx);
-+	KUNIT_EXPECT_TRUE(test, priv->park_failed);
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 10);
-+	KUNIT_EXPECT_EQ(test, priv->restores, 0);
-+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
-+}
-+
-+/*
-+ * A CPU that wakes while the park request runs does not wait for it: the
-+ * restore is owed, and the verify timer writes it once the request is done.
-+ * A fast switch meanwhile is pending, as on a busy cluster, until then.
-+ */
-+static void cft_test_park_busy(struct kunit *test)
-+{
-+	struct cft_ctx *ctx = cft_park_setup(test);
-+	struct apple_cpu_priv *priv = ctx->priv;
-+	unsigned int freq;
-+
-+	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
-+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
-+	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
-+	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
-+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
-+	KUNIT_EXPECT_FALSE(test, priv->park_failed);
-+	KUNIT_EXPECT_EQ(test, priv->restores, 0);
-+	/* Nor does the second CPU, and a CPU idling again does not park again. */
-+	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
-+	cft_park_both(ctx);
-+	KUNIT_EXPECT_EQ(test, priv->parks, 1);
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
-+	cft_park_wake(ctx);
-+	cft_park_wake(ctx);
-+
-+	/* Still running: the timer comes back. */
-+	KUNIT_EXPECT_TRUE(test, cft_verify(ctx));
-+	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
-+
-+	/* A fast switch is pending, not accepted, and does not wait. */
-+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 2, &freq));
-+	KUNIT_EXPECT_EQ(test, freq, 1800000);
-+	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
-+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 10);
-+	KUNIT_EXPECT_EQ(test, priv->pending_pstate, 7);
-+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000);
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
-+
-+	/* Done: the timer writes the restore, and then verifies it. */
-+	cft_set_cmd(ctx->regs, 1);
-+	KUNIT_EXPECT_TRUE(test, cft_verify(ctx));
-+	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_SET | 7);
-+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 7);
-+	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
-+	KUNIT_EXPECT_EQ(test, priv->restores, 1);
-+	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
-+	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
-+	KUNIT_EXPECT_FALSE(test, priv->park_failed);
-+	KUNIT_EXPECT_TRUE(test, cft_park_both(ctx));
-+}
-+
-+/*
-+ * A park request still running a transition timeout after it was written is
-+ * a transition failure like any other: requests stop, and nothing is written.
-+ * A fast switch pending behind it is dropped, and policy->cur with it.
-+ */
-+static void cft_test_park_timeout(struct kunit *test)
-+{
-+	struct cft_ctx *ctx = cft_park_setup(test);
-+	struct apple_cpu_priv *priv = ctx->priv;
-+	unsigned int freq;
-+
-+	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
-+	cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
-+	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
-+	KUNIT_EXPECT_TRUE(test, cft_parked(ctx));
-+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 2, &freq));
-+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000);
-+
-+	priv->park_time = ktime_sub_us(ktime_get(),
-+				       soc_t6050_info.transition_timeout_us + 1);
-+	cft_verify(ctx);
-+	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
-+	KUNIT_EXPECT_TRUE(test, priv->park_failed);
-+	KUNIT_EXPECT_TRUE(test, priv->transition_failed);
-+	KUNIT_EXPECT_FALSE(test, priv->failure_unreported);
-+	KUNIT_EXPECT_FALSE(test, priv->park_unreported);
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
-+	KUNIT_EXPECT_EQ(test, priv->restores, 0);
-+	KUNIT_EXPECT_EQ(test, priv->expected_pstate, 10);
-+	KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
-+	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 2400000);
-+
-+	cft_park_wake(ctx);
-+	cft_set_cmd(ctx->regs, 10);
-+	KUNIT_EXPECT_FALSE(test, cft_park_both(ctx));
-+}
-+
-+/*
-+ * A CPU that wakes while another one, the first to wake, has yet to restore
-+ * the cluster, restores it itself before it runs anything.
-+ */
-+static void cft_test_park_second_wake(struct kunit *test)
-+{
-+	struct cft_ctx *ctx = cft_park_setup(test);
-+	struct apple_cpu_priv *priv = ctx->priv;
-+
-+	KUNIT_ASSERT_TRUE(test, cft_park_both(ctx));
-+	/* CPU 0 counts itself out, and stops there. */
-+	atomic64_add(APPLE_PARK_LEAVE, &priv->park_idle);
-+	/* CPU 1 wakes after it. */
-+	KUNIT_EXPECT_TRUE(test, cft_park_wake(ctx));
-+	KUNIT_EXPECT_FALSE(test, cft_parked(ctx));
-+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_SET | 10);
-+	KUNIT_EXPECT_EQ(test, priv->restores, 1);
-+	KUNIT_EXPECT_EQ(test, cft_park_nr_idle(ctx), 0);
- 	KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
- 	KUNIT_EXPECT_FALSE(test, priv->transition_failed);
- }
-@@ -2760,10 +3427,15 @@ static void cft_test_park_withdraw(struct kunit *test)
+ /* A refused park stops parking; the request is written once all the same. */
+ static void cft_test_park_refused(struct kunit *test)
+ {
+@@ -3348,10 +3557,15 @@ static void cft_test_park_withdraw(struct kunit *test)
  	KUNIT_EXPECT_NULL(test, apple_soc_cpufreq_park_enter(1, KTIME_MAX, S64_MAX));
  
  	local_irq_save(flags);
@@ -1007,7 +325,7 @@ index 0e2d195e3b..baa70871a3 100644
  }
  
  static int cft_other_cluster_idler(void *data)
-@@ -2778,7 +3450,7 @@ static int cft_other_cluster_idler(void *data)
+@@ -3366,7 +3580,7 @@ static int cft_other_cluster_idler(void *data)
  	WRITE_ONCE(t->in_hooks, true);
  	while (!READ_ONCE(t->release) && ktime_ms_delta(ktime_get(), start) < 2000)
  		cpu_relax();
@@ -1016,7 +334,7 @@ index 0e2d195e3b..baa70871a3 100644
  	WRITE_ONCE(t->in_hooks, false);
  	local_irq_restore(flags);
  	/* The last use of @t, which is on the test's stack. */
-@@ -2902,6 +3574,370 @@ static void cft_test_park_debugfs(struct kunit *test)
+@@ -3490,6 +3704,370 @@ static void cft_test_park_debugfs(struct kunit *test)
  			   "cpus 0-1 parks 2 restores 2 failed 1 enabled 0\n");
  }
  
@@ -1387,18 +705,15 @@ index 0e2d195e3b..baa70871a3 100644
  /*
   * Differential equivalence between the indexed fast-switch clamp fast path
   * and the full two-pass OPP scan across T6031 Everest (20 OPPs, levels 2..21)
-@@ -3248,6 +4284,10 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
- 	KUNIT_CASE(cft_test_park_limit),
- 	KUNIT_CASE(cft_test_park_restore_qos),
- 	KUNIT_CASE(cft_test_park_min_floor),
-+	KUNIT_CASE(cft_test_park_inline_verify),
-+	KUNIT_CASE(cft_test_park_restore_dwell),
-+	KUNIT_CASE(cft_test_park_inline_remote_timer),
+@@ -3839,6 +4417,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
+ 	KUNIT_CASE(cft_test_park_inline_verify),
+ 	KUNIT_CASE(cft_test_park_restore_dwell),
+ 	KUNIT_CASE(cft_test_park_inline_remote_timer),
 +	KUNIT_CASE(cft_test_park_verify_timer_cancel),
  	KUNIT_CASE(cft_test_park_refused),
  	KUNIT_CASE(cft_test_park_busy),
  	KUNIT_CASE(cft_test_park_timeout),
-@@ -3257,6 +4297,12 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
+@@ -3848,6 +4427,12 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
  	KUNIT_CASE(cft_test_park_restore_refused),
  	KUNIT_CASE(cft_test_park_hotplug_suspend),
  	KUNIT_CASE(cft_test_park_debugfs),
@@ -1412,82 +727,10 @@ index 0e2d195e3b..baa70871a3 100644
  	KUNIT_CASE(cft_test_fast_die_fit),
  	KUNIT_CASE(cft_test_fast_die_limit),
 diff --git a/drivers/cpufreq/apple-soc-cpufreq.c b/drivers/cpufreq/apple-soc-cpufreq.c
-index 85bb9ad534..70ba5b1710 100644
+index 7c6f1a0784baa..8b74dffaae68d 100644
 --- a/drivers/cpufreq/apple-soc-cpufreq.c
 +++ b/drivers/cpufreq/apple-soc-cpufreq.c
-@@ -313,9 +313,12 @@ struct apple_cpu_priv {
- 	 * Idle parking, see "Idle parking": the cluster's CPUs, set at init,
- 	 * when each has its next timer due, and the CPUs idling in a parking
- 	 * state with the wakeups since (APPLE_PARK_*). Under @lock: whether
--	 * the cluster is parked, when it parked, whether a failure has stopped
--	 * it parking, that failure if the verify timer has yet to report it,
--	 * and the counts of park and restore commands and of failures.
-+	 * the cluster is parked, when it parked, when it last wrote a restore,
-+	 * whether an active verify timer is for a restore (kept for at least
-+	 * APPLE_PARK_MIN_IDLE_NS so rapid wakeups do not thrash park/restore),
-+	 * whether a failure has stopped it parking, that failure if the verify
-+	 * timer has yet to report it, and the counts of park and restore
-+	 * commands and of failures.
- 	 */
- 	struct cpumask park_cpus;
- 	unsigned int park_nr_cpus;
-@@ -324,6 +327,8 @@ struct apple_cpu_priv {
- 	atomic64_t park_idle;
- 	bool parked;
- 	ktime_t park_time;
-+	ktime_t unpark_time;
-+	bool verify_from_restore;
- 	bool park_failed;
- 	bool park_unreported;
- 	u64 park_failure_command;
-@@ -1091,14 +1096,20 @@ static enum hrtimer_restart apple_soc_cpufreq_verify(struct hrtimer *timer)
- 	} else if (priv->pending_pstate >= 0) {
- 		if (priv->policy && !READ_ONCE(priv->policy->fast_switch_enabled)) {
- 			apple_soc_cpufreq_drop_pending(priv);
-+			if (!hrtimer_is_queued(timer))
-+				priv->verify_from_restore = false;
- 			if (FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate)
- 				apple_soc_cpufreq_fail(priv, reg);
- 		} else {
- 			unsigned int pstate =
- 				apple_soc_cpufreq_clamp_pstate(priv, priv->pending_pstate);
- 
--			if (apple_soc_cpufreq_lazy_write(priv, reg, pstate))
-+			if (apple_soc_cpufreq_lazy_write(priv, reg, pstate)) {
-+				priv->verify_from_restore = false;
- 				apple_soc_cpufreq_verify_later(priv);
-+			} else if (!hrtimer_is_queued(timer)) {
-+				priv->verify_from_restore = false;
-+			}
- 			if (!priv->transition_failed) {
- 				priv->pending_pstate = -1;
- 				apple_soc_cpufreq_publish_cur(priv, pstate, true);
-@@ -1107,6 +1118,8 @@ static enum hrtimer_restart apple_soc_cpufreq_verify(struct hrtimer *timer)
- 	} else if (FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate) {
- 		apple_soc_cpufreq_fail(priv, reg);
- 	} else {
-+		if (!hrtimer_is_queued(timer))
-+			priv->verify_from_restore = false;
- 		apple_soc_cpufreq_try_park_idle(priv, true);
- 	}
- out:
-@@ -1162,6 +1175,7 @@ static int apple_soc_cpufreq_lazy_set(struct apple_cpu_priv *priv,
- 
- 	/* An idle cluster has accepted, or refused, the previous request. */
- 	if (apple_soc_cpufreq_lazy_write(priv, reg, pstate)) {
-+		priv->verify_from_restore = false;
- 		if (!hrtimer_is_queued(&priv->verify_timer))
- 			apple_soc_cpufreq_verify_later(priv);
- 	} else if (priv->transition_failed) {
-@@ -1348,6 +1362,7 @@ static int apple_soc_cpufreq_drain(struct apple_cpu_priv *priv)
- 	hrtimer_cancel(&priv->verify_timer);
- 
- 	raw_spin_lock_irqsave(&priv->lock, flags);
-+	priv->verify_from_restore = false;
- 	pstate = apple_soc_cpufreq_drop_pending(priv);
- 	if (pstate >= 0)
- 		pstate = apple_soc_cpufreq_clamp_pstate(priv, pstate);
-@@ -1373,32 +1388,51 @@ static int apple_soc_cpufreq_drain(struct apple_cpu_priv *priv)
+@@ -1389,25 +1389,31 @@ static int apple_soc_cpufreq_drain(struct apple_cpu_priv *priv)
   * A cluster whose CPUs are all idle is moved to its slowest state instead,
   * and back to cpufreq's request when the first of them wakes.
   *
@@ -1533,28 +776,20 @@ index 85bb9ad534..70ba5b1710 100644
   *
   * Nothing in the idle path waits for the cluster. A park request takes as
   * long as any transition; a CPU that wakes before it is done leaves the
-  * restore owed to the verify timer and goes on at the slowest state, and
-  * the timer writes the restore once the park request has finished, unless a
-  * fast switch does first. A cluster parks only with the verify timer idle,
-- * so a parked cluster's timer runs only for an owed restore. A park request
-+ * so a parked cluster's timer runs only for an owed restore; if the last
-+ * transition has already settled in hardware with no follow-up switch pending,
-+ * the parking path verifies it inline and cancels the queued verify timer
+@@ -1417,7 +1423,11 @@ static int apple_soc_cpufreq_drain(struct apple_cpu_priv *priv)
+  * so a parked cluster's timer runs only for an owed restore; if the last
+  * transition has already settled in hardware with no follow-up switch pending,
+  * the parking path verifies it inline and cancels the queued verify timer
+- * (bailing out if its callback is already running or if another cluster CPU
 + * (even when the cluster is already at park_pstate, so an already-settled
 + * drop to the lowest state does not arm a wakeup, and before the
 + * APPLE_PARK_MIN_IDLE_NS gate when verify_timer itself is the calling CPU's
 + * earliest timer, refreshing the CPU's reprogrammed next timer afterwards;
 + * bailing out if its callback is already running or if another cluster CPU
-+ * already has a wakeup due by the timer's expiry, since cancelling a remote
-+ * hrtimer does not reprogram that CPU's clockevent) so a short burst after a
-+ * fast-switch write can park at once instead of waiting for the lazy verify
-+ * timer. After an unpark restore, however, the verify timer is kept for at
-+ * least APPLE_PARK_MIN_IDLE_NS so rapid wakeups (such as 100-300 us IRQ, IPI,
-+ * or futex traffic) do not thrash park/restore pairs. A park request
-  * still busy a transition timeout after it was written is a transition
-  * failure like any other: requests stop. Each park and restore command is
-  * read back before the lock is dropped, so the next holder of the lock
-@@ -1444,6 +1478,12 @@ static void apple_soc_cpufreq_park_flush(struct apple_cpu_priv *priv)
+  * already has a wakeup due by the timer's expiry, since cancelling a remote
+  * hrtimer does not reprogram that CPU's clockevent) so a short burst after a
+  * fast-switch write can park at once instead of waiting for the lazy verify
+@@ -1469,6 +1479,12 @@ static void apple_soc_cpufreq_park_flush(struct apple_cpu_priv *priv)
  	readq(priv->reg_base + APPLE_DVFS_CMD);
  }
  
@@ -1567,14 +802,13 @@ index 85bb9ad534..70ba5b1710 100644
  /*
   * Parks the cluster if it can, for the last CPU in, whose count made
   * priv->park_idle @idle. Called with priv->lock held.
-@@ -1451,28 +1491,85 @@ static void apple_soc_cpufreq_park_flush(struct apple_cpu_priv *priv)
+@@ -1476,20 +1492,56 @@ static void apple_soc_cpufreq_park_flush(struct apple_cpu_priv *priv)
  static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
  				       bool from_verify)
  {
--	ktime_t next = KTIME_MAX;
--	unsigned int cpu;
+-	ktime_t now, next = KTIME_MAX, other_next = KTIME_MAX;
 +	ktime_t now, min_idle, next, self_next = KTIME_MAX, other_next = KTIME_MAX;
-+	unsigned int cpu, self = smp_processor_id();
+ 	unsigned int cpu, self = smp_processor_id();
 +	bool self_in_cluster = false;
 +	bool verify_active;
  	u64 reg;
@@ -1585,11 +819,9 @@ index 85bb9ad534..70ba5b1710 100644
  	    priv->pending_pstate >= 0 ||
 -	    priv->expected_pstate == priv->park_pstate ||
 -	    !apple_soc_cpufreq_park_allowed(priv) ||
--	    (from_verify ? hrtimer_is_queued(&priv->verify_timer) :
--			   hrtimer_active(&priv->verify_timer)))
-+	    (from_verify && hrtimer_is_queued(&priv->verify_timer)))
-+		return;
-+
+ 	    (from_verify && hrtimer_is_queued(&priv->verify_timer)))
+ 		return;
+ 
 +	verify_active = !from_verify && hrtimer_active(&priv->verify_timer);
 +
 +	/*
@@ -1623,29 +855,27 @@ index 85bb9ad534..70ba5b1710 100644
 +	}
 +
 +	if (!apple_soc_cpufreq_park_allowed(priv))
- 		return;
- 
-+	now = ktime_get();
-+	min_idle = ktime_add_ns(now, APPLE_PARK_MIN_IDLE_NS);
++		return;
 +
+ 	now = ktime_get();
++	min_idle = ktime_add_ns(now, APPLE_PARK_MIN_IDLE_NS);
+ 
  	/*
  	 * Each CPU wrote its next timer before its fully ordered count, which
- 	 * @idle includes. A CPU that has written again since has woken first:
- 	 * the check of park_idle below then calls the park off.
- 	 */
--	for_each_cpu(cpu, &priv->park_cpus)
--		next = min(next, READ_ONCE(*per_cpu_ptr(priv->park_next, cpu)));
--	if (ktime_before(next, ktime_add_ns(ktime_get(), APPLE_PARK_MIN_IDLE_NS)))
-+	for_each_cpu(cpu, &priv->park_cpus) {
-+		ktime_t cpu_next = READ_ONCE(*per_cpu_ptr(priv->park_next, cpu));
-+
+@@ -1499,11 +1551,26 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
+ 	for_each_cpu(cpu, &priv->park_cpus) {
+ 		ktime_t cpu_next = READ_ONCE(*per_cpu_ptr(priv->park_next, cpu));
+ 
+-		next = min(next, cpu_next);
+-		if (cpu != self)
 +		if (cpu == self) {
 +			self_next = cpu_next;
 +			self_in_cluster = true;
 +		} else {
-+			other_next = min(other_next, cpu_next);
+ 			other_next = min(other_next, cpu_next);
 +		}
-+	}
+ 	}
+-	if (ktime_before(next, ktime_add_ns(now, APPLE_PARK_MIN_IDLE_NS)))
 +
 +	/*
 +	 * Another cluster CPU waking within APPLE_PARK_MIN_IDLE_NS cannot be
@@ -1662,70 +892,62 @@ index 85bb9ad534..70ba5b1710 100644
  		return;
  
  	/* The last request still running or refused: the verify timer's. */
-@@ -1481,6 +1578,70 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
+@@ -1512,7 +1579,10 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
  	    FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate)
  		return;
  
+-	if (!from_verify && hrtimer_active(&priv->verify_timer)) {
 +	if (verify_active) {
 +		ktime_t verify_expires = hrtimer_get_expires(&priv->verify_timer);
 +		int canceled;
 +
-+		/*
-+		 * Keep the lazy verify timer as a minimum dwell after an unpark
-+		 * restore so rapid IRQ/IPI/futex wakes every 100-300 us cannot
-+		 * thrash park/restore pairs faster than once per millisecond.
-+		 * Normal fast-switch writes clear verify_from_restore and can
-+		 * still verify inline and park immediately.
-+		 */
-+		if (priv->verify_from_restore &&
-+		    ktime_before(now, ktime_add_ns(priv->unpark_time,
-+						   APPLE_PARK_MIN_IDLE_NS)))
-+			return;
-+
-+		/*
-+		 * hrtimer_try_to_cancel() only reprograms the calling CPU's
-+		 * clockevent; removing a timer queued on another CPU leaves
-+		 * that CPU's clockevent armed to fire anyway. If any other
-+		 * cluster CPU already has an event due at or before
-+		 * verify_timer's expiry (including verify_timer itself on that
-+		 * CPU), leave verify_timer queued rather than parking only to
-+		 * be unparked by the stale clockevent wakeup.
-+		 */
+ 		/*
+ 		 * Keep the lazy verify timer as a minimum dwell after an unpark
+ 		 * restore so rapid IRQ/IPI/futex wakes every 100-300 us cannot
+@@ -1534,8 +1604,7 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
+ 		 * CPU), leave verify_timer queued rather than parking only to
+ 		 * be unparked by the stale clockevent wakeup.
+ 		 */
+-		if (ktime_compare(other_next,
+-				  hrtimer_get_expires(&priv->verify_timer)) <= 0)
 +		if (ktime_compare(other_next, verify_expires) <= 0)
-+			return;
-+
-+		/*
-+		 * The last request has already settled with no pending
-+		 * follow-up and no unreported failure, so verify it inline and
-+		 * cancel any queued lazy verify timer before parking. If its
-+		 * callback is already running on another CPU, bail out
-+		 * conservatively; if it has not taken priv->lock yet it will
-+		 * re-check parking when it does, whereas in the narrow window
-+		 * after it drops priv->lock before the hrtimer core clears its
-+		 * running state nothing retries and the cluster stays unparked
-+		 * until the next wake (same window as the old hrtimer_active
-+		 * check).
-+		 */
+ 			return;
+ 
+ 		/*
+@@ -1550,22 +1619,30 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
+ 		 * until the next wake (same window as the old hrtimer_active
+ 		 * check).
+ 		 */
+-		int ret = hrtimer_try_to_cancel(&priv->verify_timer);
+-
+-		if (ret < 0)
 +		canceled = hrtimer_try_to_cancel(&priv->verify_timer);
 +		if (canceled < 0)
-+			return;
+ 			return;
 +		priv->verify_from_restore = false;
 +
-+		/*
+ 		/*
+-		 * The calling CPU's recorded park_next may have been the timer
+-		 * just cancelled. Renew it to KTIME_MAX so a stale past expiry
+-		 * does not block later parks when another cluster CPU wakes and
+-		 * idles while this CPU stays asleep.
 +		 * When verify_timer itself was this CPU's earliest timer,
 +		 * cancelling it reprogrammed the local clockevent to the true
 +		 * next timer. Refresh self_next and park_next so the
 +		 * APPLE_PARK_MIN_IDLE_NS gate and later checks see the real
 +		 * remaining idle duration.
-+		 */
+ 		 */
+-		if (ret > 0 && cpumask_test_cpu(self, &priv->park_cpus))
 +		if (canceled > 0 && self_in_cluster &&
 +		    ktime_compare(self_next, verify_expires) == 0) {
 +			self_next = apple_soc_cpufreq_next_hrtimer();
-+			WRITE_ONCE(*per_cpu_ptr(priv->park_next, self),
+ 			WRITE_ONCE(*per_cpu_ptr(priv->park_next, self),
+-				   KTIME_MAX);
+-		priv->verify_from_restore = false;
 +				   self_next);
 +		}
-+	}
-+
+ 	}
+ 
 +	next = min(self_next, other_next);
 +	if (ktime_before(next, min_idle))
 +		return;
@@ -1733,24 +955,7 @@ index 85bb9ad534..70ba5b1710 100644
  	WRITE_ONCE(priv->parked, true);
  	/* Either a CPU waking now sees the flag, or this sees it wake. */
  	smp_mb();
-@@ -1489,6 +1650,7 @@ static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
- 		return;
- 	}
- 
-+	priv->verify_from_restore = false;
- 	apple_soc_cpufreq_write(priv, reg, priv->park_pstate);
- 	apple_soc_cpufreq_park_flush(priv);
- 	priv->park_time = ktime_get();
-@@ -1558,6 +1720,8 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
- 	} else {
- 		apple_soc_cpufreq_lazy_issue(priv, reg, pstate);
- 		apple_soc_cpufreq_park_flush(priv);
-+		priv->unpark_time = priv->write_time;
-+		priv->verify_from_restore = true;
- 		priv->restores++;
- 		restored = true;
- 	}
-@@ -1567,14 +1731,32 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
+@@ -1655,14 +1732,32 @@ static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last)
  	WRITE_ONCE(priv->parked, false);
  	/*
  	 * Verify a written restore or report a refused park; skip the timer
@@ -1787,7 +992,7 @@ index 85bb9ad534..70ba5b1710 100644
  /* A CPU of @priv's cluster idles, see "Idle parking". */
  static bool apple_soc_cpufreq_park_idle(struct apple_cpu_priv *priv,
  					unsigned int cpu, ktime_t next_wake,
-@@ -1583,8 +1765,10 @@ static bool apple_soc_cpufreq_park_idle(struct apple_cpu_priv *priv,
+@@ -1671,8 +1766,10 @@ static bool apple_soc_cpufreq_park_idle(struct apple_cpu_priv *priv,
  	unsigned long flags;
  	u64 idle;
  
@@ -1799,7 +1004,7 @@ index 85bb9ad534..70ba5b1710 100644
  
  	WRITE_ONCE(*per_cpu_ptr(priv->park_next, cpu), next_wake);
  	/* Fully ordered, see apple_soc_cpufreq_park(). */
-@@ -1597,21 +1781,18 @@ static bool apple_soc_cpufreq_park_idle(struct apple_cpu_priv *priv,
+@@ -1685,21 +1782,18 @@ static bool apple_soc_cpufreq_park_idle(struct apple_cpu_priv *priv,
  	return true;
  }
  
@@ -1830,19 +1035,19 @@ index 85bb9ad534..70ba5b1710 100644
  }
  
  static void *apple_soc_cpufreq_park_enter(unsigned int cpu, ktime_t next_wake,
-@@ -1627,14 +1808,24 @@ static void *apple_soc_cpufreq_park_enter(unsigned int cpu, ktime_t next_wake,
+@@ -1715,14 +1809,24 @@ static void *apple_soc_cpufreq_park_enter(unsigned int cpu, ktime_t next_wake,
  }
  
  /* @cookie is the cluster that the enter hook returned. */
 -static void apple_soc_cpufreq_park_exit(void *cookie)
 +static bool apple_soc_cpufreq_park_exit(void *cookie)
- {
--	apple_soc_cpufreq_park_wake(cookie);
++{
 +	return apple_soc_cpufreq_park_leave(cookie);
 +}
 +
 +static void apple_soc_cpufreq_park_unpark(unsigned int cpu)
-+{
+ {
+-	apple_soc_cpufreq_park_wake(cookie);
 +	/* Pairs with the release in apple_soc_cpufreq_park_publish(). */
 +	struct apple_cpu_priv *priv = smp_load_acquire(per_cpu_ptr(&apple_park_priv, cpu));
 +
@@ -1857,7 +1062,7 @@ index 85bb9ad534..70ba5b1710 100644
  };
  
  /* Sets the cluster up to park, at the slowest state of its frequency table. */
-@@ -1765,11 +1956,26 @@ static void apple_soc_cpufreq_park_register(void)
+@@ -1853,11 +1957,26 @@ static void apple_soc_cpufreq_park_register(void)
  /* Removes the hooks; returns once no CPU is between them. */
  static void apple_soc_cpufreq_park_unregister(void)
  {
@@ -1885,7 +1090,7 @@ index 85bb9ad534..70ba5b1710 100644
  
  static int apple_soc_cpufreq_verify_policy(struct cpufreq_policy_data *data)
 diff --git a/drivers/cpuidle/cpuidle-apple.c b/drivers/cpuidle/cpuidle-apple.c
-index e83e006005..176231581c 100644
+index e83e006005473..176231581c60b 100644
 --- a/drivers/cpuidle/cpuidle-apple.c
 +++ b/drivers/cpuidle/cpuidle-apple.c
 @@ -8,11 +8,15 @@
@@ -2093,7 +1298,7 @@ index e83e006005..176231581c 100644
  
  	return cpuidle_register(&apple_idle_driver, NULL);
 diff --git a/include/linux/soc/apple/cpuidle.h b/include/linux/soc/apple/cpuidle.h
-index 633b31b430..ee5c5a825b 100644
+index 633b31b430519..ee5c5a825b97c 100644
 --- a/include/linux/soc/apple/cpuidle.h
 +++ b/include/linux/soc/apple/cpuidle.h
 @@ -2,39 +2,60 @@
@@ -2190,7 +1395,7 @@ index 633b31b430..ee5c5a825b 100644
  
  #endif /* __LINUX_SOC_APPLE_CPUIDLE_H */
 diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
-index 717d566b08..cf02417b95 100644
+index 717d566b0809c..cf02417b951a3 100644
 --- a/kernel/sched/idle.c
 +++ b/kernel/sched/idle.c
 @@ -7,6 +7,7 @@
@@ -2210,7 +1415,7 @@ index 717d566b08..cf02417b95 100644
  	__current_clr_polling();
  
 diff --git a/kernel/softirq.c b/kernel/softirq.c
-index 7fc2200392..9bc71e1eb9 100644
+index 7fc2200392cdf..9bc71e1eb9c3e 100644
 --- a/kernel/softirq.c
 +++ b/kernel/softirq.c
 @@ -25,6 +25,7 @@
@@ -2235,10 +1440,10 @@ index 7fc2200392..9bc71e1eb9 100644
  		wakeup_softirqd();
  	}
 diff --git a/tools/testing/selftests/drivers/gpu/apple-dcp/idle.py b/tools/testing/selftests/drivers/gpu/apple-dcp/idle.py
-index 00f10748c7..576bc9ad8c 100644
+index 00f10748c715e..576bc9ad8c439 100644
 --- a/tools/testing/selftests/drivers/gpu/apple-dcp/idle.py
 +++ b/tools/testing/selftests/drivers/gpu/apple-dcp/idle.py
-@@ -109,13 +109,19 @@ static int cpuidle_register_device(struct cpuidle_device *dev){if(dev->cpu==reg_
+@@ -109,13 +109,19 @@ def function(text, name):
  static void cpuidle_unregister(struct cpuidle_driver *drv){(void)drv;memset(registered,0,sizeof(registered));unregistered++;}
  #define READ_ONCE(x) (x)
  #define smp_load_acquire(p) (*(p))
@@ -2261,7 +1466,7 @@ index 00f10748c7..576bc9ad8c 100644
  static s64 cpuidle_governor_latency_req(unsigned int cpu){(void)cpu;return 123000;}
  '''
  MAIN = r'''
-@@ -131,16 +137,17 @@ static struct cpuidle_driver original;
+@@ -131,16 +137,17 @@ def function(text, name):
  static void *mock_park_enter(unsigned int cpu, ktime_t next_wake, s64 latency){
      check(irq[current]&&rcu[current]==0&&cpu==(unsigned)current&&next_wake==777&&latency==123000);
      park_enter++;return park_take?&park_cookie:NULL;}
@@ -2283,7 +1488,7 @@ index 00f10748c7..576bc9ad8c 100644
      sync_mask=NULL;sync_calls=sync_wait=0;
  }
  int main(void){
-@@ -155,33 +162,60 @@ int main(void){
+@@ -155,33 +162,60 @@ def function(text, name):
      check(tick_freeze_depth==0&&!frozen&&system_state==SYSTEM_RUNNING);check(deep==0&&pm==0);
      check(local_suspend==expected&&local_resume==expected);
      if(EXPECT_FIXED){

@@ -27,7 +27,7 @@ BarPopup {
     }
     Row {
         spacing: 6; topPadding: 6
-        PopupButton { label: "󰂯  Bluetooth"; onClicked: { const x = Launcher.menuAnchorX; Launcher.toggleMenu("bluetooth", x) } }
-        PopupButton { label: "󰁹  Power settings"; onClicked: Launcher.openSidebar("power") }
+        PopupButton { label: "󰂯  Bluetooth"; onClicked: { const x = Launcher.menuAnchorX; Launcher.toggleMenu("bluetooth", x) } }
+        PopupButton { label: "󰁹  Power settings"; onClicked: Launcher.openSidebar("power") }
     }
 }

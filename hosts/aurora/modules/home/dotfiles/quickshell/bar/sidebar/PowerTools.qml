@@ -6,7 +6,7 @@ import ".."
 
 Column {
     width: parent.width; spacing: 8
-    SHeading { text: Theme.lab("Battery health & charging"); visible: Battery.present }
+    SHeading { text: "Battery health & charging"; visible: Battery.present }
     Repeater {
         model: Workbench.power.batteries || []
         SCard {
@@ -37,20 +37,27 @@ Column {
         SLabel { text: Fan.rpm + " RPM  ·  " + Fan.status; font.bold: true }
         Slider {
             id: fanSlider
+            enabled: Fan.writable && !Fan.busy
+            opacity: Fan.writable ? 1 : 0.45
             readonly property real targetRpm: Fan.manual ? Fan.activeRpm : Math.max(Fan.minRpm, Math.min(Fan.maxRpm, Fan.rpm > 0 ? Fan.rpm : Fan.minRpm))
             width: parent.width; from: Fan.minRpm; to: Math.max(Fan.minRpm + 100, Fan.maxRpm); stepSize: 100
             onTargetRpmChanged: if (!pressed) value = targetRpm
             Component.onCompleted: value = targetRpm
             onMoved: Fan.draft = Math.round(value / 100) * 100
-            onPressedChanged: if (!pressed && Fan.present && !Fan.busy) Fan.set(Math.round(value / 100) * 100)
+            onPressedChanged: if (!pressed && Fan.present && Fan.writable && !Fan.busy) Fan.set(Math.round(value / 100) * 100)
         }
-        Flow { width: parent.width; spacing: 6
+        Flow { visible: Fan.writable; width: parent.width; spacing: 6
             SAction { text: "Auto"; onClicked: Fan.auto() }
             SAction { text: "5200"; onClicked: Fan.set(5200) }
             SAction { text: "Max"; onClicked: Fan.set(Fan.maxRpm) }
         }
+        SHint {
+            visible: !Fan.writable || Fan.error !== ""
+            text: !Fan.writable ? "Manual fan control is read-only in this kernel (missing apple,fan-guard-keys in DT)." : Fan.error
+            color: Fan.error !== "" ? Theme.red : Theme.fgDim
+        }
     }
-    SHeading { text: Theme.lab("Current power policy") }
+    SHeading { text: "Current power policy" }
     SCard {
         SHint { text: "Governor: " + (Workbench.power.governor || "—") + "\nEnergy preference: " + (Workbench.power.epp || "—") + "\nPlatform: " + (Workbench.power.profile || "—") }
         SSelect { label: "Keep awake temporarily"; options: ["Disabled", "15 minutes", "30 minutes", "1 hour", "2 hours"]; values: [0, 15, 30, 60, 120]; current: Workbench.awakeMinutes; onChosen: value => Workbench.awake(value) }

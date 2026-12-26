@@ -29,7 +29,7 @@ BarPopup {
     }
     Row {
         spacing: 6; topPadding: 4
-        PopupButton { label: "󰍛  System monitor"; onClicked: { Launcher.menu = ""; Apps.spawn(["ghostty", "--title=btop", "-e", "btop"]) } }
+        PopupButton { label: "󰍛  System monitor"; onClicked: { Launcher.menu = ""; Apps.spawn(["ghostty", "--title=btop", "-e", "btop"]) } }
         PopupButton { label: "Details"; onClicked: { Launcher.menu = ""; Launcher.openSidebar("system") } }
     }
 }

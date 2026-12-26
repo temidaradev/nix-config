@@ -1,8 +1,8 @@
 diff --git a/drivers/gpu/drm/apple/dcp-internal.h b/drivers/gpu/drm/apple/dcp-internal.h
-index 7f2ceacfbb..bda90ea4e3 100644
+index 4b00893461b4f..5f5c8ce8cecfc 100644
 --- a/drivers/gpu/drm/apple/dcp-internal.h
 +++ b/drivers/gpu/drm/apple/dcp-internal.h
-@@ -2486,6 +2486,7 @@ void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret);
+@@ -2517,6 +2517,7 @@ void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret);
  void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
  			struct drm_atomic_commit *state, u64 cursor_seq,
  			bool cursor_off);
@@ -11,10 +11,10 @@ index 7f2ceacfbb..bda90ea4e3 100644
  
  #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
 diff --git a/drivers/gpu/drm/apple/dcp.c b/drivers/gpu/drm/apple/dcp.c
-index 0e52b6a2a4..73b9c236c5 100644
+index 3ad1f383863e0..f665559e975b3 100644
 --- a/drivers/gpu/drm/apple/dcp.c
 +++ b/drivers/gpu/drm/apple/dcp.c
-@@ -19661,12 +19661,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
+@@ -19729,12 +19729,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
  };
  #endif
  
@@ -35,7 +35,7 @@ index 0e52b6a2a4..73b9c236c5 100644
  	.fw27_xrgb_alpha_only = true,
  	.expected_regs = t6041_dcp_regs,
  	.num_expected_regs = ARRAY_SIZE(t6041_dcp_regs),
-@@ -20624,6 +20630,8 @@ static int dcp_t6041_display_poweron(struct apple_dcp *dcp)
+@@ -20696,6 +20702,8 @@ static int dcp_t6041_display_poweron(struct apple_dcp *dcp)
  		WRITE_ONCE(dcp->s2r_dart_err, 0);
  		reinit_completion(&dcp->s2r_dart_done);
  		WRITE_ONCE(dcp->s2r_active, true);
@@ -45,11 +45,11 @@ index 0e52b6a2a4..73b9c236c5 100644
  		if (ret) {
  			dcp_s2r_dart_end(dcp);
 diff --git a/drivers/gpu/drm/apple/iomfb_v27_test.c b/drivers/gpu/drm/apple/iomfb_v27_test.c
-index b79fad1af1..89f6fd787a 100644
+index afd1314d7fc46..a0e9812d9db73 100644
 --- a/drivers/gpu/drm/apple/iomfb_v27_test.c
 +++ b/drivers/gpu/drm/apple/iomfb_v27_test.c
-@@ -3828,6 +3828,61 @@ static void v27_overlay_over_xrgb_test(struct kunit *test)
- 	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false), 0);
+@@ -3463,6 +3463,61 @@ static void v27_notification_callbacks_test(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(600, 0x2, 0x0));
  }
  
 +/*
@@ -107,22 +107,22 @@ index b79fad1af1..89f6fd787a 100644
 +	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 +}
 +
- /*
-  * Firmware 27's default-framebuffer registration call stores a 1-byte boolean
-  * in byte 0 of its 4-byte reply and leaves bytes 1..3 untouched.
-@@ -3913,6 +3968,7 @@ static struct kunit_case v27_cases[] = {
- 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
- 	KUNIT_CASE(v27_cursor_plane_opaque_x_test),
+ static struct kunit_case v27_cases[] = {
+ 	KUNIT_CASE(v27_complete_table_admits_test),
+ 	KUNIT_CASE(v27_unusable_table_refuses_test),
+@@ -3515,6 +3570,7 @@ static struct kunit_case v27_cases[] = {
  	KUNIT_CASE(v27_overlay_over_xrgb_test),
-+	KUNIT_CASE(v27_idle_t6041_panel_test),
  	KUNIT_CASE(v27_dfb_register_reply_test),
  	KUNIT_CASE(v27_notification_callbacks_test),
++	KUNIT_CASE(v27_idle_t6041_panel_test),
  	{}
+ };
+ 
 diff --git a/tools/testing/selftests/drivers/gpu/apple-dcp/boot.py b/tools/testing/selftests/drivers/gpu/apple-dcp/boot.py
-index 5ffe4f6fc6..20955bebca 100644
+index ac2c84ad2346d..f29c84db86fea 100644
 --- a/tools/testing/selftests/drivers/gpu/apple-dcp/boot.py
 +++ b/tools/testing/selftests/drivers/gpu/apple-dcp/boot.py
-@@ -447,7 +447,7 @@ static bool dcp_ext26_admitted(struct device_node *np) { return ext26; }
+@@ -447,7 +447,7 @@ def _v27_prelude(root):
  def v27_panel_handoff(root):
      source = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
      profiles = ('t6030', 't8122', 't6031', 't6041')

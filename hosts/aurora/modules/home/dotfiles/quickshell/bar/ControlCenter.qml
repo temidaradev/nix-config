@@ -59,7 +59,7 @@ BarPopup {
         property bool on: false
         signal clicked
         implicitWidth: lab.implicitWidth + 18
-        height: 28; width: implicitWidth; radius: Theme.r(14)
+        height: 28; width: implicitWidth; radius: 14
         color: on ? Theme.accent : Theme.ink(0x18)
         Text { id: lab; anchors.centerIn: parent; text: label; color: on ? Theme.onAccent : Theme.fg; font.family: Theme.font; font.pointSize: Theme.smallSize }
         MouseArea { anchors.fill: parent; onClicked: parent.clicked() }
@@ -102,14 +102,13 @@ BarPopup {
         }
         Tile {
             width: (parent.width - 8) / 2
-            glyph: "󰅐"; label: "Steins;Gate"
-            on: Theme.steins; sub: on ? Worldline.value + " · El Psy Kongroo" : "Divergence meter theme"
-            onClicked: Theme.toggle()
+            glyph: "󰩭"; label: "Screenshot"; sub: "Pick an area"
+            onClicked: { Launcher.hideControl(); Capture.shotArea() }
         }
     }
 
     Plate {
-        width: parent.width; height: lightCol.implicitHeight + 24; radius: Theme.r(16); color: Theme.ink(0x10)
+        width: parent.width; height: lightCol.implicitHeight + 24; radius: 16; color: Theme.ink(0x10)
         Column {
             id: lightCol
             x: 12; y: 12; width: parent.width - 24; spacing: 8
@@ -121,21 +120,21 @@ BarPopup {
             PopupSlider { visible: Brightness.present; glyph: "󰃟"; target: Brightness.level; onMoved: Brightness.set(value) }
             PopupSlider { visible: KbdLight.present; glyph: "󰌌"; target: KbdLight.level; onMoved: KbdLight.set(value) }
             Flow { width: parent.width; spacing: 6; topPadding: 2
-                MiniButton { label: win.nightOn ? ("󰖔  Night " + win.nightTemp + "K") : "󰖔  Night Light"; on: win.nightOn; onClicked: win.toggleNight() }
-                MiniButton { visible: Brightness.autoAvailable; label: "󰃠  Auto"; on: Brightness.auto; onClicked: Brightness.setAuto(!Brightness.auto) }
-                MiniButton { visible: TrueTone.available; label: "󰔎  True Tone"; on: TrueTone.enabled; onClicked: TrueTone.toggle() }
+                MiniButton { label: win.nightOn ? ("󰖔  Night " + win.nightTemp + "K") : "󰖔  Night Light"; on: win.nightOn; onClicked: win.toggleNight() }
+                MiniButton { visible: Brightness.autoAvailable; label: "󰃠  Auto"; on: Brightness.auto; onClicked: Brightness.setAuto(!Brightness.auto) }
+                MiniButton { visible: TrueTone.available; label: "󰔎  True Tone"; on: TrueTone.enabled; onClicked: TrueTone.toggle() }
             }
         }
     }
 
     Plate {
         visible: Power.profile !== "" || Battery.hasChargeControl
-        width: parent.width; height: pwrCol.implicitHeight + 22; radius: Theme.r(16); color: Theme.ink(0x10)
+        width: parent.width; height: pwrCol.implicitHeight + 22; radius: 16; color: Theme.ink(0x10)
         Column {
             id: pwrCol
             x: 12; y: 10; width: parent.width - 24; spacing: 8
             Item { width: parent.width; height: 20
-                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "󱐋  Power & Battery"; color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.fontSize; font.bold: true }
+                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "󱐋  Power & Battery"; color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.fontSize; font.bold: true }
                 Text {
                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                     text: (Power.profile || "—") + (Battery.hasChargeControl ? ("  ·  " + (Battery.chargeLimit < 100 ? Battery.chargeLimit + "% cap" : "100%")) : "")
@@ -158,32 +157,50 @@ BarPopup {
 
     Plate {
         visible: Fan.present
-        width: parent.width; height: fanCol.implicitHeight + 22; radius: Theme.r(16); color: Theme.ink(0x10)
+        width: parent.width; height: fanCol.implicitHeight + 22; radius: 16; color: Theme.ink(0x10)
         Column {
             id: fanCol
             x: 12; y: 10; width: parent.width - 24; spacing: 8
             Item { width: parent.width; height: 20
-                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "󰈐  Fan control"; color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.fontSize; font.bold: true }
-                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: Fan.status + "  ·  " + Fan.rpm + " RPM"; color: Fan.error !== "" ? Theme.red : Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize }
+                Text { id: fanTitle; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "󰈐  Fan control"; color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.fontSize; font.bold: true }
+                Text {
+                    anchors.left: fanTitle.right; anchors.leftMargin: 8; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                    horizontalAlignment: Text.AlignRight; elide: Text.ElideRight
+                    text: Fan.status + "  ·  " + Fan.rpm + " RPM"
+                    color: Fan.error !== "" ? Theme.red : Theme.fgDim
+                    font.family: Theme.font; font.pointSize: Theme.smallSize
+                }
             }
             Segmented {
-                enabled: !Fan.busy
+                enabled: Fan.writable && !Fan.busy
+                opacity: Fan.writable ? 1 : 0.45
                 options: [{ label: "Auto", value: 0 }, { label: "5200", value: 5200 }, { label: "Max", value: Fan.maxRpm }]
                 current: Fan.manual ? Fan.activeRpm : 0
                 onChosen: v => v === 0 ? Fan.auto() : Fan.set(v)
+            }
+            Text {
+                visible: !Fan.writable || Fan.error !== ""
+                width: parent.width; wrapMode: Text.WordWrap
+                text: !Fan.writable ? "Read-only in kernel (missing fan-guard-keys in DT)" : Fan.error
+                color: Fan.error !== "" ? Theme.red : Theme.fgDim
+                font.family: Theme.font; font.pointSize: Theme.smallSize - 1
             }
         }
     }
 
     Plate {
         visible: Trackpad.present
-        width: parent.width; height: tpCol.implicitHeight + 22; radius: Theme.r(16); color: Theme.ink(0x10)
+        width: parent.width; height: tpCol.implicitHeight + 22; radius: 16; color: Theme.ink(0x10)
         Column {
             id: tpCol
             x: 12; y: 10; width: parent.width - 24; spacing: 8
             Item { width: parent.width; height: 20
-                Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "󰟸  Trackpad click"; color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.fontSize; font.bold: true }
-                Text { anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; text: Trackpad.status; color: Trackpad.error !== "" ? Theme.red : Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize }
+                Text { id: tpTitle; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "󰟸  Trackpad click"; color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.fontSize; font.bold: true }
+                Text {
+                    anchors.left: tpTitle.right; anchors.leftMargin: 8; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                    horizontalAlignment: Text.AlignRight; elide: Text.ElideRight
+                    text: Trackpad.status; color: Trackpad.error !== "" ? Theme.red : Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize
+                }
             }
             Segmented {
                 enabled: !Trackpad.busy

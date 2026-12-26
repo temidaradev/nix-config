@@ -11,11 +11,11 @@ index c9f789b01e..1f811a8222 100644
  		apple,tunable-gbl-host =
  			<0x4 0x0001ef00 0x00002f00>,
 diff --git a/arch/arm64/boot/dts/apple/t6041-j575c-usb3.dtsi b/arch/arm64/boot/dts/apple/t6041-j575c-usb3.dtsi
-index 9ccf9f996b..751e1de471 100644
+index a0a0b9d2be..d7ac6ac2bc 100644
 --- a/arch/arm64/boot/dts/apple/t6041-j575c-usb3.dtsi
 +++ b/arch/arm64/boot/dts/apple/t6041-j575c-usb3.dtsi
-@@ -920,6 +920,7 @@ &dwc3_3 {
- 	/delete-property/ maximum-speed;
+@@ -916,6 +916,7 @@ typec3_connector_ss: endpoint {
+ &dwc3_3 {
  	phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
  	phy-names = "usb2-phy", "usb3-phy";
 +	snps,usb3_lpm_capable;

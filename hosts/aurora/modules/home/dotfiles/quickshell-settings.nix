@@ -39,6 +39,7 @@
     nowPlaying = true;
     windowTitle = true;        # focused window icon + title next to the workspaces
     workspaceIcons = true;     # app icons inside the workspace pills
+    lyrics = true;             # Kopuz lyrics beside the notch (never on battery)
     marqueeWidth = 220;
     clockFormat = "HH:mm";
     dateFormat = "ddd d MMM";
@@ -55,6 +56,8 @@
   dashboard = { visualizer = true; };      # cava bars in the notch and media cards; always off in power saver
   sidebar = { width = 780; };
   capture = { fps = if laptop then 30 else 60; bitrate = if laptop then 8 else 12; encoder = "h264_vaapi"; };
+
+  dock = { delayMs = 350; };   # how long the pointer must rest on the bottom edge
 
   osd = { timeoutMs = 1500; };
 

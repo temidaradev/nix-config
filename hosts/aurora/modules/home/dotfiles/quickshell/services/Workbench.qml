@@ -111,7 +111,7 @@ Singleton {
     // Static pages refresh on entry/actions. Only live pages poll, at a lower
     // rate on battery. Audio listens to server events instead of polling.
     Timer {
-        interval: Power.eco ? 15000 : 5000
+        interval: Power.frugal ? 15000 : 5000
         repeat: true; running: root.open && ["power", "network", "system"].includes(root.section)
         onTriggered: root.refresh(root.section)
     }

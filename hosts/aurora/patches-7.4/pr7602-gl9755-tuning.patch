@@ -1,6 +1,6 @@
 diff --git a/Documentation/devicetree/bindings/mmc/genesys,gl9755.yaml b/Documentation/devicetree/bindings/mmc/genesys,gl9755.yaml
 new file mode 100644
-index 0000000000..c051fbf8bf
+index 0000000000..998aa1acdc
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/mmc/genesys,gl9755.yaml
 @@ -0,0 +1,228 @@
@@ -106,43 +106,43 @@ index 0000000000..c051fbf8bf
 +    $ref: /schemas/types.yaml#/definitions/uint32
 +    minimum: 0
 +    maximum: 7
-+    description: TX2 clock delay tap (PCI config 0x64 bits [22:20]).
++    description: TX2 clock delay tap for UHS-I SDR104 mode (PCI config 0x64 bits [22:20]).
 +
 +  genesys,tx2-delay-uhs:
 +    $ref: /schemas/types.yaml#/definitions/uint32
 +    minimum: 0
 +    maximum: 7
-+    description: TX2 clock delay tap for UHS-I SDR50/SDR104 modes (PCI config 0x64 bits [22:20]).
++    description: TX2 clock delay tap override for UHS-I SDR104 mode (PCI config 0x64 bits [22:20]).
 +
 +  genesys,tx2-invert:
 +    $ref: /schemas/types.yaml#/definitions/uint32
 +    minimum: 0
 +    maximum: 1
-+    description: TX2 clock phase inversion (PCI config 0x64 bit 23).
++    description: TX2 clock phase inversion for UHS-I SDR104 mode (PCI config 0x64 bit 23).
 +
 +  genesys,rx-delay:
 +    $ref: /schemas/types.yaml#/definitions/uint32
 +    minimum: 0
 +    maximum: 7
-+    description: RX sampling clock delay tap (MMIO 0x544 bits [2:0]).
++    description: RX sampling clock delay tap for UHS-I SDR104 mode (MMIO 0x544 bits [2:0]).
 +
 +  genesys,rx-invert:
 +    $ref: /schemas/types.yaml#/definitions/uint32
 +    minimum: 0
 +    maximum: 1
-+    description: RX sampling clock phase inversion (PCI config 0x78 bit 3).
++    description: RX sampling clock phase inversion for UHS-I SDR104 mode (PCI config 0x78 bit 3).
 +
 +  genesys,tx1-delay:
 +    $ref: /schemas/types.yaml#/definitions/uint32
 +    minimum: 0
 +    maximum: 7
-+    description: TX1 clock delay tap (PCI config 0x78 bits [6:4]).
++    description: TX1 clock delay tap for UHS-I SDR104 mode (PCI config 0x78 bits [6:4]).
 +
 +  genesys,tx1-invert:
 +    $ref: /schemas/types.yaml#/definitions/uint32
 +    minimum: 0
 +    maximum: 1
-+    description: TX1 clock phase inversion (PCI config 0x78 bit 2).
++    description: TX1 clock phase inversion for UHS-I SDR104 mode (PCI config 0x78 bit 2).
 +
 +  genesys,ssc-enable:
 +    $ref: /schemas/types.yaml#/definitions/uint32
@@ -233,10 +233,10 @@ index 0000000000..c051fbf8bf
 +        };
 +    };
 diff --git a/arch/arm64/boot/dts/apple/t6040-j614s.dts b/arch/arm64/boot/dts/apple/t6040-j614s.dts
-index cc982b145d..38aecdbd54 100644
+index 041c8da9e0..b00f549a94 100644
 --- a/arch/arm64/boot/dts/apple/t6040-j614s.dts
 +++ b/arch/arm64/boot/dts/apple/t6040-j614s.dts
-@@ -104,6 +104,28 @@ &isp_dart2 {
+@@ -96,6 +96,28 @@ &isp_dart2 {
  	status = "disabled";
  };
  
@@ -266,10 +266,10 @@ index cc982b145d..38aecdbd54 100644
  
  #include "macbook-pro-14-lcd-camera-cutout.dtsi"
 diff --git a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
-index 90207c6bc0..a08f32ccd5 100644
+index 8be78e6068..56555ab6da 100644
 --- a/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
 +++ b/arch/arm64/boot/dts/apple/t604x-j614-j616.dtsi
-@@ -3284,7 +3284,7 @@ port01: pci@1,0 {
+@@ -3249,7 +3249,7 @@ port01: pci@1,0 {
  				<0 0 0 4 &port01 0 0 0 3>;
  		status = "okay";
  
@@ -279,10 +279,10 @@ index 90207c6bc0..a08f32ccd5 100644
  			reg = <0x20000 0 0 0 0>;
  			cd-inverted;
 diff --git a/drivers/mmc/host/sdhci-pci-gli.c b/drivers/mmc/host/sdhci-pci-gli.c
-index f45ef963a8..17743101e0 100644
+index b0527d34e1..fcb06dcc76 100644
 --- a/drivers/mmc/host/sdhci-pci-gli.c
 +++ b/drivers/mmc/host/sdhci-pci-gli.c
-@@ -134,15 +134,32 @@
+@@ -136,15 +136,32 @@
  #define   PCI_GLI_9755_CFG2_L1DLY    GENMASK(28, 24)
  #define   GLI_9755_CFG2_L1DLY_VALUE  0x1F
  
@@ -315,7 +315,7 @@ index f45ef963a8..17743101e0 100644
  #define   PCI_GLI_9755_PLLSSC_RTL             BIT(24)
  #define   GLI_9755_PLLSSC_RTL_VALUE           0x1
  #define   PCI_GLI_9755_PLLSSC_TRANS_PASS      BIT(27)
-@@ -169,14 +186,24 @@
+@@ -171,14 +188,24 @@
  #define   GLI_9755_UHS2_SERDES_ZC2_DEFAULT    0xB
  #define   GLI_9755_UHS2_SERDES_ZC2_SANDISK    0x0
  #define PCI_GLI_9755_SCP_DIS   BIT(19)
@@ -340,7 +340,23 @@ index f45ef963a8..17743101e0 100644
  #define SDHCI_GLI_9767_SD_HOST_OPERATION_CTL				0x508
  #define   SDHCI_GLI_9767_SD_HOST_OPERATION_CTL_CMD_CONFLICT_CHECK	  BIT(0)
  #define   SDHCI_GLI_9767_SD_HOST_OPERATION_CTL_DEBOUNCE			  GENMASK(21, 16)
-@@ -806,10 +833,42 @@ static void gl9755_set_ssc_pll_50mhz(struct pci_dev *pdev)
+@@ -799,21 +826,61 @@ static void gl9755_set_ssc_pll_50mhz(struct pci_dev *pdev)
+ }
+ 
+ /*
+- * SDR104 runs the card at 205 MHz with spread spectrum by default. Some cards
+- * cannot take that clock: every data transfer fails, while the same card works
+- * with the plain 200 MHz the host's base clock gives. Such a card is noticed
+- * by tuning that fails at 205 MHz, or by read/write commands that keep failing
+- * there (CRC errors or timeouts, even across a re-tune); the slot then runs
+- * SDR104 at 200 MHz without SSC until the card leaves the slot.
++ * SDR104 runs the card with spread spectrum enabled by default (205 MHz on the
++ * built-in PLL path, or 200 MHz with DT-configured SSC parameters). Some cards
++ * cannot take spread spectrum: every data transfer fails, while the same card
++ * works with a plain 200 MHz base clock. Such a card is noticed by tuning that
++ * fails with SSC active, or by read/write commands that keep failing there
++ * (CRC errors or timeouts, even across a re-tune); the slot then runs SDR104
++ * at 200 MHz without SSC until the card leaves the slot.
   */
  #define GL9755_SDR104_SSC_CLOCK		205000000
  #define GL9755_SDR104_SSC_MAX_ERRS	2
@@ -362,6 +378,12 @@ index f45ef963a8..17743101e0 100644
 +	u32 rx_invert;
 +	u32 tx1_delay;
 +	u32 tx1_invert;
++	u32 dflt_tx2_delay;
++	u32 dflt_tx2_invert;
++	u32 dflt_rx_delay;
++	u32 dflt_rx_invert;
++	u32 dflt_tx1_delay;
++	u32 dflt_tx1_invert;
 +	u32 ssc_enable;
 +	u32 ssc_step;
 +	u32 ssc_max_freq_dev;
@@ -379,13 +401,18 @@ index f45ef963a8..17743101e0 100644
  struct gl9755_host {
 -	unsigned int	sdr104_ssc_errs;	/* failed transfers in a row at 205 MHz */
 -	bool		sdr104_no_ssc;		/* run SDR104 at 200 MHz flat */
-+	unsigned int		sdr104_ssc_errs;	/* failed transfers in a row at 205 MHz */
-+	bool			sdr104_no_ssc;		/* run SDR104 at 200 MHz flat */
+-	bool		rpm_card_held;		/* runtime PM ref held while slot powered */
+-	bool		rpm_card_present;	/* PRESENT_STATE snapshot before D3hot */
++	unsigned int		sdr104_ssc_errs;	/* failed transfers in a row with SSC */
++	bool			sdr104_no_ssc;		/* run SDR104 at 200 MHz without SSC */
++	bool			ssc_active;		/* SDR104 currently running with SSC */
++	bool			rpm_card_held;		/* runtime PM ref held while slot powered */
++	bool			rpm_card_present;	/* PRESENT_STATE snapshot before D3hot */
 +	struct gl9755_tuning	tuning;
  };
  
  static struct gl9755_host *gl9755_priv(struct sdhci_host *host)
-@@ -817,6 +876,328 @@ static struct gl9755_host *gl9755_priv(struct sdhci_host *host)
+@@ -821,9 +888,399 @@ static struct gl9755_host *gl9755_priv(struct sdhci_host *host)
  	return sdhci_pci_priv(sdhci_priv(host));
  }
  
@@ -432,6 +459,12 @@ index f45ef963a8..17743101e0 100644
 +	t->rx_invert = GL9755_DT_UNSET;
 +	t->tx1_delay = GL9755_DT_UNSET;
 +	t->tx1_invert = GL9755_DT_UNSET;
++	t->dflt_tx2_delay = GL9755_DT_UNSET;
++	t->dflt_tx2_invert = GL9755_DT_UNSET;
++	t->dflt_rx_delay = GL9755_DT_UNSET;
++	t->dflt_rx_invert = GL9755_DT_UNSET;
++	t->dflt_tx1_delay = GL9755_DT_UNSET;
++	t->dflt_tx1_invert = GL9755_DT_UNSET;
 +	t->ssc_enable = GL9755_DT_UNSET;
 +	t->ssc_step = GL9755_DT_UNSET;
 +	t->ssc_max_freq_dev = GL9755_DT_UNSET;
@@ -589,24 +622,86 @@ index f45ef963a8..17743101e0 100644
 +	gl9755_wt_off(pdev);
 +}
 +
-+static void gl9755_apply_delays(struct sdhci_host *host, unsigned char timing)
++static void gl9755_save_delay_defaults(struct sdhci_host *host)
 +{
 +	struct sdhci_pci_slot *slot = sdhci_priv(host);
 +	struct pci_dev *pdev = slot->chip->pdev;
-+	const struct gl9755_tuning *t = &gl9755_priv(host)->tuning;
-+	u32 tx2_delay = t->tx2_delay;
++	struct gl9755_tuning *t = &gl9755_priv(host)->tuning;
++	u32 ctrl;
 +	u32 val;
 +
 +	if (!t->has_delays)
 +		return;
 +
-+	if ((timing == MMC_TIMING_UHS_SDR50 || timing == MMC_TIMING_UHS_SDR104) &&
-+	    t->tx2_delay_uhs != GL9755_DT_UNSET)
-+		tx2_delay = t->tx2_delay_uhs;
++	gl9755_wt_on(pdev);
++
++	pci_read_config_dword(pdev, PCI_GLI_9755_PLL, &val);
++	if (val != U32_MAX) {
++		t->dflt_tx2_delay = FIELD_GET(PCI_GLI_9755_PLL_TX2_DLY, val);
++		t->dflt_tx2_invert = FIELD_GET(PCI_GLI_9755_PLL_TX2_INV, val);
++	}
++
++	pci_read_config_dword(pdev, PCI_GLI_9755_MISC, &val);
++	if (val != U32_MAX) {
++		t->dflt_tx1_delay = FIELD_GET(PCI_GLI_9755_MISC_TX1_DLY, val);
++		t->dflt_tx1_invert = FIELD_GET(PCI_GLI_9755_MISC_TX1_INV, val);
++		t->dflt_rx_invert = FIELD_GET(PCI_GLI_9755_MISC_RX_INV, val);
++	}
++
++	gl9755_wt_off(pdev);
++
++	ctrl = sdhci_readl(host, SDHCI_GLI_9755_TUNING_CONTROL);
++	sdhci_writel(host, ctrl | SDHCI_GLI_9755_TUNING_CONTROL_EN,
++		     SDHCI_GLI_9755_TUNING_CONTROL);
++	val = sdhci_readl(host, SDHCI_GLI_9755_TUNING_PARAMETERS);
++	sdhci_writel(host, ctrl, SDHCI_GLI_9755_TUNING_CONTROL);
++	t->dflt_rx_delay = FIELD_GET(SDHCI_GLI_9755_TUNING_PARAMETERS_RX_DLY,
++				     val);
++}
++
++static void gl9755_apply_delays(struct sdhci_host *host, unsigned char timing)
++{
++	struct sdhci_pci_slot *slot = sdhci_priv(host);
++	struct pci_dev *pdev = slot->chip->pdev;
++	const struct gl9755_tuning *t = &gl9755_priv(host)->tuning;
++	u32 tx2_delay = GL9755_DT_UNSET;
++	u32 tx2_invert = GL9755_DT_UNSET;
++	u32 rx_delay = GL9755_DT_UNSET;
++	u32 tx1_delay = GL9755_DT_UNSET;
++	u32 tx1_invert = GL9755_DT_UNSET;
++	u32 rx_invert = GL9755_DT_UNSET;
++	u32 val;
++
++	if (!t->has_delays)
++		return;
++
++	if (timing == MMC_TIMING_UHS_SDR104) {
++		tx2_delay = t->tx2_delay_uhs != GL9755_DT_UNSET ?
++			    t->tx2_delay_uhs : t->tx2_delay;
++		tx2_invert = t->tx2_invert;
++		rx_delay = t->rx_delay;
++		tx1_delay = t->tx1_delay;
++		tx1_invert = t->tx1_invert;
++		rx_invert = t->rx_invert;
++	} else {
++		if (t->tx2_delay != GL9755_DT_UNSET ||
++		    t->tx2_delay_uhs != GL9755_DT_UNSET)
++			tx2_delay = t->dflt_tx2_delay;
++		if (t->tx2_invert != GL9755_DT_UNSET)
++			tx2_invert = t->dflt_tx2_invert;
++		if (t->rx_delay != GL9755_DT_UNSET)
++			rx_delay = t->dflt_rx_delay;
++		if (t->tx1_delay != GL9755_DT_UNSET)
++			tx1_delay = t->dflt_tx1_delay;
++		if (t->tx1_invert != GL9755_DT_UNSET)
++			tx1_invert = t->dflt_tx1_invert;
++		if (t->rx_invert != GL9755_DT_UNSET)
++			rx_invert = t->dflt_rx_invert;
++	}
 +
 +	gl9755_wt_on(pdev);
 +
-+	if (tx2_delay != GL9755_DT_UNSET || t->tx2_invert != GL9755_DT_UNSET) {
++	if (tx2_delay != GL9755_DT_UNSET || tx2_invert != GL9755_DT_UNSET) {
 +		pci_read_config_dword(pdev, PCI_GLI_9755_PLL, &val);
 +		if (val != U32_MAX) {
 +			if (tx2_delay != GL9755_DT_UNSET) {
@@ -614,37 +709,37 @@ index f45ef963a8..17743101e0 100644
 +				val |= FIELD_PREP(PCI_GLI_9755_PLL_TX2_DLY,
 +						  tx2_delay);
 +			}
-+			if (t->tx2_invert != GL9755_DT_UNSET) {
++			if (tx2_invert != GL9755_DT_UNSET) {
 +				val &= ~PCI_GLI_9755_PLL_TX2_INV;
 +				val |= FIELD_PREP(PCI_GLI_9755_PLL_TX2_INV,
-+						  t->tx2_invert);
++						  tx2_invert);
 +			}
 +			pci_write_config_dword(pdev, PCI_GLI_9755_PLL, val);
 +		}
 +	}
 +
-+	if (t->rx_delay != GL9755_DT_UNSET)
-+		gl9755_set_rx_delay(host, t->rx_delay);
++	if (rx_delay != GL9755_DT_UNSET)
++		gl9755_set_rx_delay(host, rx_delay);
 +
-+	if (t->tx1_delay != GL9755_DT_UNSET ||
-+	    t->tx1_invert != GL9755_DT_UNSET ||
-+	    t->rx_invert != GL9755_DT_UNSET) {
++	if (tx1_delay != GL9755_DT_UNSET ||
++	    tx1_invert != GL9755_DT_UNSET ||
++	    rx_invert != GL9755_DT_UNSET) {
 +		pci_read_config_dword(pdev, PCI_GLI_9755_MISC, &val);
 +		if (val != U32_MAX) {
-+			if (t->tx1_delay != GL9755_DT_UNSET) {
++			if (tx1_delay != GL9755_DT_UNSET) {
 +				val &= ~PCI_GLI_9755_MISC_TX1_DLY;
 +				val |= FIELD_PREP(PCI_GLI_9755_MISC_TX1_DLY,
-+						  t->tx1_delay);
++						  tx1_delay);
 +			}
-+			if (t->tx1_invert != GL9755_DT_UNSET) {
++			if (tx1_invert != GL9755_DT_UNSET) {
 +				val &= ~PCI_GLI_9755_MISC_TX1_INV;
 +				val |= FIELD_PREP(PCI_GLI_9755_MISC_TX1_INV,
-+						  t->tx1_invert);
++						  tx1_invert);
 +			}
-+			if (t->rx_invert != GL9755_DT_UNSET) {
++			if (rx_invert != GL9755_DT_UNSET) {
 +				val &= ~PCI_GLI_9755_MISC_RX_INV;
 +				val |= FIELD_PREP(PCI_GLI_9755_MISC_RX_INV,
-+						  t->rx_invert);
++						  rx_invert);
 +			}
 +			pci_write_config_dword(pdev, PCI_GLI_9755_MISC, val);
 +		}
@@ -713,8 +808,29 @@ index f45ef963a8..17743101e0 100644
 +
  static bool gl9755_at_ssc_clock(struct sdhci_host *host)
  {
- 	return host->mmc->actual_clock == GL9755_SDR104_SSC_CLOCK;
-@@ -852,7 +1233,20 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
+-	return host->mmc->actual_clock == GL9755_SDR104_SSC_CLOCK;
++	return gl9755_priv(host)->ssc_active;
+ }
+ 
+ static void gl9755_drop_ssc_clock(struct sdhci_host *host, const char *why)
+@@ -834,7 +1291,7 @@ static void gl9755_drop_ssc_clock(struct sdhci_host *host, const char *why)
+ 		return;
+ 
+ 	gl9755->sdr104_no_ssc = true;
+-	pr_warn("%s: %s at 205 MHz SSC, running SDR104 at 200 MHz without SSC\n",
++	pr_warn("%s: %s with SSC enabled, running SDR104 at 200 MHz without SSC\n",
+ 		mmc_hostname(host->mmc), why);
+ }
+ 
+@@ -848,6 +1305,7 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
+ 
+ 	pdev = slot->chip->pdev;
+ 	host->mmc->actual_clock = 0;
++	gl9755->ssc_active = false;
+ 
+ 	gl9755_disable_ssc_pll(pdev);
+ 	sdhci_writew(host, 0, SDHCI_CLOCK_CONTROL);
+@@ -856,11 +1314,27 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
  		return;
  
  	clk = sdhci_calc_clk(host, clock, &host->mmc->actual_clock);
@@ -732,20 +848,41 @@ index f45ef963a8..17743101e0 100644
 +			enable = false;
 +
 +		gl9755_apply_dt_ssc(pdev, &gl9755->tuning, enable);
++		gl9755->ssc_active = enable &&
++				     ios->timing == MMC_TIMING_UHS_SDR104;
 +	} else if (clock == 200000000 && ios->timing == MMC_TIMING_UHS_SDR104) {
  		/* Without the PLL setup the base clock gives 200 MHz flat */
  		if (!gl9755->sdr104_no_ssc) {
  			host->mmc->actual_clock = GL9755_SDR104_SSC_CLOCK;
-@@ -872,6 +1266,8 @@ static int gl9755_execute_tuning(struct mmc_host *mmc, u32 opcode)
+ 			gl9755_set_ssc_pll_205mhz(pdev);
++			gl9755->ssc_active = true;
+ 		}
+ 	} else if (clock == 100000000) {
+ 		gl9755_set_ssc_pll_100mhz(pdev);
+@@ -876,7 +1350,9 @@ static int gl9755_execute_tuning(struct mmc_host *mmc, u32 opcode)
  	struct sdhci_host *host = mmc_priv(mmc);
  	int err;
  
+-	/* Move off 205 MHz SSC before tuning if transfer errors asked for it */
 +	gl9755_prepare_tuning(host);
 +
- 	/* Move off 205 MHz SSC before tuning if transfer errors asked for it */
++	/* Move off SSC before tuning if transfer errors asked for it */
  	if (gl9755_at_ssc_clock(host) && gl9755_priv(host)->sdr104_no_ssc)
  		sdhci_gl9755_set_clock(host, host->clock);
-@@ -971,6 +1367,15 @@ static void gl9755_vendor_init(struct sdhci_host *host)
+ 
+@@ -885,9 +1361,9 @@ static int gl9755_execute_tuning(struct mmc_host *mmc, u32 opcode)
+ 		return err;
+ 
+ 	/*
+-	 * Tuning failed at 205 MHz SSC (no sampling point, or the card did not
++	 * Tuning failed with SSC active (no sampling point, or the card did not
+ 	 * answer the tuning command) and sdhci fell back to a fixed sampling
+-	 * clock, which such a card cannot work with: try 200 MHz.
++	 * clock, which such a card cannot work with: retry at 200 MHz flat.
+ 	 */
+ 	gl9755_drop_ssc_clock(host, "tuning failed");
+ 	sdhci_gl9755_set_clock(host, host->clock);
+@@ -975,6 +1451,15 @@ static void gl9755_vendor_init(struct sdhci_host *host)
  {
  	struct sdhci_pci_slot *slot = sdhci_priv(host);
  	struct pci_dev *pdev = slot->chip->pdev;
@@ -761,7 +898,7 @@ index f45ef963a8..17743101e0 100644
  	u32 serdes;
  	u32 pllssc;
  	u32 uhs2_pll;
-@@ -993,6 +1398,11 @@ static void gl9755_vendor_init(struct sdhci_host *host)
+@@ -997,6 +1482,11 @@ static void gl9755_vendor_init(struct sdhci_host *host)
  	serdes &= ~PCI_GLI_9755_UHS2_SERDES_ZC2;
  	serdes |= FIELD_PREP(PCI_GLI_9755_UHS2_SERDES_ZC2,
  			     GLI_9755_UHS2_SERDES_ZC2_DEFAULT);
@@ -773,7 +910,7 @@ index f45ef963a8..17743101e0 100644
  	pci_write_config_dword(pdev, PCI_GLI_9755_SerDes, serdes);
  
  	pci_read_config_dword(pdev, PCI_GLI_9755_UHS2_PLL, &uhs2_pll);
-@@ -1008,21 +1418,32 @@ static void gl9755_vendor_init(struct sdhci_host *host)
+@@ -1012,21 +1502,36 @@ static void gl9755_vendor_init(struct sdhci_host *host)
  	pci_write_config_dword(pdev, PCI_GLI_9755_UHS2_PLL, uhs2_pll);
  
  	pci_read_config_dword(pdev, PCI_GLI_9755_PLLSSC, &pllssc);
@@ -806,6 +943,10 @@ index f45ef963a8..17743101e0 100644
 +		bool enable = t->ssc_enable != GL9755_DT_UNSET ?
 +			      !!t->ssc_enable : gl9755_ssc_enable(pdev);
 +
++		if (host->mmc->ios.timing == MMC_TIMING_UHS_SDR104 &&
++		    gl9755_priv(host)->sdr104_no_ssc)
++			enable = false;
++
 +		gl9755_apply_dt_ssc(pdev, t, enable);
 +	}
 +
@@ -814,7 +955,7 @@ index f45ef963a8..17743101e0 100644
  }
  
  static void sdhci_gli_pre_detect_init(struct sdhci_host *host)
-@@ -1031,6 +1452,26 @@ static void sdhci_gli_pre_detect_init(struct sdhci_host *host)
+@@ -1035,6 +1540,26 @@ static void sdhci_gli_pre_detect_init(struct sdhci_host *host)
  	sdhci_writeb(host, 0xA7, SDHCI_UHS2_TIMER_CTRL);
  }
  
@@ -841,7 +982,7 @@ index f45ef963a8..17743101e0 100644
  static void sdhci_gli_overcurrent_event_enable(struct sdhci_host *host, bool enable)
  {
  	u32 mask;
-@@ -1056,6 +1497,8 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
+@@ -1082,6 +1607,8 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
  			     unsigned short vdd)
  {
  	struct gl9755_host *gl9755 = gl9755_priv(host);
@@ -850,7 +991,7 @@ index f45ef963a8..17743101e0 100644
  	u8 pwr = 0;
  
  	/*
-@@ -1072,7 +1515,8 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
+@@ -1098,7 +1625,8 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
  		pwr = sdhci_get_vdd_value(vdd);
  		if (!pwr)
  			WARN(1, "%s: Invalid vdd %#x\n", mmc_hostname(host->mmc), vdd);
@@ -860,7 +1001,7 @@ index f45ef963a8..17743101e0 100644
  	}
  
  	if (host->pwr == pwr)
-@@ -1083,18 +1527,32 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
+@@ -1109,6 +1637,13 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
  	if (pwr == 0) {
  		sdhci_gli_overcurrent_event_enable(host, false);
  		sdhci_writeb(host, 0, SDHCI_POWER_CONTROL);
@@ -871,7 +1012,10 @@ index f45ef963a8..17743101e0 100644
 +		 */
 +		if (prev_pwr & SDHCI_VDD2_POWER_180)
 +			msleep(150);
+ 		gl9755_rpm_bus_off(host);
  	} else {
+ 		/*
+@@ -1120,14 +1655,21 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
  		sdhci_gli_overcurrent_event_enable(host, false);
  		sdhci_writeb(host, 0, SDHCI_POWER_CONTROL);
  
@@ -900,7 +1044,7 @@ index f45ef963a8..17743101e0 100644
  		sdhci_gli_overcurrent_event_enable(host, true);
  	}
  }
-@@ -1157,8 +1615,34 @@ static void sdhci_gli_uhs2_reset_sd_tran(struct sdhci_host *host)
+@@ -1190,8 +1732,34 @@ static void sdhci_gli_uhs2_reset_sd_tran(struct sdhci_host *host)
  	}
  }
  
@@ -935,8 +1079,14 @@ index f45ef963a8..17743101e0 100644
  	/* need internal clock */
  	if (mask & SDHCI_RESET_ALL)
  		sdhci_gli_enable_internal_clock(host);
-@@ -1173,6 +1657,14 @@ static void sdhci_gl9755_reset(struct sdhci_host *host, u8 mask)
+@@ -1204,11 +1772,20 @@ static void sdhci_gl9755_reset(struct sdhci_host *host, u8 mask)
+ 
+ 	if (mask & SDHCI_RESET_ALL) {
  		host->clock = 0;
++		gl9755_priv(host)->ssc_active = false;
+ 		/* Reset-all turns off SD bus power. */
+ 		gl9755_rpm_bus_off(host);
+ 	}
  
  	sdhci_gli_wait_software_reset_done(host, mask);
 +
@@ -950,15 +1100,21 @@ index f45ef963a8..17743101e0 100644
  }
  
  static inline void gl9767_vhs_read(struct pci_dev *pdev)
-@@ -1723,6 +2215,7 @@ static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
- {
+@@ -1760,11 +2337,13 @@ static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
+ 	struct pci_dev *pdev = slot->chip->pdev;
  	struct sdhci_host *host = slot->host;
  
 +	gl9755_parse_dt(slot);
  	gl9755_hw_setting(slot);
  	gli_pcie_enable_msi(slot);
  	slot->host->mmc->caps2 |= MMC_CAP2_NO_SDIO;
-@@ -1772,6 +2265,28 @@ static void sdhci_gli_voltage_switch(struct sdhci_host *host)
+ 	host->mmc_host_ops.execute_tuning = gl9755_execute_tuning;
+ 	sdhci_enable_v4_mode(host);
++	gl9755_save_delay_defaults(host);
+ 	gl9755_vendor_init(host);
+ 
+ 	/*
+@@ -1827,6 +2406,28 @@ static void sdhci_gli_voltage_switch(struct sdhci_host *host)
  	usleep_range(100000, 110000);
  }
  
@@ -987,7 +1143,7 @@ index f45ef963a8..17743101e0 100644
  static void sdhci_gl9767_voltage_switch(struct sdhci_host *host)
  {
  	/*
-@@ -2219,12 +2734,12 @@ static const struct sdhci_ops sdhci_gl9755_ops = {
+@@ -2349,12 +2950,12 @@ static const struct sdhci_ops sdhci_gl9755_ops = {
  	.enable_dma		= sdhci_pci_enable_dma,
  	.set_bus_width		= sdhci_set_bus_width,
  	.reset			= sdhci_gl9755_reset,

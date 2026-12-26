@@ -47,7 +47,6 @@ MemoryPopup 1.0 MemoryPopup.qml
 NetworkPopup 1.0 NetworkPopup.qml
 LayoutPopup 1.0 LayoutPopup.qml
 WindowPopup 1.0 WindowPopup.qml
-MiniMeter 1.0 MiniMeter.qml
 Notch 1.0 Notch.qml
 PodRing 1.0 PodRing.qml
 SystemPopup 1.0 SystemPopup.qml
@@ -63,3 +62,13 @@ NavItem 1.0 NavItem.qml
 Scrubber 1.0 Scrubber.qml
 MediaCard 1.0 MediaCard.qml
 IconButton 1.0 IconButton.qml
+WindowCard 1.0 WindowCard.qml
+Overview 1.0 Overview.qml
+Swipeable 1.0 Swipeable.qml
+NotificationGroup 1.0 NotificationGroup.qml
+WifiPrompt 1.0 WifiPrompt.qml
+LyricIsland 1.0 LyricIsland.qml
+NotchMedia 1.0 NotchMedia.qml
+DockEdge 1.0 DockEdge.qml
+Dock 1.0 Dock.qml
+ShotThumb 1.0 ShotThumb.qml

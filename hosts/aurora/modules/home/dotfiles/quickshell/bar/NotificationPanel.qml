@@ -6,7 +6,7 @@ import qs.services
 BarPopup {
     visible: Launcher.notifOpen
     panelWidth: 400
-    anchorX: Launcher.notifAnchorX
+    anchorX: Launcher.notifAnchorX > 0 ? Launcher.notifAnchorX : -1
     onDismissed: Launcher.notifOpen = false
 
     Row {
@@ -50,13 +50,8 @@ BarPopup {
             id: list
             width: parent.width; spacing: 6
             Repeater {
-                model: Notifs.history.slice().reverse()
-                NotificationCard {
-                    required property var modelData
-                    n: modelData; width: list.width
-                    onClicked: Notifs.activate(n)
-                    onClosed: Notifs.dismiss(n)
-                }
+                model: Notifs.groups
+                NotificationGroup { required property var modelData; group: modelData; width: list.width }
             }
         }
     }

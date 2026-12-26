@@ -22,7 +22,7 @@ BarPopup {
         visible: menu.stack.length > 0
         width: parent.width; implicitHeight: 28; padding: 8
         onClicked: menu.stack = menu.stack.slice(0, -1)
-        BarText { text: "󰅁  Back"; color: Theme.fgDim }
+        BarText { text: "󰅁  Back"; color: Theme.fgDim }
     }
 
     Repeater {

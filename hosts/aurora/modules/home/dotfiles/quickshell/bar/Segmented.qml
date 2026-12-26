@@ -10,14 +10,14 @@ Rectangle {
     readonly property int index: options.findIndex(o => o.value === current)
     readonly property real cell: options.length > 0 ? (width - 6) / options.length : 0
     width: parent.width; height: 32
-    radius: Theme.r(height / 2)
+    radius: height / 2
     color: Theme.ink(0x12)
 
     Rectangle {
         visible: seg.index >= 0
         x: 3 + Math.max(0, seg.index) * seg.cell; y: 3
         width: seg.cell; height: seg.height - 6
-        radius: Theme.r(height / 2)
+        radius: height / 2
         color: Theme.accent
         Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
     }

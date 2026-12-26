@@ -9,6 +9,8 @@ Singleton {
     id: root
     readonly property string shotDir: Quickshell.env("HOME") + "/Pictures/Screenshots"
     readonly property string recDir: Quickshell.env("HOME") + "/Videos/Recordings"
+    property string thumb: ""                 // floating preview of the last shot
+    IpcHandler { target: "shot"; function thumb(file: string): void { root.thumb = ""; root.thumb = file; root.refresh() } }
     property var recent: []                   // last screenshots, newest first
     property bool recording: rec.running
     property bool selecting: sel.running       // region picker open, not recording yet

@@ -7,23 +7,35 @@ import Quickshell.Io
 import Quickshell.Services.Mpris
 import Quickshell.Services.Pipewire
 import Quickshell.Wayland
+import Quickshell.Widgets
 import qs
 import qs.services
 
-// A Boring-Notch-style panel that sits in the camera housing. Collapsed it
-// covers the cutout exactly; hovering or clicking opens paged media, system,
-// weather, calendar and quick controls below the physical notch.
+// A Boring-Notch / Dynamic Island panel. On the built-in notched screen (eDP-1)
+// it sits flush in the camera housing; on screens without a notch it floats as
+// a centered Dynamic Island pill in the bar. Clicking opens paged controls,
+// media, system stats, weather and calendar.
 PanelWindow {
     id: win
-    visible: Theme.notchWidth > 0
+    readonly property bool physicalNotch: screen !== null && screen.name === "eDP-1" && Theme.notchWidth > 0
+    readonly property bool isHudTarget: Launcher.focusedScreen
+        ? screen === Launcher.focusedScreen
+        : (Quickshell.screens.length > 0 && screen === Quickshell.screens[0])
+    visible: true
     anchors { top: true }
-    readonly property bool liveMedia: Media.player !== null && Media.playing
-    readonly property bool airPodsWings: !liveMedia && AirPods.connected
-    readonly property int wingWidth: liveMedia ? 44 : (airPodsWings ? 48 : 0)
-    implicitWidth: Math.max(1, Theme.notchWidth + wingWidth * 2)
-    implicitHeight: Theme.notchHeight
-    onImplicitWidthChanged: Launcher.notchSpan = implicitWidth
-    Component.onCompleted: Launcher.notchSpan = implicitWidth
+    margins.top: physicalNotch ? 0 : 4
+    readonly property var activity: Activity.current
+    readonly property bool liveMedia: activity === null && Media.player !== null && Media.playing
+    readonly property bool airPodsWings: activity === null && !liveMedia && AirPods.connected
+    readonly property int wingWidth: activity !== null ? 62 : liveMedia ? 44 : (airPodsWings ? 48 : 0)
+    readonly property int islandHeight: physicalNotch ? Theme.notchHeight : Math.max(28, Theme.barHeight - 8)
+    readonly property int collapsedWidth: physicalNotch
+        ? Math.max(1, Theme.notchWidth + wingWidth * 2)
+        : (activity !== null ? 196 : liveMedia ? 256 : (airPodsWings ? 208 : 132))
+    implicitWidth: collapsedWidth
+    implicitHeight: islandHeight
+    onImplicitWidthChanged: Launcher.setNotchSpan(win.screen, implicitWidth)
+    Component.onCompleted: Launcher.setNotchSpan(win.screen, implicitWidth)
     exclusionMode: ExclusionMode.Ignore
     color: "transparent"
     WlrLayershell.layer: WlrLayer.Overlay
@@ -97,7 +109,7 @@ PanelWindow {
     Connections {
         target: AirPods
         function onHudSeqChanged() {
-            if (win.expanded || Lock.locked || Idle.screensOff) return
+            if (!win.isHudTarget || win.expanded || Lock.locked || Idle.screensOff) return
             win.showAirPodsHud(AirPods.hudEvent)
         }
     }
@@ -111,7 +123,10 @@ PanelWindow {
         }
         if (!win.syncing) {
             win.syncing = true
-            if (expanded) Launcher.closeOthersForNotch()
+            if (expanded) {
+                Launcher.closeOthersForNotch()
+                Launcher.notchScreen = win.screen
+            }
             Launcher.notchOpen = expanded
             if (expanded) Launcher.notchPage = win.page
             win.syncing = false
@@ -125,30 +140,38 @@ PanelWindow {
         if (win.expanded && !win.syncing) Launcher.notchPage = win.page
     }
 
-    IpcHandler {
-        target: "notch"
-        function openAt(page: int): void {
-            win.page = Math.max(0, Math.min(win.pageNames.length - 1, page))
-            win.expanded = true
-        }
-        function closeNow(): void { win.dismiss() }
-        function toggle(): void { win.toggle() }
-        function go(page: int): void { win.setPage(page) }
-        function airpodsHud(mode: string): void {
-            win.showAirPodsHud(mode)
-        }
-    }
-
     Connections {
         target: Launcher
         function onNotchOpenChanged() {
             if (win.syncing) return
-            if (Launcher.notchOpen) {
+            const mine = Launcher.notchOpen && (Launcher.notchScreen === win.screen || (Launcher.notchScreen === null && win.isHudTarget))
+            if (mine) {
                 win.page = Launcher.notchPage
                 win.expanded = true
             } else if (win.expanded) {
-                win.dismiss()
+                win.syncing = true
+                win.expanded = false
+                win.syncing = false
             }
+        }
+        function onNotchScreenChanged() {
+            if (win.syncing) return
+            if (Launcher.notchOpen && Launcher.notchScreen !== win.screen && win.expanded) {
+                win.syncing = true
+                win.expanded = false
+                win.syncing = false
+            } else if (Launcher.notchOpen && Launcher.notchScreen === win.screen && !win.expanded) {
+                win.page = Launcher.notchPage
+                win.expanded = true
+            }
+        }
+        function onNotchPageChanged() {
+            if (win.expanded && !win.syncing && win.page !== Launcher.notchPage)
+                win.page = Launcher.notchPage
+        }
+        function onAirPodsHudRequested(mode) {
+            if (win.isHudTarget && !win.expanded && !Lock.locked && !Idle.screensOff)
+                win.showAirPodsHud(mode)
         }
     }
 
@@ -157,7 +180,7 @@ PanelWindow {
         default property alias content: col.data
         width: parent ? parent.width : 0
         height: col.implicitHeight + 24
-        radius: Theme.r(16)
+        radius: 16
         color: Theme.ink(0x14)
         Column { id: col; x: 12; y: 12; width: card.width - 24; spacing: 6 }
     }
@@ -169,29 +192,6 @@ PanelWindow {
         font.bold: true
     }
 
-    component MediaButton: Rectangle {
-        id: mb
-        property string glyph
-        property int glyphSize: 18
-        property bool dim: false
-        property bool active: false
-        signal clicked
-        width: size; height: size
-        property int size: 34
-        radius: Theme.r(7)
-        color: mbMouse.containsMouse ? Theme.bg3 : "transparent"
-        opacity: dim ? 0.35 : 1
-        Text {
-            anchors.fill: parent
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-            text: mb.glyph
-            color: mb.active ? Theme.accent : Theme.fg
-            font.family: Theme.font; font.pointSize: mb.glyphSize
-        }
-        MouseArea { id: mbMouse; anchors.fill: parent; hoverEnabled: true; onClicked: mb.clicked() }
-    }
-
     component StatCard: Rectangle {
         id: card
         property string glyph
@@ -201,7 +201,7 @@ PanelWindow {
         property string sub2: ""
         property color tint: Theme.accent
         default property alias graph: slot.data
-        radius: Theme.r(16); color: Theme.ink(0x14)
+        radius: 16; color: Theme.ink(0x14)
         Column {
             x: 10; y: 10; width: card.width - 20; spacing: 2
             Row { spacing: 6
@@ -219,25 +219,76 @@ PanelWindow {
         id: collapsedPill
         anchors.fill: parent
         color: "#000000"
-        topLeftRadius: 0; topRightRadius: 0
-        bottomLeftRadius: Theme.notchRadius
-        bottomRightRadius: Theme.notchRadius
+        topLeftRadius: win.physicalNotch ? 0 : height / 2
+        topRightRadius: win.physicalNotch ? 0 : height / 2
+        bottomLeftRadius: win.physicalNotch ? Theme.notchRadius : height / 2
+        bottomRightRadius: win.physicalNotch ? Theme.notchRadius : height / 2
+        border.width: win.physicalNotch ? 0 : 1
+        border.color: pillHover.hovered ? "#38ffffff" : "#1cffffff"
+        Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: 140 } }
 
-        // Left Boring-Notch wing: mini album artwork while music plays
+        HoverHandler { id: pillHover }
+
+        // Dynamic Island idle handle (non-notch screens only)
         Rectangle {
-            visible: win.liveMedia
-            x: 10
+            visible: !win.physicalNotch && win.activity === null && !win.liveMedia && !win.airPodsWings
+            anchors.centerIn: parent
+            width: pillHover.hovered ? 42 : 34
+            height: 4
+            radius: 2
+            color: pillHover.hovered ? "#66ffffff" : "#2effffff"
+            Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+            Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: 140 } }
+        }
+
+        // Live activity: icon on the left, label in center (Dynamic Island), value on the right
+        Text {
+            visible: win.activity !== null
+            x: win.physicalNotch ? 16 : 13; anchors.verticalCenter: parent.verticalCenter
+            text: win.activity?.glyph ?? ""; color: win.activity?.tint ?? Theme.fg
+            font.family: Theme.iconFont; font.pointSize: 14
+        }
+        Text {
+            visible: !win.physicalNotch && win.activity !== null
+            anchors.left: parent.left; anchors.leftMargin: 36
+            anchors.right: parent.right; anchors.rightMargin: 60
             anchors.verticalCenter: parent.verticalCenter
-            width: 26; height: 26
-            radius: Theme.r(6)
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
+            text: {
+                const id = win.activity?.id ?? ""
+                if (id === "rec") return "Recording"
+                if (id === "timer") return "Timer"
+                if (id === "focus") return "Focus"
+                if (id === "sleep") return "Sleep"
+                return ""
+            }
+            color: "#c8ffffff"
+            font.family: Theme.font; font.pointSize: Theme.smallSize - 1; font.weight: Font.Medium
+        }
+        Text {
+            visible: win.activity !== null
+            anchors.right: parent.right; anchors.rightMargin: 13; anchors.verticalCenter: parent.verticalCenter
+            text: win.activity?.text ?? ""; color: win.activity?.tint ?? Theme.fg
+            font.family: Theme.font; font.bold: true; font.pointSize: Theme.smallSize; font.features: { "tnum": 1 }
+        }
+
+        // Left wing: mini album artwork while music plays (true rounded clip)
+        ClippingRectangle {
+            visible: win.liveMedia
+            x: win.physicalNotch ? 10 : 6
+            anchors.verticalCenter: parent.verticalCenter
+            width: win.physicalNotch ? 26 : 24
+            height: win.physicalNotch ? 26 : 24
+            radius: win.physicalNotch ? 7 : 12
             color: Theme.bg3
-            clip: true
             Image {
                 anchors.fill: parent
                 source: Media.artUrl
                 fillMode: Image.PreserveAspectCrop
                 smooth: true
-                sourceSize: Qt.size(56, 56)
+                mipmap: true
+                sourceSize: Qt.size(64, 64)
             }
             Text {
                 visible: Media.artUrl === ""
@@ -245,43 +296,32 @@ PanelWindow {
                 text: "󰝚"
                 color: Theme.accent
                 font.family: Theme.font
-                font.pointSize: 13
+                font.pointSize: 12
             }
         }
 
-        // Right Boring-Notch wing: real audio-synced equalizer bars (cava) while music plays
+        // Dynamic Island center track title (non-notch screens only)
+        Text {
+            visible: !win.physicalNotch && win.liveMedia
+            anchors.left: parent.left; anchors.leftMargin: 38
+            anchors.right: parent.right; anchors.rightMargin: 44
+            anchors.verticalCenter: parent.verticalCenter
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
+            text: Media.title || Media.artist || "Playing"
+            color: "#e6ffffff"
+            font.family: Theme.font; font.pointSize: Theme.smallSize - 1; font.weight: Font.Medium
+        }
+
+        // Right wing: real audio-synced equalizer bars (shared cava in Media.qml) while music plays
         Row {
             id: eqRow
             visible: win.liveMedia && Media.visualizer
             anchors.right: parent.right
-            anchors.rightMargin: 11
+            anchors.rightMargin: win.physicalNotch ? 11 : 13
             anchors.verticalCenter: parent.verticalCenter
-            height: 20
+            height: win.physicalNotch ? 20 : 16
             spacing: 2
-            property var levels: [18, 18, 18, 18, 18]
-            property string _lastLine: ""
-
-            Process {
-                id: notchCava
-                running: Media.visualizer && win.liveMedia && !win.expanded && !Lock.locked && !Idle.screensOff
-                command: ["cava", "-p", Quickshell.shellDir + "/scripts/cava-notch.conf"]
-                stdout: SplitParser {
-                    onRead: line => {
-                        if (line === eqRow._lastLine) return
-                        eqRow._lastLine = line
-                        const parts = line.split(";").filter(s => s !== "")
-                        if (parts.length >= 5) {
-                            const next = []
-                            for (let i = 0; i < 5; i++) {
-                                const v = Number(parts[i]) || 0
-                                next.push(Math.max(18, Math.min(100, v)))
-                            }
-                            eqRow.levels = next
-                        }
-                    }
-                }
-                onRunningChanged: if (!running) { eqRow._lastLine = ""; eqRow.levels = [18, 18, 18, 18, 18] }
-            }
 
             Repeater {
                 model: 5
@@ -292,7 +332,7 @@ PanelWindow {
                         anchors.horizontalCenter: parent.horizontalCenter
                         anchors.verticalCenter: parent.verticalCenter
                         width: 3
-                        height: Math.max(4, Math.round(eqRow.height * ((eqRow.levels[index] ?? 18) / 100)))
+                        height: Math.max(4, Math.round(eqRow.height * ((Media.notchEqLevels[index] ?? 18) / 100)))
                         radius: 1.5
                         color: Theme.accent
                     }
@@ -312,25 +352,38 @@ PanelWindow {
         // Left AirPods wing when connected (and no live music wing)
         Item {
             visible: win.airPodsWings
-            x: 10
+            x: win.physicalNotch ? 10 : 8
             anchors.verticalCenter: parent.verticalCenter
-            width: 30; height: 26
+            width: 28; height: 24
             Text {
                 anchors.centerIn: parent
                 text: AirPods.speaking ? "󰍬" : "󱡏"
                 color: AirPods.speaking ? Theme.yellow : win.ancTint(AirPods.state.anc)
                 font.family: Theme.font
-                font.pointSize: 15
+                font.pointSize: 14
             }
+        }
+
+        // Dynamic Island center AirPods label (non-notch screens only)
+        Text {
+            visible: !win.physicalNotch && win.airPodsWings
+            anchors.left: parent.left; anchors.leftMargin: 38
+            anchors.right: parent.right; anchors.rightMargin: 48
+            anchors.verticalCenter: parent.verticalCenter
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
+            text: AirPods.displayName
+            color: "#e6ffffff"
+            font.family: Theme.font; font.pointSize: Theme.smallSize - 1; font.weight: Font.Medium
         }
 
         // Right AirPods wing: lowest bud battery % when connected (and no live music wing)
         Item {
             visible: win.airPodsWings
             anchors.right: parent.right
-            anchors.rightMargin: 8
+            anchors.rightMargin: win.physicalNotch ? 8 : 10
             anchors.verticalCenter: parent.verticalCenter
-            width: 36; height: 26
+            width: 36; height: 24
             Text {
                 anchors.centerIn: parent
                 text: AirPods.level >= 0 ? (AirPods.charging ? "󰂄" : "") + AirPods.level + "%" : "󱡏"
@@ -346,10 +399,12 @@ PanelWindow {
             cursorShape: Qt.PointingHandCursor
             acceptedButtons: Qt.LeftButton
             onClicked: e => {
+                Launcher.pointerScreen = win.screen
+                if (!win.expanded && win.activity !== null && (e.x < 56 || e.x > parent.width - 56) && Activity.activate()) return
                 if (!win.expanded && win.liveMedia && (e.x < 46 || e.x > parent.width - 46)) {
                     win.page = 1   // clicking the music wings opens straight to Media
                     win.open()
-                } else if (!win.expanded && win.airPodsWings && (e.x < 50 || e.x > parent.width - 50)) {
+                } else if (!win.expanded && win.airPodsWings && (e.x < 48 || e.x > parent.width - 48)) {
                     Launcher.toggleMenu("airpods", win.screen ? win.screen.width / 2 : 0)
                 } else {
                     win.toggle()
@@ -367,6 +422,7 @@ PanelWindow {
             id: hudWin
             screen: win.screen
             anchors { top: true }
+            margins.top: win.physicalNotch ? 0 : 4
             readonly property string uiFont: "Noto Sans"
             readonly property bool compactAnc: win.airPodsHudMode === "anc"
             readonly property var srcLeft: AirPods.connected ? AirPods.state.left : AirPods.nearby?.left
@@ -392,9 +448,10 @@ PanelWindow {
                 }
                 return AirPods.modelName + " · Ready to Connect"
             }
-            readonly property int fillet: 14
-            readonly property int targetW: compactAnc ? Math.max(Theme.notchWidth + 68, 248) : (hasPods ? 356 : 336)
-            readonly property int targetH: Theme.notchHeight + (compactAnc ? 40 : (hasPods ? 110 : 62))
+            readonly property int fillet: win.physicalNotch ? 14 : 0
+            readonly property int hudTopPad: win.physicalNotch ? Theme.notchHeight : 14
+            readonly property int targetW: compactAnc ? Math.max(win.physicalNotch ? Theme.notchWidth + 68 : 228, 228) : (hasPods ? 356 : 336)
+            readonly property int targetH: hudTopPad + (compactAnc ? (win.physicalNotch ? 40 : 30) : (hasPods ? 110 : 62))
             implicitWidth: targetW + fillet * 2
             implicitHeight: targetH + 4
             exclusionMode: ExclusionMode.Ignore
@@ -402,8 +459,9 @@ PanelWindow {
             WlrLayershell.layer: WlrLayer.Overlay
             WlrLayershell.namespace: "qs-notch-airpods-hud"
 
-            // Left concave Apple notch fillet (GPU vector)
+            // Left concave Apple notch fillet (physical notch only)
             Shape {
+                visible: win.physicalNotch
                 anchors.right: hudCard.left
                 anchors.top: hudCard.top
                 width: hudWin.fillet; height: hudWin.fillet
@@ -418,8 +476,9 @@ PanelWindow {
                 }
             }
 
-            // Right concave Apple notch fillet (GPU vector)
+            // Right concave Apple notch fillet (physical notch only)
             Shape {
+                visible: win.physicalNotch
                 anchors.left: hudCard.right
                 anchors.top: hudCard.top
                 width: hudWin.fillet; height: hudWin.fillet
@@ -440,13 +499,16 @@ PanelWindow {
                 anchors.horizontalCenter: parent.horizontalCenter
                 property bool mounted: false
                 readonly property bool openNow: mounted && win.airPodsHudOpen
-                width: openNow ? hudWin.targetW : Math.max(Theme.notchWidth, 160)
-                height: openNow ? hudWin.targetH : Theme.notchHeight
+                width: openNow ? hudWin.targetW : Math.max(win.collapsedWidth, win.physicalNotch ? Theme.notchWidth : 132)
+                height: openNow ? hudWin.targetH : win.islandHeight
                 clip: true
                 color: "#000000"
-                topLeftRadius: 0; topRightRadius: 0
-                bottomLeftRadius: openNow ? (hudWin.compactAnc ? 20 : 24) : Theme.notchRadius
-                bottomRightRadius: openNow ? (hudWin.compactAnc ? 20 : 24) : Theme.notchRadius
+                border.width: win.physicalNotch ? 0 : 1
+                border.color: "#22ffffff"
+                topLeftRadius: win.physicalNotch ? 0 : (openNow ? (hudWin.compactAnc ? 20 : 28) : win.islandHeight / 2)
+                topRightRadius: topLeftRadius
+                bottomLeftRadius: openNow ? (hudWin.compactAnc ? 20 : 28) : (win.physicalNotch ? Theme.notchRadius : win.islandHeight / 2)
+                bottomRightRadius: bottomLeftRadius
 
                 Component.onCompleted: mounted = true
                 Behavior on width {
@@ -480,7 +542,8 @@ PanelWindow {
                     opacity: hudCard.openNow ? 1 : 0
                     Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 150 } }
                     anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.bottom: parent.bottom
+                    anchors.verticalCenter: win.physicalNotch ? undefined : parent.verticalCenter
+                    anchors.bottom: win.physicalNotch ? parent.bottom : undefined
                     anchors.bottomMargin: 11
                     spacing: 8
                     Text {
@@ -502,7 +565,7 @@ PanelWindow {
                     visible: !hudWin.compactAnc
                     opacity: hudCard.openNow ? 1 : 0
                     Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 160 } }
-                    x: 16; y: Theme.notchHeight + 6
+                    x: 16; y: win.physicalNotch ? Theme.notchHeight + 6 : 16
                     width: parent.width - 32
                     spacing: 10
 
@@ -718,24 +781,30 @@ PanelWindow {
                 Rectangle {
                     id: panel
                     anchors.top: parent.top
+                    anchors.topMargin: win.physicalNotch ? 0 : 4
                     anchors.horizontalCenter: parent.horizontalCenter
-                    // grows out of the cutout; the content keeps its final size
+                    // grows out of the cutout or Dynamic Island; content keeps its final size
+                    readonly property real topPad: win.physicalNotch ? Theme.notchHeight + 8 : 16
                     readonly property real fullWidth: Math.min(980, parent.width - 16)
-                    readonly property real fullHeight: body.implicitHeight + Theme.notchHeight + 24
+                    readonly property real fullHeight: body.implicitHeight + topPad + 16
                     width: win.implicitWidth + (fullWidth - win.implicitWidth) * reveal.value
-                    height: Theme.notchHeight + (fullHeight - Theme.notchHeight) * reveal.value
+                    height: win.islandHeight + (fullHeight - win.islandHeight) * reveal.value
                     clip: reveal.value < 1
                     color: "#000000"
-                    topLeftRadius: 0; topRightRadius: 0
-                    bottomLeftRadius: 30; bottomRightRadius: 30
+                    border.width: win.physicalNotch ? 0 : 1
+                    border.color: "#20ffffff"
+                    topLeftRadius: win.physicalNotch ? 0 : (win.islandHeight / 2 + (30 - win.islandHeight / 2) * reveal.value)
+                    topRightRadius: topLeftRadius
+                    bottomLeftRadius: win.physicalNotch ? 30 : (win.islandHeight / 2 + (30 - win.islandHeight / 2) * reveal.value)
+                    bottomRightRadius: bottomLeftRadius
 
                     // Swallow clicks on the panel background so they don't dismiss
                     MouseArea { anchors.fill: parent }
 
-                    // Click the top notch strip to close
+                    // Click the top notch/island strip to close
                     MouseArea {
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                        height: Theme.notchHeight
+                        height: win.physicalNotch ? Theme.notchHeight : 16
                         cursorShape: Qt.PointingHandCursor
                         acceptedButtons: Qt.LeftButton
                         onClicked: win.dismiss()
@@ -744,7 +813,7 @@ PanelWindow {
                     Column {
                         id: body
                         x: (panel.width - panel.fullWidth) / 2 + 18
-                        y: Theme.notchHeight + 8
+                        y: panel.topPad
                         width: panel.fullWidth - 36
                         opacity: reveal.value
                         spacing: 8
@@ -782,111 +851,7 @@ PanelWindow {
             // ================= media =================
             Item {
                 width: pager.width; height: pager.height
-                Column {
-                    visible: win.player === null
-                    anchors.centerIn: parent; spacing: 6
-                    Text { anchors.horizontalCenter: parent.horizontalCenter; text: "󰝛"; color: Theme.ink(0x55); font.family: Theme.font; font.pointSize: 40 }
-                    Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Nothing playing"; color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.fontSize + 2 }
-                    Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Start something in a player and it shows up here"; color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize }
-                }
-                Row {
-                    id: mediaRow
-                    visible: win.player !== null
-                    anchors.centerIn: parent
-                    width: 900; height: parent.height; spacing: 32
-
-                    Rectangle {
-                        width: 300; height: 300; radius: Theme.r(12); color: Theme.bg3; clip: true
-                        anchors.verticalCenter: parent.verticalCenter
-                        Image {
-                            anchors.fill: parent; source: Media.artUrl; fillMode: Image.PreserveAspectCrop
-                            asynchronous: true; smooth: true; mipmap: true; sourceSize: Qt.size(600, 600)
-                        }
-                        Text { visible: Media.artUrl === ""; anchors.centerIn: parent; text: "󰝚"; color: Theme.fgDim; font.family: Theme.font; font.pointSize: 60 }
-                    }
-
-                    Item {
-                        width: 568; height: parent.height
-
-                        // title block, centered
-                        Column {
-                            anchors.top: parent.top; anchors.topMargin: 8
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            width: parent.width; spacing: 3
-                            Text { width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight; text: Media.title || "Unknown title"; color: Theme.fg; font.bold: true; font.family: Theme.font; font.pointSize: Theme.fontSize + 8 }
-                            Text { width: parent.width; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: Media.artist; color: Theme.fg; font.family: Theme.font; font.pointSize: Theme.fontSize + 1 }
-                            Text { width: parent.width; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; visible: text !== ""; text: Media.album; color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize }
-                            Item { width: parent.width; height: 4; visible: Media.players.length > 1 }
-                            Row {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                spacing: 4; visible: Media.players.length > 1
-                                Repeater {
-                                    model: Media.players
-                                    Rectangle {
-                                        required property MprisPlayer modelData
-                                        width: pl.implicitWidth + 16; height: 24; radius: Theme.r(5)
-                                        color: modelData === win.player ? Theme.accent : Theme.bg3
-                                        Text { id: pl; anchors.centerIn: parent; text: modelData.identity; color: modelData === win.player ? Theme.onAccent : Theme.fg; font.family: Theme.font; font.pointSize: Theme.smallSize - 1 }
-                                        MouseArea { anchors.fill: parent; onClicked: Media.select(modelData) }
-                                    }
-                                }
-                            }
-                        }
-
-                        // controls, centered on the same axis as the seek bar
-                        Column {
-                            anchors.bottom: parent.bottom; anchors.bottomMargin: 4
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            width: parent.width; spacing: 8
-                            Visualizer { visible: Media.visualizer; anchors.horizontalCenter: parent.horizontalCenter; width: parent.width; height: 36; active: visible && win.expanded && win.page === 1 && Media.playing }
-                            Row {
-                                width: parent.width; spacing: 6
-                                Text { anchors.verticalCenter: parent.verticalCenter; width: 42; horizontalAlignment: Text.AlignRight; text: Media.fmtTime(win.mediaPos); color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize - 1 }
-                                Slider {
-                                    id: mediaSeek
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: parent.width - 42 * 2 - 12; height: 20
-                                    from: 0; to: Math.max(1, win.mediaLen)
-                                    value: win.mediaPos
-                                    enabled: (win.player?.canSeek ?? false) && win.mediaLen > 0
-                                    leftPadding: 6; rightPadding: 6; topPadding: 0; bottomPadding: 0
-                                    onMoved: if (win.player) win.player.position = value
-                                    background: Rectangle {
-                                        x: mediaSeek.leftPadding; y: mediaSeek.topPadding + mediaSeek.availableHeight / 2 - 2
-                                        width: mediaSeek.availableWidth; height: 4; radius: 2; color: Theme.bg3
-                                        Rectangle { width: mediaSeek.visualPosition * parent.width; height: parent.height; radius: 2; color: Theme.accent }
-                                    }
-                                    handle: Rectangle {
-                                        x: mediaSeek.leftPadding + mediaSeek.visualPosition * (mediaSeek.availableWidth - width)
-                                        y: mediaSeek.topPadding + mediaSeek.availableHeight / 2 - height / 2
-                                        width: 12; height: 12; radius: 6; color: Theme.fg; visible: mediaSeek.enabled
-                                    }
-                                }
-                                Text { anchors.verticalCenter: parent.verticalCenter; width: 42; horizontalAlignment: Text.AlignLeft; text: win.mediaLen > 0 ? Media.fmtTime(win.mediaLen) : "--:--"; color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize - 1 }
-                            }
-                            Row {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                height: 48; spacing: 20
-                                MediaButton { anchors.verticalCenter: parent.verticalCenter; size: 48; glyphSize: 24; glyph: "󰒝"; dim: !(win.player?.shuffleSupported ?? false); active: win.player?.shuffle ?? false; onClicked: if (win.player) win.player.shuffle = !win.player.shuffle }
-                                MediaButton { anchors.verticalCenter: parent.verticalCenter; size: 48; glyphSize: 24; glyph: "󰒮"; dim: !(win.player?.canGoPrevious ?? true); onClicked: if (win.player) win.player.previous() }
-                                MediaButton { anchors.verticalCenter: parent.verticalCenter; size: 48; glyphSize: 24; glyph: Media.playing ? "󰏤" : "󰐊"; onClicked: if (win.player) win.player.togglePlaying() }
-                                MediaButton { anchors.verticalCenter: parent.verticalCenter; size: 48; glyphSize: 24; glyph: "󰒭"; dim: !(win.player?.canGoNext ?? true); onClicked: if (win.player) win.player.next() }
-                                MediaButton {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    size: 48; glyphSize: 24
-                                    glyph: win.player?.loopState === MprisLoopState.Track ? "󰑘" : "󰑖"
-                                    dim: !(win.player?.loopSupported ?? false)
-                                    active: win.player ? win.player.loopState !== MprisLoopState.None : false
-                                    onClicked: {
-                                        if (!win.player) return
-                                        const s = win.player.loopState
-                                        win.player.loopState = s === MprisLoopState.None ? MprisLoopState.Playlist : s === MprisLoopState.Playlist ? MprisLoopState.Track : MprisLoopState.None
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                NotchMedia { anchors.fill: parent }
             }
 
             // ================= system =================
@@ -1015,7 +980,7 @@ PanelWindow {
                         }
                     }
                     Rectangle {
-                        width: parent.width; height: 92; radius: Theme.r(16); color: Theme.ink(0x14)
+                        width: parent.width; height: 92; radius: 16; color: Theme.ink(0x14)
                         Flickable {
                             id: hours
                             anchors.fill: parent; anchors.margins: 6
@@ -1062,7 +1027,7 @@ PanelWindow {
                                 required property var modelData
                                 required property int index
                                 width: (week.width - week.spacing * (Weather.daily.length - 1)) / Math.max(1, Weather.daily.length); height: week.height
-                                radius: Theme.r(16); color: index === 0 ? Theme.ink(0x26) : Theme.ink(0x14)
+                                radius: 16; color: index === 0 ? Theme.ink(0x26) : Theme.ink(0x14)
                                 Column {
                                     anchors.centerIn: parent; spacing: 4
                                     Text { anchors.horizontalCenter: parent.horizontalCenter; text: win.dayName(day.modelData.date, day.index); color: day.index === 0 ? Theme.accent : Theme.fgDim; font.family: Theme.font; font.bold: day.index === 0; font.pointSize: Theme.smallSize - 1 }
@@ -1070,11 +1035,11 @@ PanelWindow {
                                     Text { anchors.horizontalCenter: parent.horizontalCenter; text: day.modelData.max + "°"; color: Theme.fg; font.family: Theme.font; font.bold: true; font.pointSize: Theme.smallSize }
                                     Item {
                                         width: 54; height: 4; anchors.horizontalCenter: parent.horizontalCenter
-                                        Rectangle { anchors.fill: parent; radius: Theme.r(2); color: Theme.bg3 }
+                                        Rectangle { anchors.fill: parent; radius: 2; color: Theme.bg3 }
                                         Rectangle {
                                             x: parent.width * (day.modelData.min - week.lo) / week.span
                                             width: Math.max(4, parent.width * (day.modelData.max - day.modelData.min) / week.span)
-                                            height: parent.height; radius: Theme.r(2); color: Theme.accent
+                                            height: parent.height; radius: 2; color: Theme.accent
                                         }
                                     }
                                     Text { anchors.horizontalCenter: parent.horizontalCenter; text: day.modelData.min + "°"; color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize - 1 }

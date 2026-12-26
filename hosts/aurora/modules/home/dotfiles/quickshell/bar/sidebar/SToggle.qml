@@ -7,11 +7,11 @@ Switch {
     width: parent.width; implicitHeight: 32; padding: 0
     indicator: Rectangle {
         x: control.width - width; anchors.verticalCenter: parent.verticalCenter
-        width: 42; height: 24; radius: Theme.r(12)
+        width: 42; height: 24; radius: 12
         opacity: control.enabled ? 1 : 0.4
         color: control.checked ? Theme.accent : Theme.ink(0x30)
         Rectangle {
-            x: control.checked ? 20 : 2; y: 2; width: 20; height: 20; radius: Theme.r(10); color: "#ffffff"
+            x: control.checked ? 20 : 2; y: 2; width: 20; height: 20; radius: 10; color: "#ffffff"
             Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
         }
     }

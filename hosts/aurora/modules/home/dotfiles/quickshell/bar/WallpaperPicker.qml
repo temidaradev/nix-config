@@ -31,17 +31,10 @@ BarPopup {
                 Image {
                     id: thumb
                     anchors.fill: parent; anchors.margins: 2
-                    source: modelData === Wallpaper.scene ? "" : "file://" + modelData
+                    source: "file://" + modelData
                     fillMode: Image.PreserveAspectCrop
                     asynchronous: true; smooth: true; mipmap: true
                     sourceSize: Qt.size(360, 202)
-                }
-                Text {   // preview for the drawn scene
-                    visible: modelData === Wallpaper.scene
-                    anchors.centerIn: parent
-                    text: "1.048596"
-                    color: Theme.accent; style: Text.Outline; styleColor: "#80ff6a00"
-                    font.family: "Noto Sans"; font.weight: Font.ExtraLight; font.pointSize: 22
                 }
                 Text {
                     visible: thumb.status === Image.Error

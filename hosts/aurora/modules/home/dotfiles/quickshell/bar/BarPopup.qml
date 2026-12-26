@@ -39,7 +39,6 @@ PanelWindow {
         radius: win.panelRadius
         color: win.panelColor
         stroke: win.panelBorder; strokeWidth: 1
-        cut: 12; brackets: true
         opacity: reveal.value
         transform: Translate { y: (reveal.value - 1) * 10 }
         MouseArea { anchors.fill: parent }

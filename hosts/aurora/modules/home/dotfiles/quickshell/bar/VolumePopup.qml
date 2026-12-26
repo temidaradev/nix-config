@@ -46,7 +46,7 @@ BarPopup {
         onToggleMute: if (pop.source?.audio) pop.source.audio.muted = !m
     }
 
-    PopupSection { text: Theme.lab("Output") }
+    PopupSection { text: "Output" }
     Column {
         width: parent.width; spacing: 1
         Repeater {
@@ -54,7 +54,7 @@ BarPopup {
             PopupRow { required property var modelData; glyph: modelData === pop.sink ? "󰄬" : "󰓃"; label: pop.name(modelData); active: modelData === pop.sink; onClicked: Pipewire.preferredDefaultAudioSink = modelData }
         }
     }
-    PopupSection { text: Theme.lab("Input"); visible: pop.sources.length > 1 }
+    PopupSection { text: "Input"; visible: pop.sources.length > 1 }
     Column {
         visible: pop.sources.length > 1
         width: parent.width; spacing: 1
@@ -64,7 +64,7 @@ BarPopup {
         }
     }
 
-    PopupSection { text: Theme.lab("Applications"); visible: pop.streams.length > 0 }
+    PopupSection { text: "Applications"; visible: pop.streams.length > 0 }
     Repeater {
         model: pop.streams
         Column {
@@ -82,7 +82,7 @@ BarPopup {
 
     Row {
         spacing: 6; topPadding: 4
-        PopupButton { label: "󰕾  Audio settings"; onClicked: Launcher.openSidebar("audio") }
+        PopupButton { label: "󰕾  Audio settings"; onClicked: Launcher.openSidebar("audio") }
         PopupButton { label: "Mixer"; onClicked: { Launcher.menu = ""; Apps.spawn(["pavucontrol"]) } }
     }
 }

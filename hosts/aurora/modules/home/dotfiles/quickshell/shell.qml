@@ -8,7 +8,7 @@ import qs.services
 
 ShellRoot {
     // singletons that must exist even before a window references them
-    Component.onCompleted: { Settings.s; Notifs.count; Wallpaper.current; Buds.connected; Sony.connected; Mouse.connected; AirPods.connected; Devices.all; Battery.present; Brightness.present; KbdLight.present; Fan.present; Lock.locked; Idle.away; ScreenTime.version; Workbench.local; Worldline.value }
+    Component.onCompleted: { Settings.s; Notifs.count; Wallpaper.current; Buds.connected; Sony.connected; Mouse.connected; AirPods.connected; Devices.all; Battery.present; Brightness.present; KbdLight.present; Fan.present; Lock.locked; Idle.away; ScreenTime.version; Workbench.local }
 
     LockScreen {}
     LazyLoader { active: Niri.hyprland; Shortcuts {} }
@@ -18,8 +18,9 @@ ShellRoot {
         Scope {
             required property ShellScreen modelData
             Bar { screen: modelData }
-            LazyLoader { active: modelData !== null && modelData.name === "eDP-1" && Theme.notchWidth > 0; Notch { screen: modelData } }
+            LazyLoader { active: modelData !== null; Notch { screen: modelData } }
             Desktop { screen: modelData }
+            DockEdge { screen: modelData }
             LazyLoader { active: !Niri.hyprland; Backdrop { screen: modelData } }
         }
     }
@@ -34,6 +35,10 @@ ShellRoot {
     LazyLoader { active: Launcher.notifOpen; NotificationPanel { screen: Launcher.screen } }
     LazyLoader { active: Launcher.tempOpen; TempPopup { screen: Launcher.screen } }
     LazyLoader { active: Launcher.sidebarOpen; Sidebar { screen: Launcher.screen } }
+    LazyLoader { active: Launcher.dockOpen; Dock { screen: Launcher.dockScreen } }
+    LazyLoader { active: Capture.thumb !== ""; ShotThumb { screen: Launcher.focusedScreen } }
+    LazyLoader { active: Launcher.overviewOpen && Niri.hyprland; Overview { screen: Launcher.screen } }
+    LazyLoader { active: Network.askFor !== ""; WifiPrompt { screen: Launcher.screen } }
     LazyLoader { active: Launcher.sessionOpen; SessionMenu { screen: Launcher.screen } }
     LazyLoader { active: Launcher.trayItem !== null; TrayMenu { screen: Launcher.screen } }
     LazyLoader { active: Launcher.wallpaperOpen; WallpaperPicker { screen: Launcher.screen } }

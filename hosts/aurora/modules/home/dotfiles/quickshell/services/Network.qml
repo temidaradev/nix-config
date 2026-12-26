@@ -8,8 +8,8 @@ import qs.services
 Singleton {
     id: root
     readonly property bool active: (Launcher.sidebarOpen && Launcher.sidebarTab === "network") || Launcher.controlOpen || Launcher.notchOpen || Launcher.menu === "network"
-    property bool _rescan: !Power.eco
-    onActiveChanged: if (active) _rescan = !Power.eco
+    property bool _rescan: !Power.frugal
+    onActiveChanged: if (active) _rescan = !Power.frugal
     property var devices: []      // [{name, type, state, connection, ip4}]
     property var wifi: []         // [{inUse, ssid, signal, freq, band, secure}]
     readonly property bool hasWifi: devices.some(d => d.type === "wifi")
@@ -54,13 +54,41 @@ Singleton {
         }
     }
     Timer {
-        interval: Power.eco ? 15000 : 5000; repeat: true; running: root.active && !Lock.locked && !Idle.screensOff; triggeredOnStart: true
+        interval: Power.frugal ? 15000 : 5000; repeat: true; running: root.active && !Lock.locked && !Idle.screensOff; triggeredOnStart: true
         onTriggered: root.refresh()
     }
     function scanWifi() { if (!scan.running) { scan.running = true; _rescan = false } }
     function refresh() { dev.running = true; if (hasWifi) scanWifi() }
     onHasWifiChanged: if (active && hasWifi) scanWifi()
-    function connect(ssid) { Quickshell.execDetached(["sh", "-c", "nmcli device wifi connect '" + ssid.replace(/'/g, "'\\''") + "' || nm-connection-editor"]) }
+    // Tries saved credentials first; asks in the shell (bar/WifiPrompt.qml) when
+    // there are none or they were wrong.
+    property string askFor: ""
+    property string joinError: ""
+    readonly property bool joining: join.running
+    function connect(ssid, password) {
+        if (join.running) return
+        joinError = ""
+        join.ssid = ssid; join.tried = password !== undefined
+        join.command = ["nmcli", "device", "wifi", "connect", ssid].concat(password !== undefined ? ["password", password] : [])
+        join.running = true
+    }
+    Process {
+        id: join
+        property string ssid
+        property bool tried: false
+        property string err
+        stderr: StdioCollector { onStreamFinished: join.err = text.trim() }
+        onExited: code => {
+            command = []
+            if (code === 0) { root.askFor = ""; Activity.show("󰤨", "Joined", Theme.accent); root.refresh(); return }
+            if (/secret|password|psk|802-11-wireless-security/i.test(err)) {
+                root.joinError = tried ? "Wrong password, try again" : ""
+                Launcher.closeAll()
+                root.askFor = ssid
+            } else if (root.askFor !== "") root.joinError = "Could not join"
+            else Quickshell.execDetached(["notify-send", "-a", "Wi-Fi", "Could not join " + ssid, err.replace(/^Error: /, "")])
+        }
+    }
     function disconnect(name) { Quickshell.execDetached(["nmcli", "connection", "down", name]) }
     function toggleWifi(on) { wifiEnabled = on; Quickshell.execDetached(["nmcli", "radio", "wifi", on ? "on" : "off"]) }
 }

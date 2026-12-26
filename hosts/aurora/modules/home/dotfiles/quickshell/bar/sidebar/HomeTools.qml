@@ -12,7 +12,7 @@ Column {
         list.splice(at, 1); list.splice(next, 0, id); Workbench.preference("favorites", list)
     }
     width: parent.width; spacing: 8
-    SHeading { text: Theme.lab("Pinned controls") }
+    SHeading { text: "Pinned controls" }
     SCard {
         Flow { width: parent.width; spacing: 6
             Repeater {
@@ -33,7 +33,7 @@ Column {
             }
         }
     }
-    SHeading { text: Theme.lab("Quick launch") }
+    SHeading { text: "Quick launch" }
     SCard {
         Flow { width: parent.width; spacing: 6
             Repeater { model: Settings.s.pinned.map(id => Apps.all.find(e => e.id.toLowerCase() === id.toLowerCase())).filter(e => e); SApp { required property var modelData; width: Math.max(64, Math.floor((parent.width - 6 * 6) / 7)); icon: Apps.icon(modelData.id); label: modelData.name; onClicked: { Apps.launch(modelData); Launcher.sidebarOpen = false } } }

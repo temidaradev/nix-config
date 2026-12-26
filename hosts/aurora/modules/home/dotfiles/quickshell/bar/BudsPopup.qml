@@ -101,7 +101,7 @@ BarPopup {
     PopupSection { visible: Buds.connected && popup.s.anc !== null; text: "Noise control" }
     Choice {
         visible: Buds.connected && popup.s.anc !== null
-        options: [["nc", "󰋎  Cancel"], ["transparency", "󰟅  Transparent"], ["off", "Off"]]
+        options: [["nc", "󰋎  Cancel"], ["transparency", "󰟅  Transparent"], ["off", "Off"]]
         current: popup.nc ? "nc" : (popup.s.anc ?? "")
         onPicked: k => Buds.setAnc(k === "nc" ? (popup.s.ancLevel || "high") : k)
     }
@@ -201,12 +201,12 @@ BarPopup {
         spacing: 6; topPadding: 4
         PopupButton {
             visible: Buds.connected
-            label: popup.s.finding ? "󰓃  Stop ringing" : "󰓃  Find my buds"
+            label: popup.s.finding ? "󰓃  Stop ringing" : "󰓃  Find my buds"
             danger: true; on: false
             color: popup.s.finding ? Theme.red : hovered ? Theme.ink(0x2a) : Theme.bg2
             onClicked: Buds.find(!popup.s.finding)
         }
-        PopupButton { label: "󰕾  Sound"; onClicked: Launcher.toggleMenu("volume", Launcher.menuAnchorX) }
-        PopupButton { label: "󰂯  Bluetooth"; onClicked: Launcher.toggleMenu("bluetooth", Launcher.menuAnchorX) }
+        PopupButton { label: "󰕾  Sound"; onClicked: Launcher.toggleMenu("volume", Launcher.menuAnchorX) }
+        PopupButton { label: "󰂯  Bluetooth"; onClicked: Launcher.toggleMenu("bluetooth", Launcher.menuAnchorX) }
     }
 }

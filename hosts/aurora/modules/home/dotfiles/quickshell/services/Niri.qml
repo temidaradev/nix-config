@@ -29,6 +29,7 @@ Singleton {
     property string _spacesSig: ""
 
     property var _win: ({})
+    readonly property bool fullscreen: windows.find(w => w.id === focusedWindow)?.fullscreen ?? false
     property string hostname: "nixos"
     Process { running: true; command: ["hostname"]; stdout: StdioCollector { onStreamFinished: root.hostname = text.trim() } }
 
@@ -96,11 +97,11 @@ Singleton {
     function powerOnMonitors() { action("power-on-monitors") }
     function screenshotWindow() {
         if (!hyprland) { action("screenshot-window"); return }
-        Quickshell.execDetached(["sh", "-c", "mkdir -p ~/Pictures/Screenshots; f=~/Pictures/Screenshots/\"$(date '+%Y-%m-%d %H-%M-%S')\".png; g=$(hyprctl activewindow | awk '$1==\"at:\"{a=$2} $1==\"size:\"{s=$2} END{sub(\",\",\"x\",s); print a\" \"s}'); grim -g \"$g\" \"$f\" && wl-copy < \"$f\" && notify-send -i \"$f\" 'Screenshot saved' \"$f\""])
+        Quickshell.execDetached(["sh", "-c", "mkdir -p ~/Pictures/Screenshots; f=~/Pictures/Screenshots/\"$(date '+%Y-%m-%d %H-%M-%S')\".png; g=$(hyprctl activewindow | awk '$1==\"at:\"{a=$2} $1==\"size:\"{s=$2} END{sub(\",\",\"x\",s); print a\" \"s}'); grim -g \"$g\" \"$f\" && wl-copy < \"$f\" && qs ipc call shot thumb \"$f\""])
     }
     function screenshotScreen() {
         if (!hyprland) { action("screenshot-screen"); return }
-        Quickshell.execDetached(["sh", "-c", "mkdir -p ~/Pictures/Screenshots; f=~/Pictures/Screenshots/\"$(date '+%Y-%m-%d %H-%M-%S')\".png; grim -o \"" + focusedOutput + "\" \"$f\" && wl-copy < \"$f\" && notify-send -i \"$f\" 'Screenshot saved' \"$f\""])
+        Quickshell.execDetached(["sh", "-c", "mkdir -p ~/Pictures/Screenshots; f=~/Pictures/Screenshots/\"$(date '+%Y-%m-%d %H-%M-%S')\".png; grim -o \"" + focusedOutput + "\" \"$f\" && wl-copy < \"$f\" && qs ipc call shot thumb \"$f\""])
     }
 
     // ---------------- niri ----------------
@@ -166,7 +167,7 @@ Singleton {
         for (const c of s.c ?? []) {
             if (!c.mapped || !c.workspace || c.workspace.id < 0) continue
             const id = parseInt(c.address, 16)
-            m[id] = { id, title: c.title, app_id: c.class || c.initialClass, workspace_id: c.workspace.id, is_focused: id === active, is_floating: c.floating, at: c.at, size: c.size, monitor: c.monitor, focus_history: c.focusHistoryID }
+            m[id] = { id, title: c.title, app_id: c.class || c.initialClass, workspace_id: c.workspace.id, is_focused: id === active, is_floating: c.floating, fullscreen: (c.fullscreen & 2) !== 0, at: c.at, size: c.size, monitor: c.monitor, focus_history: c.focusHistoryID }
         }
         focusedWindow = active
         _win = m

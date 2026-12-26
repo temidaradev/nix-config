@@ -3,7 +3,7 @@
 
   inputs.aurora.url = "github:aurora-silicon/nixos-aurora/channel-testing";
   inputs.kopuz = {
-    url = "github:Kopuz-org/kopuz/495fa0e5b80bd552a65b985cb7606c2d5298b8bb";
+    url = "github:Kopuz-org/kopuz";
     inputs.nixpkgs.follows = "aurora/nixpkgs";
   };
 

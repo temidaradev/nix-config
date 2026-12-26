@@ -1,0 +1,5 @@
+# Ghostty configuration
+command = /run/current-system/sw/bin/nu
+
+# Sync with Quickshell theme switcher
+config-file = ?~/.local/state/quickshell/ghostty-theme

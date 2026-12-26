@@ -1,0 +1,8 @@
+{
+  "capture_method": "ScreenCopyCpu",
+  "input_emulation_method": "Uinput",
+  "handsfree_pointer": "None",
+  "handsfree_alt_tab": "Hmd",
+  "use_passthrough": false,
+  "opaque_background": true
+}
