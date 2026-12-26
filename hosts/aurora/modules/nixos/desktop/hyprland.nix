@@ -80,25 +80,10 @@ let
     mons=$(${hyprlandPatched}/bin/hyprctl monitors -j 2>/dev/null || echo '[]')
     has_edp=$(echo "$mons" | ${pkgs.jq}/bin/jq -r '[.[] | select(.name == "eDP-1" and (.disabled // false | not))] | length')
     has_hdmi=$(echo "$mons" | ${pkgs.jq}/bin/jq -r '[.[] | select(.name == "HDMI-A-1" and (.disabled // false | not))] | length')
-    cur_qt=$(systemctl --user show-environment | sed -n 's/^QT_SCREEN_SCALE_FACTORS=//p')
     if [ "$has_edp" -eq 0 ] && [ "$has_hdmi" -gt 0 ]; then
       $g set org.gnome.desktop.interface text-scaling-factor 0.85
-      want_qt="HDMI-A-1=0.85"
     else
       $g set org.gnome.desktop.interface text-scaling-factor 1.0
-      if [ "$has_hdmi" -gt 0 ]; then
-        want_qt="HDMI-A-1=0.85"
-      else
-        want_qt=""
-      fi
-    fi
-    if [ "$cur_qt" != "$want_qt" ]; then
-      if [ -n "$want_qt" ]; then
-        systemctl --user set-environment "QT_SCREEN_SCALE_FACTORS=$want_qt"
-      else
-        systemctl --user unset-environment QT_SCREEN_SCALE_FACTORS
-      fi
-      systemctl --user restart quickshell-niri 2>/dev/null || true
     fi
   '';
   # Mod+Shift+S: pick an area, save and copy it. The shell shows a thumbnail
@@ -172,6 +157,7 @@ in
 
   environment.sessionVariables = {
     NIXOS_OZONE_WL = "1";
+    QT_SCREEN_SCALE_FACTORS = "HDMI-A-1=0.85";
     SDL_VIDEODRIVER = "wayland";
     VK_DRIVER_FILES = "/run/opengl-driver/share/vulkan/icd.d/aurora_icd.aarch64.json:/run/opengl-driver/share/vulkan/icd.d/lvp_icd.aarch64.json";
   };
@@ -200,6 +186,7 @@ in
     environment = {
       QT_QPA_PLATFORM = "wayland";
       QT_QPA_PLATFORMTHEME = "kde";
+      QT_SCREEN_SCALE_FACTORS = "HDMI-A-1=0.85";
       MALLOC_TRIM_THRESHOLD_ = "65536";
     };
     serviceConfig = {
