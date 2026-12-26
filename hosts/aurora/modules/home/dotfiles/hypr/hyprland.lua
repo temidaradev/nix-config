@@ -487,6 +487,7 @@ local function lidOff()
     end
     hl.dispatch(hl.dsp.dpms({ action = "on" }))
     hl.exec_cmd("sync-display-scale")
+    hl.exec_cmd(qs .. "lock woke")
 end
 
 for _, sw in ipairs({ "Lid Switch", "Apple SMC power/lid events" }) do

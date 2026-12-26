@@ -24,7 +24,7 @@ Scope {
     readonly property bool fpWanted: Lock.locked && fpMisses < 5 && !(Power.eco && Idle.screensOff)
     onFpWantedChanged: fpWanted ? fpRestart() : fpStop()
     function fpStop() { fpRetry.stop(); fpArmed = false; if (fpPam.active) fpPam.abort() }
-    function fpRestart() { fpStop(); fpFails = 0; fpRetry.interval = 50; fpRetry.start() }
+    function fpRestart() { fpStop(); fpFails = 0; fpRetry.interval = 300; fpRetry.start() }
     function fpEnded() {
         if (!fpArmed) fpFails++
         else fpFails = 0
@@ -170,6 +170,7 @@ Scope {
                         text: surface.password
                         onTextChanged: surface.password = text
                         onAccepted: surface.submit()
+                        Keys.onPressed: { if (root.fpWanted && !root.fpArmed && !fpPam.active && !fpRetry.running) root.fpRestart() }
                         Text { visible: input.text === ""; anchors.verticalCenter: parent.verticalCenter; text: surface.busy ? "Checking…" : "Password"; color: Theme.ink(0x66); font.family: Theme.font; font.pointSize: Theme.fontSize }
                     }
                     Text {

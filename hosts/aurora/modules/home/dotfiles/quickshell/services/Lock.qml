@@ -13,5 +13,6 @@ Singleton {
     IpcHandler {
         target: "lock"
         function lock(): void { root.lock() }
+        function woke(): void { root.woke() }
     }
 }

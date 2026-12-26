@@ -37,6 +37,7 @@ Singleton {
     function powerOn() {
         screensOff = false
         Niri.powerOnMonitors()
+        if (Lock.locked) Lock.woke()
     }
 
     component Monitor: IdleMonitor {
