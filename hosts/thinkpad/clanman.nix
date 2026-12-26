@@ -58,6 +58,10 @@ in
     wantedBy = [ "default.target" ];
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
+    environment = {
+      CLANMAN_AKORT_AUTO_UPDATE = "0";
+      CLANMAN_AKORTD_ARGS = "--update-check-interval-secs 0";
+    };
     script = ''
       export PATH="$HOME/.local/bin:/etc/profiles/per-user/$USER/bin:/run/wrappers/bin:/run/current-system/sw/bin:$PATH"
       exec ${clanman.clanmand}/bin/clanmand

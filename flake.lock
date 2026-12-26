@@ -49,11 +49,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1798040509,
-        "narHash": "sha256-0FdUzd8ipwxJAh492UWrDiM+BvpvBS8K2Z9DSZhBCxc=",
+        "lastModified": 1798048089,
+        "narHash": "sha256-QHF5GS6fzICm8N/oMHUHnLUF4xQ9ZOtAQGvt8PjZibw=",
         "owner": "lambda-symbolics",
         "repo": "autolith",
-        "rev": "f29e54ee7d7d067625436e77752058b48626295b",
+        "rev": "be4c2b99af599ef69851370789d624ac3721c265",
         "type": "github"
       },
       "original": {
@@ -317,11 +317,11 @@
         "rust-overlay": "rust-overlay_3"
       },
       "locked": {
-        "lastModified": 1798038203,
-        "narHash": "sha256-mGdZOFuf7NLxfvZMPG7fd94t5wuh++lCGN+t9JB3KO0=",
+        "lastModified": 1798050733,
+        "narHash": "sha256-Yh1yyOqVetwfAoGXx7PpuK50R4eqkxveuXWJhwRI+iw=",
         "ref": "refs/heads/master",
-        "rev": "2aa86ee1f2cfc56e74ae2e658e473ed464367c23",
-        "revCount": 1872,
+        "rev": "26cfcb79782611253d488aafed13d1279d572aa3",
+        "revCount": 1875,
         "submodules": true,
         "type": "git",
         "url": "https://github.com/temidaradev/kopuz"

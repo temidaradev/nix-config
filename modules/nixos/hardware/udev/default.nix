@@ -10,6 +10,11 @@
     ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="2357", ATTR{idProduct}=="0604", TEST=="power/autosuspend", ATTR{power/autosuspend}="-1"
   '';
 
+  services.udev.extraHwdb = ''
+    evdev:input:b0003v1532p00B9*
+     KEYBOARD_KEY_70059=f13
+  '';
+
   # Tablet firmware flasher (WebHID). uaccess must be tagged before
   # 73-seat-late.rules, and extraRules lands in 99-local.rules, too late.
   services.udev.packages = [
