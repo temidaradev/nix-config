@@ -14,11 +14,10 @@ PanelWindow {
     readonly property int islandH: physicalNotch ? Theme.notchHeight : Math.max(28, Theme.barHeight - 8)
     readonly property int lip: islandH
     anchors { top: true }
-    margins.top: physicalNotch ? 0 : 4
     readonly property real rest: Math.max(physicalNotch ? Theme.notchWidth : 132, Launcher.notchSpanFor(screen))
     readonly property real full: Math.max(physicalNotch ? Theme.notchWidth + 60 : 284, rest)
     implicitWidth: Math.max(300, full + 16)
-    implicitHeight: lip + 44 + (physicalNotch ? 0 : 4)
+    implicitHeight: lip + 44 + (physicalNotch ? 0 : 8)
     exclusionMode: ExclusionMode.Ignore
     color: "transparent"
     mask: Region {}
@@ -64,6 +63,8 @@ PanelWindow {
 
     Rectangle {
         id: pill
+        anchors.top: parent.top
+        anchors.topMargin: osd.physicalNotch ? 0 : 4
         anchors.horizontalCenter: parent.horizontalCenter
         readonly property real t: osd.shown ? 1 : 0
         property real p: t

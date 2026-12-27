@@ -23,7 +23,6 @@ PanelWindow {
         : (Quickshell.screens.length > 0 && screen === Quickshell.screens[0])
     visible: true
     anchors { top: true }
-    margins.top: physicalNotch ? 0 : 4
     readonly property var activity: Activity.current
     readonly property bool liveMedia: activity === null && Media.player !== null && Media.playing
     readonly property bool airPodsWings: activity === null && !liveMedia && AirPods.connected
@@ -33,7 +32,7 @@ PanelWindow {
         ? Math.max(1, Theme.notchWidth + wingWidth * 2)
         : (activity !== null ? 196 : liveMedia ? 256 : (airPodsWings ? 208 : 132))
     implicitWidth: collapsedWidth
-    implicitHeight: islandHeight
+    implicitHeight: physicalNotch ? Theme.notchHeight : Theme.barHeight
     onImplicitWidthChanged: Launcher.setNotchSpan(win.screen, implicitWidth)
     Component.onCompleted: Launcher.setNotchSpan(win.screen, implicitWidth)
     exclusionMode: ExclusionMode.Ignore
@@ -217,7 +216,11 @@ PanelWindow {
 
     Rectangle {
         id: collapsedPill
-        anchors.fill: parent
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.topMargin: win.physicalNotch ? 0 : 4
+        height: win.islandHeight
         color: "#000000"
         topLeftRadius: win.physicalNotch ? 0 : height / 2
         topRightRadius: win.physicalNotch ? 0 : height / 2
@@ -422,7 +425,6 @@ PanelWindow {
             id: hudWin
             screen: win.screen
             anchors { top: true }
-            margins.top: win.physicalNotch ? 0 : 4
             readonly property string uiFont: "Noto Sans"
             readonly property bool compactAnc: win.airPodsHudMode === "anc"
             readonly property var srcLeft: AirPods.connected ? AirPods.state.left : AirPods.nearby?.left
@@ -453,7 +455,7 @@ PanelWindow {
             readonly property int targetW: compactAnc ? Math.max(win.physicalNotch ? Theme.notchWidth + 68 : 228, 228) : (hasPods ? 356 : 336)
             readonly property int targetH: hudTopPad + (compactAnc ? (win.physicalNotch ? 40 : 30) : (hasPods ? 110 : 62))
             implicitWidth: targetW + fillet * 2
-            implicitHeight: targetH + 4
+            implicitHeight: targetH + (win.physicalNotch ? 4 : 8)
             exclusionMode: ExclusionMode.Ignore
             color: "transparent"
             WlrLayershell.layer: WlrLayer.Overlay
@@ -496,6 +498,7 @@ PanelWindow {
             Rectangle {
                 id: hudCard
                 anchors.top: parent.top
+                anchors.topMargin: win.physicalNotch ? 0 : 4
                 anchors.horizontalCenter: parent.horizontalCenter
                 property bool mounted: false
                 readonly property bool openNow: mounted && win.airPodsHudOpen
