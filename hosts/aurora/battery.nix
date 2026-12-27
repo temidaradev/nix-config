@@ -313,13 +313,51 @@ in
       '';
     })
     (lib.mkIf cfg.disableBluetoothWakeup {
+      # BCM4388 Wi-Fi (01:00.0) and BT (01:00.1) share the SMC wifibt wake line (MBSW 0x20).
+      # Disable PCIe wakeup on both, clear BlueZ WakeAllowed on audio headsets (e.g. WH-1000XM5
+      # exposes a HID sensor hub that BlueZ marks WakeAllowed=yes), and cleanly disconnect BT
+      # audio right before deep sleep (reconnecting on wake once the lid is open).
+      aurora.systemFixes.wakeForNetwork = lib.mkDefault "never";
       services.udev.extraRules = ''
+        ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:01:00.0", ATTR{power/wakeup}="disabled"
         ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:01:00.1", ATTR{power/wakeup}="disabled"
         ACTION=="add|change", SUBSYSTEM=="bluetooth", KERNEL=="hci0", RUN+="${pkgs.bash}/bin/sh -c 'echo disabled > /sys/bus/pci/devices/0000:01:00.1/power/wakeup 2>/dev/null || true'"
       '';
       systemd.tmpfiles.rules = [
+        "w /sys/bus/pci/devices/0000:01:00.0/power/wakeup - - - - disabled"
         "w /sys/bus/pci/devices/0000:01:00.1/power/wakeup - - - - disabled"
       ];
+      powerManagement.powerDownCommands = ''
+        echo disabled > /sys/bus/pci/devices/0000:01:00.0/power/wakeup 2>/dev/null || true
+        echo disabled > /sys/bus/pci/devices/0000:01:00.1/power/wakeup 2>/dev/null || true
+        rm -f /run/aurora-bt-sleep-audio
+        for mac in $(${pkgs.bluez}/bin/bluetoothctl devices Connected 2>/dev/null | ${pkgs.gawk}/bin/awk '/^Device / {print $2}'); do
+          info=$(${pkgs.bluez}/bin/bluetoothctl info "$mac" 2>/dev/null || true)
+          if echo "$info" | ${pkgs.gnugrep}/bin/grep -qE 'Icon: audio-(headset|headphones)'; then
+            dev_path="/org/bluez/hci0/dev_''${mac//:/_}"
+            ${pkgs.systemd}/bin/busctl set-property org.bluez "$dev_path" org.bluez.Device1 WakeAllowed b false 2>/dev/null || true
+            echo "$mac" >> /run/aurora-bt-sleep-audio
+            ${pkgs.bluez}/bin/bluetoothctl disconnect "$mac" >/dev/null 2>&1 || true
+          fi
+        done
+        if [ -s /run/aurora-bt-sleep-audio ]; then
+          sleep 0.3
+        fi
+      '';
+      powerManagement.resumeCommands = ''
+        if [ -s /run/aurora-bt-sleep-audio ]; then
+          ${pkgs.systemd}/bin/systemd-run --no-block --unit=aurora-bt-audio-reconnect ${pkgs.bash}/bin/bash -c '
+            sleep 3
+            if ${pkgs.systemd}/bin/busctl get-property org.freedesktop.UPower /org/freedesktop/UPower org.freedesktop.UPower LidIsClosed 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q true; then
+              exit 0
+            fi
+            while read -r mac; do
+              [ -n "$mac" ] && ${pkgs.bluez}/bin/bluetoothctl connect "$mac" >/dev/null 2>&1 || true
+            done < /run/aurora-bt-sleep-audio
+            rm -f /run/aurora-bt-sleep-audio
+          ' >/dev/null 2>&1 || true
+        fi
+      '';
     })
     (lib.mkIf cfg.pinWorkqueuesToEcores {
       # On J614s M4 Pro, E-cores (cpu_capacity 383) are CPUs 1-4 (CPU 0 is a P-core).
