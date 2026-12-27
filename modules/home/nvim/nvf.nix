@@ -1,25 +1,75 @@
-{ pkgs, ... }:
+{ pkgs, lib, ... }:
 
 {
   vim = {
-    # Steins;Gate colorscheme + live sync with the desktop theme (shell-theme)
-    additionalRuntimePaths = [ ./runtime ];
+    enableLuaLoader = true;
+
+    # Prepend our runtime dir so chadrc.lua, themes/steinsgate.lua,
+    # nvchad_bootstrap.lua, and theme_sync.lua resolve first.
+    additionalRuntimePaths = [
+      {
+        path = ./runtime;
+        position = "prepend";
+      }
+    ];
+
+    # Real NvChad v3 UI stack (statusline, tabufline, nvdash, term, colorify,
+    # cheatsheet, theme picker) + base46 theme engine.
+    startPlugins = with pkgs.vimPlugins; [
+      base46
+      nvchad-ui
+      nvzone-volt
+      nvzone-menu
+    ];
+
+    # Load devicons eagerly so NvChad statusline & tabufline have icons on frame 1.
+    visuals.nvim-web-devicons.enable = true;
+    lazy.plugins.nvim-web-devicons.lazy = false;
+
+    # Bootstrap base46 + NvChad UI right after lz.n loads eager plugins (devicons)
+    # and before plugin configs run. Passing ./runtime's store path stamps the
+    # base46 cache so Nix rebuilds recompile highlights automatically.
+    luaConfigRC.nvchad = lib.nvim.dag.entryBetween [ "pluginConfigs" ] [ "lazyConfigs" ] ''
+      require("nvchad_bootstrap").setup("${./runtime}")
+    '';
+
     luaConfigPost = ''
-      vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function() require("theme_sync").setup() end })
+      vim.opt.shortmess:append("sI")
+      vim.opt.whichwrap:append("<>[]hl")
+      vim.api.nvim_create_autocmd("VimEnter", {
+        once = true,
+        callback = function()
+          require("theme_sync").setup()
+        end,
+      })
     '';
 
     viAlias = true;
     vimAlias = true;
 
-    globals.mapleader = " ";
+    # base46 & NvChad UI own theme, statusline, tabline, and terminals.
+    theme.enable = false;
+    statusline.lualine.enable = false;
+    tabline.nvimBufferline.enable = false;
+    terminal.toggleterm.enable = false;
 
-    theme = {
-      enable = true;
-      name = "gruvbox";
-      style = "dark";
+    lineNumberMode = "number";
+    searchCase = "smart";
+    undoFile.enable = true;
+
+    globals = {
+      mapleader = " ";
+      loaded_node_provider = 0;
+      loaded_python3_provider = 0;
+      loaded_perl_provider = 0;
+      loaded_ruby_provider = 0;
     };
 
     options = {
+      laststatus = 3;
+      showmode = false;
+      splitkeep = "screen";
+
       number = true;
       numberwidth = 2;
       ruler = false;
@@ -30,22 +80,45 @@
       softtabstop = 2;
       smartindent = true;
 
-      ignorecase = true;
-      smartcase = true;
-
       cursorline = true;
+      cursorlineopt = "both";
       signcolumn = "yes";
       splitright = true;
       splitbelow = true;
       mouse = "a";
-      undofile = true;
       termguicolors = true;
       timeoutlen = 400;
       updatetime = 250;
       clipboard = "unnamedplus";
+      fillchars = { eob = " "; };
     };
 
-    lsp.enable = true;
+    lsp = {
+      enable = true;
+      formatOnSave = false;
+      mappings = {
+        goToDefinition = "gd";
+        goToDeclaration = "gD";
+        goToType = "<leader>D";
+        listImplementations = "gi";
+        listReferences = "gr";
+        hover = "K";
+        signatureHelp = null;
+        renameSymbol = null; # handled by nvchad.lsp.renamer on <leader>ra
+        codeAction = "<leader>ca";
+        format = "<leader>fm";
+        toggleFormatOnSave = "<leader>uf";
+        nextDiagnostic = "]d";
+        previousDiagnostic = "[d";
+        openDiagnosticFloat = "<leader>df";
+        documentHighlight = null;
+        listDocumentSymbols = "<leader>ls";
+        listWorkspaceSymbols = "<leader>lS";
+        addWorkspaceFolder = "<leader>wa";
+        removeWorkspaceFolder = "<leader>wr";
+        listWorkspaceFolders = "<leader>wl";
+      };
+    };
 
     languages = {
       enableTreesitter = true;
@@ -64,7 +137,10 @@
         enable = true;
         lsp.enable = true;
         dap.enable = true;
-        format.enable = true;
+        format = {
+          enable = true;
+          type = [ "goimports" "gofumpt" ];
+        };
       };
 
       haskell = {
@@ -86,64 +162,110 @@
       css.enable = true;
     };
 
-    statusline.lualine.enable = true;
+    snippets.luasnip.enable = true;
 
-    tabline.nvimBufferline = {
-      enable = true;
-      setupOpts.options = {
-        mode = "buffers";
-        numbers = "none";
-        separator_style = "thin";
-        always_show_bufferline = true;
-        show_buffer_close_icons = true;
-        show_close_icon = false;
-        indicator = {
-          style = "underline";
+    autocomplete = {
+      nvim-cmp.enable = false;
+      blink-cmp = {
+        enable = true;
+        friendly-snippets.enable = true;
+        setupOpts = {
+          appearance.nerd_font_variant = "normal";
+          cmdline.enabled = true;
+          completion = {
+            documentation = {
+              auto_show = true;
+              auto_show_delay_ms = 200;
+              window.border = "single";
+            };
+            menu = {
+              auto_show = true;
+              scrollbar = false;
+              border = "single";
+              draw = lib.generators.mkLuaInline ''require("nvchad.blink").menu.draw'';
+            };
+          };
         };
-        offsets = [
-          {
-            filetype = "NvimTree";
-            text = "File Explorer";
-            text_align = "center";
-            separator = true;
-          }
-        ];
       };
     };
 
-    telescope.enable = true;
-
-    terminal.toggleterm = {
+    telescope = {
       enable = true;
-      # NvChad's floating term key. The built-in mapping toggles terminal id 1
-      # using setupOpts.direction, so pin that to float and give the
-      # horizontal/vertical terms their own ids in `keymaps` below.
-      mappings.open = "<A-i>";
-      setupOpts = {
-        direction = "float";
-        shade_terminals = true;
-        start_in_insert = true;
-        persist_size = true;
-        persist_mode = true;
+      extensions = [
+        {
+          name = "fzf";
+          packages = [ pkgs.vimPlugins.telescope-fzf-native-nvim ];
+        }
+        {
+          name = "terms";
+          packages = [ ];
+        }
+      ];
+      mappings = {
+        findFiles = "<leader>ff";
+        liveGrep = "<leader>fw";
+        buffers = "<leader>fb";
+        helpTags = "<leader>fh";
+        gitCommits = "<leader>cm";
+        gitStatus = "<leader>gt";
+        open = "<leader>ft";
+        resume = "<leader>fr";
+      };
+      setupOpts.defaults = {
+        color_devicons = true;
+        path_display = [ "truncate" ];
+        prompt_prefix = "   ";
+        selection_caret = " ";
+        entry_prefix = " ";
+        sorting_strategy = "ascending";
+        layout_config = {
+          width = 0.87;
+          height = 0.80;
+          horizontal = {
+            prompt_position = "top";
+            preview_width = 0.55;
+          };
+        };
+        vimgrep_arguments = [
+          (lib.getExe pkgs.ripgrep)
+          "--color=never"
+          "--no-heading"
+          "--with-filename"
+          "--line-number"
+          "--column"
+          "--smart-case"
+        ];
+        mappings.n.q = lib.generators.mkLuaInline "require('telescope.actions').close";
       };
     };
-
-    # NVF's ToggleTerm module does not register TermNew as a lazy-load
-    # command, so the split mappings below fail until ToggleTerm is loaded by
-    # another mapping first.
-    lazy.plugins.toggleterm-nvim.cmd = [ "TermNew" ];
 
     filetree.nvimTree = {
       enable = true;
+      openOnSetup = false;
+      # Free <leader>t so <leader>th (NvChad themes) fires immediately.
+      # NvimTree uses NvChad's <C-n> and <leader>e below.
+      mappings = {
+        toggle = null;
+        refresh = null;
+        findFile = null;
+        focus = null;
+      };
       setupOpts = {
-        view.width = 25;
-        view.side = "left";
-        view.preserve_window_proportions = true;
-        # Snap the tree back to view.width after opening a file
-        # (nvf defaults this to false, which lets the tree stay half-width).
+        disable_netrw = true;
+        hijack_netrw = true;
+        hijack_cursor = true;
+        sync_root_with_cwd = true;
+        update_focused_file = {
+          enable = true;
+          update_root = false;
+        };
+        view = {
+          width = 30;
+          side = "left";
+          preserve_window_proportions = true;
+        };
         actions.open_file.resize_window = true;
         filters.dotfiles = false;
-        # Required for renderer.highlight_git below; nvf leaves this off.
         git = {
           enable = true;
           show_on_dirs = true;
@@ -151,9 +273,8 @@
         };
         renderer = {
           root_folder_label = false;
-          # Match NvChad: color changed files and their parent directories.
           highlight_git = true;
-          indent_markers.enable = false;
+          indent_markers.enable = true;
           icons = {
             show = {
               file = true;
@@ -165,31 +286,96 @@
               default = "󰈚";
               symlink = "";
               folder = {
-                default = "";
-                empty = "";
-                empty_open = "";
-                open = "";
+                default = "";
+                empty = "";
+                empty_open = "";
+                open = "";
                 arrow_open = "";
                 arrow_closed = "";
-                symlink = "";
-                symlink_open = "";
+                symlink = "";
+                symlink_open = "";
               };
+              git.unmerged = "";
             };
           };
         };
       };
     };
-    autocomplete.nvim-cmp.enable = true;
-    binds.whichKey.enable = true;
-    git.gitsigns.enable = true;
+
+    binds.whichKey = {
+      enable = true;
+      register = {
+        "<leader>d" = "+Debug";
+        "<leader>f" = "+Find";
+        "<leader>g" = "+Git";
+        "<leader>w" = "+Workspace";
+        "<leader>fm" = null;
+        "<leader>h" = null;
+        "<leader>t" = null;
+      };
+    };
+
+    # Move gitsigns off <leader>h* and <leader>t* so NvChad's <leader>h
+    # (horizontal term) and <leader>th (themes) never pause for timeoutlen.
+    git.gitsigns = {
+      enable = true;
+      mappings = {
+        nextHunk = "]c";
+        previousHunk = "[c";
+        stageHunk = "<leader>gs";
+        resetHunk = "<leader>gr";
+        undoStageHunk = "<leader>gu";
+        stageBuffer = "<leader>gS";
+        resetBuffer = "<leader>gR";
+        previewHunk = "<leader>gp";
+        blameLine = "<leader>gb";
+        toggleBlame = "<leader>gB";
+        diffThis = "<leader>gd";
+        diffProject = "<leader>gD";
+        toggleDeleted = "<leader>gx";
+      };
+      setupOpts.signs = {
+        delete.text = "󰍵";
+        changedelete.text = "󱕖";
+      };
+    };
+
     treesitter.enable = true;
     autopairs.nvim-autopairs.enable = true;
     comments.comment-nvim.enable = true;
-    visuals.indent-blankline.enable = true;
+    visuals.indent-blankline = {
+      enable = true;
+      setupOpts = {
+        indent.char = "│";
+        scope = {
+          enabled = true;
+          char = "│";
+          show_start = false;
+          show_end = false;
+        };
+      };
+    };
 
     debugger.nvim-dap = {
       enable = true;
       ui.enable = true;
+      mappings = {
+        continue = "<leader>dc";
+        stepInto = "<leader>dl";
+        stepOver = "<leader>dj";
+        stepOut = "<leader>dk";
+        toggleBreakpoint = "<leader>db";
+        terminate = "<leader>de";
+        runLast = "<leader>dr";
+        toggleDapUI = "<leader>du";
+        hover = "<leader>dh";
+        restart = "<leader>dR";
+        toggleRepl = null;
+        runToCursor = null;
+        stepBack = null;
+        goUp = null;
+        goDown = null;
+      };
     };
 
     presence.neocord.enable = true;
@@ -201,6 +387,7 @@
     };
 
     keymaps = [
+      # General & NvChad defaults
       {
         mode = "n";
         key = ";";
@@ -211,72 +398,272 @@
         mode = "i";
         key = "jk";
         action = "<ESC>";
+        desc = "Exit insert mode";
+      }
+      {
+        mode = "n";
+        key = "<Esc>";
+        action = "<cmd>noh<CR>";
+        desc = "General clear highlights";
+      }
+      {
+        mode = "n";
+        key = "<C-s>";
+        action = "<cmd>w<CR>";
+        desc = "General save file";
+      }
+      {
+        mode = "n";
+        key = "<C-c>";
+        action = "<cmd>%y+<CR>";
+        desc = "General copy whole file";
+      }
+      {
+        mode = "n";
+        key = "<leader>n";
+        action = "<cmd>set nu!<CR>";
+        desc = "Toggle line number";
+      }
+      {
+        mode = "n";
+        key = "<leader>rn";
+        action = "<cmd>set rnu!<CR>";
+        desc = "Toggle relative number";
+      }
+      {
+        mode = "n";
+        key = "<leader>ch";
+        action = "<cmd>NvCheatsheet<CR>";
+        desc = "Toggle NvCheatsheet";
+      }
+      {
+        mode = "n";
+        key = "<leader>ds";
+        action = "vim.diagnostic.setloclist";
+        lua = true;
+        desc = "LSP diagnostic loclist";
       }
 
+      # Insert-mode cursor movement (NvChad)
+      {
+        mode = "i";
+        key = "<C-b>";
+        action = "<ESC>^i";
+        desc = "Move beginning of line";
+      }
+      {
+        mode = "i";
+        key = "<C-e>";
+        action = "<End>";
+        desc = "Move end of line";
+      }
+      {
+        mode = "i";
+        key = "<C-h>";
+        action = "<Left>";
+        desc = "Move left";
+      }
+      {
+        mode = "i";
+        key = "<C-l>";
+        action = "<Right>";
+        desc = "Move right";
+      }
+      {
+        mode = "i";
+        key = "<C-j>";
+        action = "<Down>";
+        desc = "Move down";
+      }
+      {
+        mode = "i";
+        key = "<C-k>";
+        action = "<Up>";
+        desc = "Move up";
+      }
+
+      # Window navigation
       {
         mode = "n";
         key = "<C-h>";
         action = "<C-w>h";
-        desc = "Window left";
+        desc = "Switch window left";
       }
       {
         mode = "n";
         key = "<C-l>";
         action = "<C-w>l";
-        desc = "Window right";
+        desc = "Switch window right";
       }
       {
         mode = "n";
         key = "<C-j>";
         action = "<C-w>j";
-        desc = "Window down";
+        desc = "Switch window down";
       }
       {
         mode = "n";
         key = "<C-k>";
         action = "<C-w>k";
-        desc = "Window up";
+        desc = "Switch window up";
       }
 
+      # NvChad tabufline
+      {
+        mode = "n";
+        key = "<leader>b";
+        action = "<cmd>enew<CR>";
+        desc = "Buffer new";
+      }
+      {
+        mode = "n";
+        key = "<Tab>";
+        action = "function() require('nvchad.tabufline').next() end";
+        lua = true;
+        desc = "Buffer goto next";
+      }
+      {
+        mode = "n";
+        key = "<S-Tab>";
+        action = "function() require('nvchad.tabufline').prev() end";
+        lua = true;
+        desc = "Buffer goto prev";
+      }
+      {
+        mode = "n";
+        key = "<leader>x";
+        action = "function() require('nvchad.tabufline').close_buffer() end";
+        lua = true;
+        desc = "Buffer close";
+      }
+      {
+        mode = "n";
+        key = "<leader>X";
+        action = "function() require('nvchad.tabufline').closeAllBufs() end";
+        lua = true;
+        desc = "Buffer close all";
+      }
+
+      # Comments (NvChad <leader>/)
+      {
+        mode = "n";
+        key = "<leader>/";
+        action = "gcc";
+        noremap = false;
+        desc = "Toggle comment";
+      }
+      {
+        mode = "v";
+        key = "<leader>/";
+        action = "gc";
+        noremap = false;
+        desc = "Toggle comment";
+      }
+
+      # File tree
       {
         mode = "n";
         key = "<C-n>";
         action = "<cmd>NvimTreeToggle<CR>";
-        desc = "Toggle file tree";
+        desc = "NvimTree toggle window";
       }
       {
         mode = "n";
-        key = "<Leader>e";
+        key = "<leader>e";
         action = "<cmd>NvimTreeFocus<CR>";
-        desc = "Focus file tree";
+        desc = "NvimTree focus window";
       }
 
-      # Terminals, mirroring NvChad's defaults. Leader mappings create a new
-      # split, while Alt mappings explicitly toggle the persistent terminals.
-      # Id 1 is the float, claimed by terminal.toggleterm.mappings.open above.
+      # Telescope + NvChad themes
       {
         mode = "n";
-        key = "<Leader>h";
-        action = "<cmd>TermNew direction=horizontal<CR>";
-        desc = "New horizontal terminal";
+        key = "<leader>fa";
+        action = "<cmd>Telescope find_files follow=true no_ignore=true hidden=true<CR>";
+        desc = "Telescope find all files";
       }
       {
         mode = "n";
-        key = "<Leader>v";
-        action = "<cmd>TermNew direction=vertical<CR>";
-        desc = "New vertical terminal";
+        key = "<leader>fo";
+        action = "<cmd>Telescope oldfiles<CR>";
+        desc = "Telescope find oldfiles";
+      }
+      {
+        mode = "n";
+        key = "<leader>fz";
+        action = "<cmd>Telescope current_buffer_fuzzy_find<CR>";
+        desc = "Telescope find in current buffer";
+      }
+      {
+        mode = "n";
+        key = "<leader>ma";
+        action = "<cmd>Telescope marks<CR>";
+        desc = "Telescope find marks";
+      }
+      {
+        mode = "n";
+        key = "<leader>pt";
+        action = "<cmd>Telescope terms<CR>";
+        desc = "Telescope pick hidden term";
+      }
+      {
+        mode = "n";
+        key = "<leader>th";
+        action = "function() require('nvchad.themes').open() end";
+        lua = true;
+        desc = "NvChad theme picker";
+      }
+
+      # NvChad LSP extras
+      {
+        mode = "n";
+        key = "<leader>ra";
+        action = "function() require('nvchad.lsp.renamer')() end";
+        lua = true;
+        desc = "LSP NvRenamer";
+      }
+      {
+        mode = "x";
+        key = "<leader>fm";
+        action = "function() require('conform').format({ lsp_format = 'fallback' }) end";
+        lua = true;
+        desc = "Format selection";
+      }
+
+      # NvChad native terminals
+      {
+        mode = "n";
+        key = "<leader>h";
+        action = "function() require('nvchad.term').new({ pos = 'sp' }) end";
+        lua = true;
+        desc = "Terminal new horizontal";
+      }
+      {
+        mode = "n";
+        key = "<leader>v";
+        action = "function() require('nvchad.term').new({ pos = 'vsp' }) end";
+        lua = true;
+        desc = "Terminal new vertical";
       }
       {
         mode = [ "n" "t" ];
         key = "<A-h>";
-        action = "<cmd>2ToggleTerm direction=horizontal<CR>";
+        action = "function() require('nvchad.term').toggle({ pos = 'sp', id = 'htoggleTerm' }) end";
+        lua = true;
         desc = "Terminal toggle horizontal";
       }
       {
         mode = [ "n" "t" ];
         key = "<A-v>";
-        action = "<cmd>3ToggleTerm direction=vertical<CR>";
+        action = "function() require('nvchad.term').toggle({ pos = 'vsp', id = 'vtoggleTerm' }) end";
+        lua = true;
         desc = "Terminal toggle vertical";
+      }
+      {
+        mode = [ "n" "t" ];
+        key = "<A-i>";
+        action = "function() require('nvchad.term').toggle({ pos = 'float', id = 'floatTerm' }) end";
+        lua = true;
+        desc = "Terminal toggle floating";
       }
       {
         mode = "t";
@@ -291,84 +678,63 @@
         desc = "Terminal escape terminal mode";
       }
 
+      # Async floating cargo runner via nvchad.term.runner
       {
         mode = "n";
         key = "<C-t>";
-        action = "<cmd>!cargo check<CR>";
-        desc = "cargo check";
+        action = "function() require('nvchad.term').runner({ id = 'cargo', pos = 'float', cmd = 'cargo check' }) end";
+        lua = true;
+        desc = "Cargo check (float)";
       }
       {
         mode = "n";
         key = "<C-b>";
-        action = "<cmd>!cargo build<CR>";
-        desc = "cargo build";
+        action = "function() require('nvchad.term').runner({ id = 'cargo', pos = 'float', cmd = 'cargo build' }) end";
+        lua = true;
+        desc = "Cargo build (float)";
       }
 
+      # Context menu (nvzone/menu) on right click
       {
-        mode = "n";
-        key = "<Leader>dl";
-        action = "<cmd>lua require'dap'.step_into()<CR>";
-        desc = "Debugger step into";
-      }
-      {
-        mode = "n";
-        key = "<Leader>dj";
-        action = "<cmd>lua require'dap'.step_over()<CR>";
-        desc = "Debugger step over";
-      }
-      {
-        mode = "n";
-        key = "<Leader>dk";
-        action = "<cmd>lua require'dap'.step_out()<CR>";
-        desc = "Debugger step out";
-      }
-      {
-        mode = "n";
-        key = "<Leader>dc";
-        action = "<cmd>lua require'dap'.continue()<CR>";
-        desc = "Debugger continue";
-      }
-      {
-        mode = "n";
-        key = "<Leader>db";
-        action = "<cmd>lua require'dap'.toggle_breakpoint()<CR>";
-        desc = "Debugger toggle breakpoint";
-      }
-      {
-        mode = "n";
-        key = "<Leader>dd";
-        action = "<cmd>lua require'dap'.set_breakpoint(vim.fn.input('Breakpoint condition: '))<CR>";
-        desc = "Debugger set conditional breakpoint";
-      }
-      {
-        mode = "n";
-        key = "<Leader>de";
-        action = "<cmd>lua require'dap'.terminate()<CR>";
-        desc = "Debugger reset";
-      }
-      {
-        mode = "n";
-        key = "<Leader>dr";
-        action = "<cmd>lua require'dap'.run_last()<CR>";
-        desc = "Debugger run last";
+        mode = [ "n" "v" ];
+        key = "<RightMouse>";
+        action = ''
+          function()
+            vim.cmd.exec('"normal! \\<RightMouse>"')
+            local options = vim.bo.ft == "NvimTree" and "nvimtree" or "default"
+            require("menu").open(options, { mouse = true })
+          end
+        '';
+        lua = true;
+        desc = "Open context menu";
       }
 
+      # Extra DAP bindings
       {
         mode = "n";
-        key = "<Leader>dt";
-        action = "<cmd>lua vim.cmd('RustLsp testables')<CR>";
-        desc = "Debugger testables";
+        key = "<leader>dd";
+        action = "function() require('dap').set_breakpoint(vim.fn.input('Breakpoint condition: ')) end";
+        lua = true;
+        desc = "Debugger conditional breakpoint";
       }
       {
         mode = "n";
-        key = "<Leader>dgt";
-        action = "<cmd>lua require('dap-go').debug_test()<CR>";
+        key = "<leader>dt";
+        action = "<cmd>RustLsp testables<CR>";
+        desc = "Debugger Rust testables";
+      }
+      {
+        mode = "n";
+        key = "<leader>dgt";
+        action = "function() require('dap-go').debug_test() end";
+        lua = true;
         desc = "Debugger Go test";
       }
       {
         mode = "n";
-        key = "<Leader>dgl";
-        action = "<cmd>lua require('dap-go').debug_last_test()<CR>";
+        key = "<leader>dgl";
+        action = "function() require('dap-go').debug_last_test() end";
+        lua = true;
         desc = "Debugger Go last test";
       }
     ];

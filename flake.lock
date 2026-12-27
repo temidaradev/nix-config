@@ -8,11 +8,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1798014951,
-        "narHash": "sha256-J2MssyhuF2xiJzPmNbTohC7NyBC1rjqZPJeQyyKRgKE=",
+        "lastModified": 1798061019,
+        "narHash": "sha256-JymgxPoyamcayISZaDsmOSFjSHPU0GkTsgf58Jhzy6I=",
         "owner": "akort-org",
         "repo": "akort",
-        "rev": "d6d3017d6cd9218584dc743b404c5c07b3711d36",
+        "rev": "5ae4cb7c1463e1b44c923ffa2dbea640fe907d3e",
         "type": "github"
       },
       "original": {
@@ -49,11 +49,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1798048089,
-        "narHash": "sha256-QHF5GS6fzICm8N/oMHUHnLUF4xQ9ZOtAQGvt8PjZibw=",
+        "lastModified": 1798134992,
+        "narHash": "sha256-VRHpgON1bzymB+47D5/J5weiNk3Aj48U8mRoh8E4qMk=",
         "owner": "lambda-symbolics",
         "repo": "autolith",
-        "rev": "be4c2b99af599ef69851370789d624ac3721c265",
+        "rev": "c1a4e3f9a50e070e528f6120a1884f5ba55e99e8",
         "type": "github"
       },
       "original": {
@@ -70,11 +70,11 @@
         "rust-overlay": "rust-overlay_2"
       },
       "locked": {
-        "lastModified": 1798036208,
-        "narHash": "sha256-vbsq3K4YkLlVMbYscYaDu2TS94YoyBPX23bOSdqewoQ=",
+        "lastModified": 1798071327,
+        "narHash": "sha256-istVb44Ft0gYCT1Cz4l+1hfPgNaDIWWi4jmFnZ2Edqw=",
         "owner": "temidaradev",
         "repo": "clanman",
-        "rev": "530a03d95101e815f81df5fbcf35de6c95e38078",
+        "rev": "b9473e494ea8f9763f84207c56a646b21f642a2e",
         "type": "github"
       },
       "original": {
@@ -317,11 +317,11 @@
         "rust-overlay": "rust-overlay_3"
       },
       "locked": {
-        "lastModified": 1798050733,
-        "narHash": "sha256-Yh1yyOqVetwfAoGXx7PpuK50R4eqkxveuXWJhwRI+iw=",
+        "lastModified": 1798133763,
+        "narHash": "sha256-9GecZPVyWpkP3nAqbOJ7ouoki4G+BXxoKVy3L3SK6Cg=",
         "ref": "refs/heads/master",
-        "rev": "26cfcb79782611253d488aafed13d1279d572aa3",
-        "revCount": 1875,
+        "rev": "6c2ddb77e4970fceceb00b74a85b8badad8cedec",
+        "revCount": 1877,
         "submodules": true,
         "type": "git",
         "url": "https://github.com/temidaradev/kopuz"
@@ -377,11 +377,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797826184,
-        "narHash": "sha256-F3Q/AtsAfCZYh64tM68Z9QYr+jjX+nSj7g2GjlFd0eo=",
+        "lastModified": 1798120042,
+        "narHash": "sha256-OF24AGNBAzo46raRPbYagAlIXutoG8zq9kwn0zvukt0=",
         "owner": "nix-darwin",
         "repo": "nix-darwin",
-        "rev": "b5cf18e386c429d26c9e53d47b03da68cf2121a0",
+        "rev": "01dde221faa09bec1d8a34520c7dfba645eacb13",
         "type": "github"
       },
       "original": {
@@ -560,11 +560,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798002116,
-        "narHash": "sha256-9jW0w9zu8jpfkimW4lPRvefMLYd8xzh6ZC0Ci0JNBMw=",
+        "lastModified": 1798123618,
+        "narHash": "sha256-98XLyk/pMRWQTxp8QLXclya7BVyh93wDihsD/ldkYVE=",
         "owner": "0xc000022070",
         "repo": "zen-browser-flake",
-        "rev": "cb75f999cdc39fb1640c4fb54b7c70ca580adf2e",
+        "rev": "69251743bd1dba9b347f2017d9c5d43ec271854f",
         "type": "github"
       },
       "original": {
