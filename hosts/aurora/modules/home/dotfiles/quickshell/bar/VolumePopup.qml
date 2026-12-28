@@ -5,7 +5,7 @@ import qs
 import qs.services
 
 BarPopup {
-    id: pop
+    id: popup
     visible: Launcher.menu === "volume"
     anchorX: Launcher.menuAnchorX
     panelWidth: 380
@@ -61,88 +61,88 @@ BarPopup {
     readonly property var sinks: nodes.filter(n => !n.isStream && n.isSink && !isInternal(n))
     readonly property var sources: nodes.filter(n => !n.isStream && !n.isSink && !isInternal(n))
     readonly property var streams: nodes.filter(n => n.isStream && n.isSink && !(n.name || "").startsWith("sgv2."))
-    PwObjectTracker { objects: pop.nodes }
+    PwObjectTracker { objects: popup.nodes }
     function name(n) { return n ? (n.nickname || n.description || n.name) : "none" }
     function appName(n) { const p = n.properties || {}; return (p["application.name"] || p["node.name"] || n.name) + (p["media.name"] ? "  ·  " + p["media.name"] : "") }
     readonly property bool muted: sink?.audio?.muted ?? false
     readonly property real volume: sink?.audio?.volume ?? 0
 
     PopupTitle {
-        glyph: pop.muted ? "󰖁" : pop.volume < 0.01 ? "󰕿" : pop.volume < 0.5 ? "󰖀" : "󰕾"
-        text: "Sound"; sub: pop.name(pop.sink)
-        PopupButton { label: pop.muted ? "Unmute" : "Mute"; on: pop.muted; onClicked: if (pop.sink?.audio) pop.sink.audio.muted = !pop.muted }
+        glyph: popup.muted ? "󰖁" : popup.volume < 0.01 ? "󰕿" : popup.volume < 0.5 ? "󰖀" : "󰕾"
+        text: "Sound"; sub: popup.name(popup.sink)
+        PopupButton { label: popup.muted ? "Unmute" : "Mute"; on: popup.muted; onClicked: if (popup.sink?.audio) popup.sink.audio.muted = !popup.muted }
     }
     PopupSlider {
-        glyph: pop.muted ? "󰖁" : "󰕾"; muted: pop.muted; target: pop.volume
-        onMoved: if (pop.sink?.audio) pop.sink.audio.volume = value
-        onToggleMute: if (pop.sink?.audio) pop.sink.audio.muted = !pop.muted
+        glyph: popup.muted ? "󰖁" : "󰕾"; muted: popup.muted; target: popup.volume
+        onMoved: if (popup.sink?.audio) popup.sink.audio.volume = value
+        onToggleMute: if (popup.sink?.audio) popup.sink.audio.muted = !popup.muted
     }
     PopupSlider {
-        readonly property bool m: pop.source?.audio?.muted ?? false
-        glyph: m ? "󰍭" : "󰍬"; muted: m; target: pop.source?.audio?.volume ?? 0
-        onMoved: if (pop.source?.audio) pop.source.audio.volume = value
-        onToggleMute: if (pop.source?.audio) pop.source.audio.muted = !m
+        readonly property bool m: popup.source?.audio?.muted ?? false
+        glyph: m ? "󰍭" : "󰍬"; muted: m; target: popup.source?.audio?.volume ?? 0
+        onMoved: if (popup.source?.audio) popup.source.audio.volume = value
+        onToggleMute: if (popup.source?.audio) popup.source.audio.muted = !m
     }
 
     PopupSection { text: "Output" }
     Column {
         width: parent.width; spacing: 1
         Repeater {
-            model: pop.sinks
-            PopupRow { required property var modelData; glyph: modelData === pop.sink ? "󰄬" : "󰓃"; label: pop.name(modelData); active: modelData === pop.sink; onClicked: { Pipewire.preferredDefaultAudioSink = modelData; Qt.callLater(() => Workbench.refresh("audio")) } }
+            model: popup.sinks
+            PopupRow { required property var modelData; glyph: modelData === popup.sink ? "󰄬" : "󰓃"; label: popup.name(modelData); active: modelData === popup.sink; onClicked: { Pipewire.preferredDefaultAudioSink = modelData; Qt.callLater(() => Workbench.refresh("audio")) } }
         }
     }
 
-    PopupSection { text: pop.qualitySummary !== "" ? ("Sample rate  ·  " + pop.qualitySummary) : "Sample rate" }
+    PopupSection { text: popup.qualitySummary !== "" ? ("Sample rate  ·  " + popup.qualitySummary) : "Sample rate" }
     Flow {
         width: parent.width; spacing: 4
         Repeater {
-            model: [0].concat(pop.supportedRates)
+            model: [0].concat(popup.supportedRates)
             PopupButton {
                 required property int modelData
-                label: pop.rateLabel(modelData)
-                on: pop.forcedRate === modelData
+                label: popup.rateLabel(modelData)
+                on: popup.forcedRate === modelData
                 padding: 9; implicitHeight: 24; radius: 12
                 onClicked: Workbench.act({ op: "audio-rate", value: modelData }, true)
             }
         }
     }
 
-    PopupSection { text: "Bit depth"; visible: !pop.isBluetooth && pop.supportedFormats.length > 1 }
+    PopupSection { text: "Bit depth"; visible: !popup.isBluetooth && popup.supportedFormats.length > 1 }
     Flow {
-        visible: !pop.isBluetooth && pop.supportedFormats.length > 1
+        visible: !popup.isBluetooth && popup.supportedFormats.length > 1
         width: parent.width; spacing: 4
         Repeater {
-            model: [""].concat(pop.supportedFormats)
+            model: [""].concat(popup.supportedFormats)
             PopupButton {
                 required property string modelData
-                label: pop.formatLabel(modelData)
-                on: pop.configuredFormat === modelData
+                label: popup.formatLabel(modelData)
+                on: popup.configuredFormat === modelData
                 padding: 10; implicitHeight: 24; radius: 12
-                onClicked: Workbench.act({ op: "audio-format", nodeId: pop.audioInfo.nodeId || 0, value: modelData }, true)
+                onClicked: Workbench.act({ op: "audio-format", nodeId: popup.audioInfo.nodeId || 0, value: modelData }, true)
             }
         }
     }
 
-    PopupSection { text: "Bluetooth codec"; visible: pop.isBluetooth && pop.btProfiles.length > 1 }
+    PopupSection { text: "Bluetooth codec"; visible: popup.isBluetooth && popup.btProfiles.length > 1 }
     Flow {
-        visible: pop.isBluetooth && pop.btProfiles.length > 1
+        visible: popup.isBluetooth && popup.btProfiles.length > 1
         width: parent.width; spacing: 4
         Repeater {
-            model: pop.btProfiles
+            model: popup.btProfiles
             PopupButton {
                 required property var modelData
                 label: modelData.label
-                on: pop.btProfile === modelData.name
+                on: popup.btProfile === modelData.name
                 padding: 10; implicitHeight: 24; radius: 12
-                onClicked: Workbench.act({ op: "audio-profile", card: pop.audioInfo.btCard, profile: modelData.name }, true)
+                onClicked: Workbench.act({ op: "audio-profile", card: popup.audioInfo.btCard, profile: modelData.name }, true)
             }
         }
     }
 
-    PopupSection { text: "LDAC bitrate"; visible: pop.isLdac }
+    PopupSection { text: "LDAC bitrate"; visible: popup.isLdac }
     Flow {
-        visible: pop.isLdac
+        visible: popup.isLdac
         width: parent.width; spacing: 4
         Repeater {
             model: [
@@ -154,29 +154,29 @@ BarPopup {
             PopupButton {
                 required property var modelData
                 label: modelData.label
-                on: pop.ldacQuality === modelData.id
+                on: popup.ldacQuality === modelData.id
                 padding: 9; implicitHeight: 24; radius: 12
                 onClicked: Workbench.act({ op: "audio-ldac", value: modelData.id }, true)
             }
         }
     }
-    PopupSection { text: "Input"; visible: pop.sources.length > 1 }
+    PopupSection { text: "Input"; visible: popup.sources.length > 1 }
     Column {
-        visible: pop.sources.length > 1
+        visible: popup.sources.length > 1
         width: parent.width; spacing: 1
         Repeater {
-            model: pop.sources
-            PopupRow { required property var modelData; glyph: modelData === pop.source ? "󰄬" : "󰍬"; label: pop.name(modelData); active: modelData === pop.source; onClicked: Pipewire.preferredDefaultAudioSource = modelData }
+            model: popup.sources
+            PopupRow { required property var modelData; glyph: modelData === popup.source ? "󰄬" : "󰍬"; label: popup.name(modelData); active: modelData === popup.source; onClicked: Pipewire.preferredDefaultAudioSource = modelData }
         }
     }
 
-    PopupSection { text: "Applications"; visible: pop.streams.length > 0 }
+    PopupSection { text: "Applications"; visible: popup.streams.length > 0 }
     Repeater {
-        model: pop.streams
+        model: popup.streams
         Column {
             required property var modelData
             width: parent.width; spacing: 0
-            Text { width: parent.width; elide: Text.ElideRight; text: pop.appName(modelData); color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize - 2 }
+            Text { width: parent.width; elide: Text.ElideRight; text: popup.appName(modelData); color: Theme.fgDim; font.family: Theme.font; font.pointSize: Theme.smallSize - 2 }
             PopupSlider {
                 readonly property bool m: modelData.audio?.muted ?? false
                 glyph: m ? "󰖁" : "󰕾"; muted: m; target: modelData.audio?.volume ?? 0
