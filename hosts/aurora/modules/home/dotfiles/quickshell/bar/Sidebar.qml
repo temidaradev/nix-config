@@ -400,7 +400,69 @@ PanelWindow {
                     Section { text: "Output devices" }
                     Card {
                         Repeater { model: win.sinks
-                            ListRow { required property var modelData; glyph: modelData === win.sink ? "󰄬" : "󰓃"; label: win.nodeName(modelData); active: modelData === win.sink; onClicked: Pipewire.preferredDefaultAudioSink = modelData } }
+                            ListRow { required property var modelData; glyph: modelData === win.sink ? "󰄬" : "󰓃"; label: win.nodeName(modelData); active: modelData === win.sink; onClicked: { Pipewire.preferredDefaultAudioSink = modelData; Qt.callLater(() => Workbench.refresh("audio")) } } }
+                    }
+                    Section { text: "Sample rate & bitrate" }
+                    Extra.SCard {
+                        id: audioQualityCard
+                        readonly property var info: Workbench.audio?.active || ({})
+                        readonly property var clk: Workbench.audio?.clock || ({})
+                        readonly property var rates: info.supportedRates || [44100, 48000, 88200, 96000]
+                        readonly property var fmts: info.supportedFormats || []
+                        readonly property var btProfs: info.btProfiles || []
+                        readonly property bool isBt: !!info.isBluetooth
+                        readonly property bool isLdac: isBt && (info.btProfile || "").toLowerCase().indexOf("ldac") >= 0
+                        Extra.SHint {
+                            text: {
+                                const r = Number(audioQualityCard.info.rate || audioQualityCard.clk["clock.rate"] || 48000)
+                                const rk = (r / 1000 === Math.floor(r / 1000)) ? (r / 1000) : (r / 1000).toFixed(1)
+                                const parts = []
+                                if (audioQualityCard.info.format) parts.push(audioQualityCard.info.format)
+                                parts.push(rk + " kHz")
+                                if (!audioQualityCard.isBt && audioQualityCard.info.pcmKbps > 0) parts.push(audioQualityCard.info.pcmKbps + " kbps PCM")
+                                const q = Number(audioQualityCard.clk["clock.force-quantum"] || audioQualityCard.clk["clock.quantum"] || 0)
+                                if (q > 0) parts.push(q + " samples")
+                                return "Active hardware stream: " + parts.join(" · ")
+                            }
+                        }
+                        Extra.SSelect {
+                            label: "Sample rate (kHz)"
+                            options: ["Auto (follow track)"].concat(audioQualityCard.rates.map(r => ((r / 1000 === Math.floor(r / 1000)) ? (r / 1000) : (r / 1000).toFixed(1)) + " kHz"))
+                            values: [0].concat(audioQualityCard.rates)
+                            current: Number(audioQualityCard.clk["clock.force-rate"] || 0)
+                            onChosen: value => Workbench.act({ op: "audio-rate", value })
+                        }
+                        Extra.SSelect {
+                            visible: !audioQualityCard.isBt && audioQualityCard.fmts.length > 1
+                            label: "Bit depth"
+                            options: ["Auto"].concat(audioQualityCard.fmts.map(f => f.indexOf("16") >= 0 ? "16-bit (" + f + ")" : f.indexOf("24") >= 0 ? "24-bit (" + f + ")" : f.indexOf("32") >= 0 ? "32-bit (" + f + ")" : f))
+                            values: [""].concat(audioQualityCard.fmts)
+                            current: audioQualityCard.info.configuredFormat || ""
+                            onChosen: value => Workbench.act({ op: "audio-format", nodeId: audioQualityCard.info.nodeId || 0, value })
+                        }
+                        Extra.SSelect {
+                            visible: audioQualityCard.isBt && audioQualityCard.btProfs.length > 1
+                            label: "Bluetooth codec"
+                            options: audioQualityCard.btProfs.map(p => p.label)
+                            values: audioQualityCard.btProfs.map(p => p.name)
+                            current: audioQualityCard.info.btProfile || ""
+                            onChosen: value => Workbench.act({ op: "audio-profile", card: audioQualityCard.info.btCard, profile: value })
+                        }
+                        Extra.SSelect {
+                            visible: audioQualityCard.isLdac
+                            label: "LDAC bitrate"
+                            options: ["Auto (ABR 330–990 kbps)", "330 kbps (Connection)", "660 kbps (Balanced)", "990 kbps (Max quality)"]
+                            values: ["auto", "mq", "sq", "hq"]
+                            current: audioQualityCard.info.ldacQuality || "auto"
+                            onChosen: value => Workbench.act({ op: "audio-ldac", value })
+                        }
+                        Extra.SSelect {
+                            label: "Buffer size (quantum)"
+                            options: ["Auto", "64 (ultra-low)", "128", "256", "512", "1024", "2048"]
+                            values: [0, 64, 128, 256, 512, 1024, 2048]
+                            current: Number(audioQualityCard.clk["clock.force-quantum"] || 0)
+                            onChosen: value => Workbench.act({ op: "audio-quantum", value })
+                        }
                     }
                     Section { text: "Input devices" }
                     Card {

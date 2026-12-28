@@ -282,6 +282,14 @@ in
   # which stalls on BCM4388's batched/missing HCI completion reports.
   # CMF Buds Pro 2's AVRCP hardware volume echoes back after >300 ms and snaps back rapid
   # volume steps, so disable hw-volume for them and let PipeWire scale in software.
+  # Allow PipeWire clock switching up to 384 kHz for USB Hi-Res DACs (e.g. FiiO Q3)
+  # and 44.1/48/88.2/96 kHz for the MacBook headphone jack.
+  services.pipewire.extraConfig.pipewire."50-hires-rates" = {
+    "context.properties" = {
+      "default.clock.allowed-rates" = [ 44100 48000 88200 96000 176400 192000 352800 384000 ];
+    };
+  };
+
   services.pipewire.wireplumber.extraConfig."51-bluez-quality" = {
     "wireplumber.settings" = {
       "bluetooth.autoswitch-to-headset-profile" = false;

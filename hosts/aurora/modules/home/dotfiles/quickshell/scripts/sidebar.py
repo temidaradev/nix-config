@@ -101,6 +101,187 @@ def local():
         return data
 
 
+STANDARD_RATES = [44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000]
+FORMAT_BITS = {
+    "S16LE": 16, "S16BE": 16, "S16P": 16,
+    "S24LE": 24, "S24BE": 24, "S24_32LE": 24, "S24_32BE": 24,
+    "S32LE": 32, "S32BE": 32, "F32LE": 32, "F32P": 32,
+}
+LDAC_CONF = Path.home() / ".config/wireplumber/wireplumber.conf.d/90-ldac-bitrate.conf"
+
+
+def _bt_profile_label(name, desc=""):
+    low = name.lower()
+    if "a2dp" in low:
+        if "ldac" in low:
+            return "LDAC"
+        if "aptx_hd" in low:
+            return "aptX HD"
+        if "aptx" in low:
+            return "aptX"
+        if "aac" in low:
+            return "AAC"
+        if "sbc_xq" in low:
+            return "SBC-XQ (551k)"
+        if "sbc" in low:
+            return "SBC"
+        if desc:
+            m = re.search(r"codec\s+([^)]+)", desc, re.I)
+            if m:
+                return m.group(1).strip()
+        return "A2DP"
+    if "headset-head-unit" in low:
+        if "msbc" in low:
+            return "HFP (mSBC)"
+        if "cvsd" in low:
+            return "HFP (CVSD)"
+        return "Headset"
+    return desc or name
+
+
+def _read_ldac_quality():
+    txt = read(LDAC_CONF)
+    m = re.search(r'bluez5\.a2dp\.ldac\.quality"\s*=\s*"([^"]+)"', txt)
+    if m and m.group(1) in ("auto", "mq", "sq", "hq"):
+        return m.group(1)
+    return "auto"
+
+
+def _active_sink_details(default_sink, cards, clock):
+    info = {
+        "nodeId": 0,
+        "name": default_sink,
+        "rate": safe_int(clock.get("clock.rate", 48000), 44100, 384000),
+        "format": "",
+        "bits": 0,
+        "channels": 2,
+        "pcmKbps": 0,
+        "supportedRates": [44100, 48000, 88200, 96000],
+        "supportedFormats": [],
+        "configuredFormat": "",
+        "isBluetooth": default_sink.startswith("bluez_output."),
+        "btCard": "",
+        "btProfile": "",
+        "btProfiles": [],
+        "ldacQuality": _read_ldac_quality(),
+    }
+    dump = js("pw-dump", default=[])
+    node = None
+    for obj in dump:
+        props = (obj.get("info") or {}).get("props") or {}
+        if props.get("node.name") == default_sink and props.get("media.class") == "Audio/Sink":
+            node = obj
+            break
+    if node:
+        info["nodeId"] = node.get("id", 0)
+        params = (node.get("info") or {}).get("params") or {}
+        fmts = params.get("Format") or []
+        if fmts and isinstance(fmts[0], dict):
+            f0 = fmts[0]
+            if f0.get("rate"):
+                info["rate"] = int(f0["rate"])
+            if f0.get("format"):
+                info["format"] = str(f0["format"])
+                info["bits"] = FORMAT_BITS.get(info["format"], 0)
+            if f0.get("channels"):
+                info["channels"] = int(f0["channels"])
+        # EnumFormat: supported sample rates & PCM bit depths
+        min_r, max_r = None, None
+        seen_fmts = []
+        for ef in params.get("EnumFormat") or []:
+            if not isinstance(ef, dict) or ef.get("mediaSubtype") != "raw":
+                continue
+            r = ef.get("rate")
+            if isinstance(r, dict):
+                rmin = r.get("min") or r.get("default")
+                rmax = r.get("max") or r.get("default")
+                if rmin:
+                    min_r = rmin if min_r is None else min(min_r, rmin)
+                if rmax:
+                    max_r = rmax if max_r is None else max(max_r, rmax)
+            elif isinstance(r, int):
+                min_r = r if min_r is None else min(min_r, r)
+                max_r = r if max_r is None else max(max_r, r)
+            fmt_spec = ef.get("format")
+            candidates = []
+            if isinstance(fmt_spec, str):
+                candidates = [fmt_spec]
+            elif isinstance(fmt_spec, dict):
+                candidates = [v for k, v in fmt_spec.items() if isinstance(v, str)]
+            for c in candidates:
+                if c in FORMAT_BITS and c not in seen_fmts and not c.startswith("F"):
+                    seen_fmts.append(c)
+        if min_r is not None and max_r is not None:
+            rates = [r for r in STANDARD_RATES if min_r <= r <= max_r]
+            if rates:
+                info["supportedRates"] = rates
+        if seen_fmts:
+            seen_fmts.sort(key=lambda f: FORMAT_BITS.get(f, 0))
+            info["supportedFormats"] = seen_fmts
+        # Fallback to /proc/asound/card<N>/stream0 when EnumFormat is empty (e.g. USB DAC actively streaming)
+        alsa_card = ((node.get("info") or {}).get("props") or {}).get("alsa.card")
+        if alsa_card is not None:
+            stream0 = read(f"/proc/asound/card{alsa_card}/stream0")
+            if stream0:
+                play_sec = stream0.split("Capture:")[0]
+                if not (min_r is not None and max_r is not None):
+                    found_rates = set()
+                    for m in re.finditer(r"Rates:\s*([0-9,\s]+)", play_sec):
+                        for tok in re.findall(r"\d+", m.group(1)):
+                            rv = int(tok)
+                            if rv in STANDARD_RATES:
+                                found_rates.add(rv)
+                    if found_rates:
+                        info["supportedRates"] = sorted(found_rates)
+                if not seen_fmts:
+                    alsa_map = {"S16_LE": "S16LE", "S24_LE": "S24LE", "S24_3LE": "S24LE", "S32_LE": "S32LE"}
+                    found_fmts = []
+                    for m in re.finditer(r"Format:\s*(\S+)", play_sec):
+                        mapped = alsa_map.get(m.group(1))
+                        if mapped and mapped not in found_fmts:
+                            found_fmts.append(mapped)
+                    if found_fmts:
+                        found_fmts.sort(key=lambda f: FORMAT_BITS.get(f, 0))
+                        info["supportedFormats"] = found_fmts
+        # Configured audio.format prop (if previously forced)
+        for pr in params.get("Props") or []:
+            plist = pr.get("params") if isinstance(pr, dict) else None
+            if isinstance(plist, list):
+                for i in range(0, len(plist) - 1, 2):
+                    if plist[i] == "audio.format" and isinstance(plist[i + 1], str):
+                        val = plist[i + 1]
+                        info["configuredFormat"] = "" if val in ("", "UNKNOWN", "0") else val
+    if info["rate"] and info["bits"] and info["channels"]:
+        info["pcmKbps"] = round(info["rate"] * info["bits"] * info["channels"] / 1000)
+
+    # Match Bluetooth card & A2DP codec profiles
+    if info["isBluetooth"]:
+        mac_match = re.search(r"([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})", default_sink)
+        mac_key = mac_match.group(1).lower() if mac_match else ""
+        for card in cards or []:
+            cname = card.get("name", "")
+            if not cname.startswith("bluez_card."):
+                continue
+            if mac_key and mac_key not in cname.lower():
+                continue
+            info["btCard"] = cname
+            info["btProfile"] = card.get("active_profile", "")
+            profs = []
+            for pname, pdata in (card.get("profiles") or {}).items():
+                if pname == "off":
+                    continue
+                if isinstance(pdata, dict) and pdata.get("available") is False:
+                    continue
+                if not (pname.startswith("a2dp-sink") or pname == "headset-head-unit"):
+                    continue
+                desc = pdata.get("description", "") if isinstance(pdata, dict) else ""
+                profs.append({"name": pname, "label": _bt_profile_label(pname, desc)})
+            profs.sort(key=lambda x: (0 if "ldac" in x["name"] else 1 if "aac" in x["name"] else 2 if "sbc_xq" in x["name"] else 3 if "a2dp" in x["name"] else 4, x["name"]))
+            info["btProfiles"] = profs
+            break
+    return info
+
+
 def audio():
     kinds = ["sinks", "sources", "cards", "sink-inputs", "source-outputs"]
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -112,6 +293,7 @@ def audio():
     result["sources"] = [s for s in result["sources"] if not s["name"].endswith(".monitor")]
     metadata = run("pw-metadata", "-n", "settings", optional=True)
     result["clock"] = dict(re.findall(r"key:'([^']+)' value:'([^']*)'", metadata))
+    result["active"] = _active_sink_details(result["defaultSink"], result["cards"], result["clock"])
     result["effects"] = bool(shutil.which("easyeffects"))
     result["presets"] = [p.stem for p in (Path.home() / ".config/easyeffects/output").glob("*.json")]
     result["effectsBypass"] = bool(js_file(STATE / "effects.json", {}).get("bypass", False))
@@ -509,10 +691,42 @@ def action(a):
         with state() as data:
             data["calendarFile"] = str(path)
     elif op == "audio-rate":
-        rate = safe_int(a["value"], 0, 192000)
-        if rate not in (0, 44100, 48000, 88200, 96000, 192000):
+        rate = safe_int(a["value"], 0, 384000)
+        if rate not in (0, 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000):
             raise ValueError("Unsupported sample rate")
+        run("pw-metadata", "-n", "settings", "0", "clock.allowed-rates", "[ 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000 ]", optional=True)
         run("pw-metadata", "-n", "settings", "0", "clock.force-rate", rate)
+    elif op == "audio-format":
+        fmt = str(a.get("value", "")).strip()
+        if fmt and fmt not in FORMAT_BITS:
+            raise ValueError("Unsupported audio format")
+        node_id = safe_int(a.get("nodeId", 0), 0, 2**31 - 1)
+        if node_id <= 0:
+            default_sink = run("pactl", "get-default-sink", optional=True).strip()
+            for obj in js("pw-dump", default=[]):
+                props = (obj.get("info") or {}).get("props") or {}
+                if props.get("node.name") == default_sink and props.get("media.class") == "Audio/Sink":
+                    node_id = obj.get("id", 0)
+                    break
+        if node_id <= 0:
+            raise ValueError("No active output node found")
+        run("pw-cli", "s", node_id, "Props", f'{{ params = [ "audio.format" "{fmt or "UNKNOWN"}" ] }}')
+        # Briefly toggle force-rate if currently active to nudge renegotiation
+        meta = dict(re.findall(r"key:'([^']+)' value:'([^']*)'", run("pw-metadata", "-n", "settings", optional=True)))
+        cur_force = safe_int(meta.get("clock.force-rate", 0), 0, 384000)
+        run("pw-metadata", "-n", "settings", "0", "clock.force-rate", 48000 if cur_force == 0 else cur_force, optional=True)
+        if cur_force == 0:
+            run("pw-metadata", "-n", "settings", "0", "clock.force-rate", 0, optional=True)
+    elif op == "audio-ldac":
+        qual = str(a.get("value", "auto")).strip().lower()
+        if qual not in ("auto", "mq", "sq", "hq"):
+            raise ValueError("Unsupported LDAC bitrate quality")
+        LDAC_CONF.parent.mkdir(parents=True, exist_ok=True)
+        if qual == "auto":
+            LDAC_CONF.unlink(missing_ok=True)
+        else:
+            atomic(LDAC_CONF, f'monitor.bluez.properties = {{\n  bluez5.a2dp.ldac.quality = "{qual}"\n}}\n')
+        run("systemctl", "--user", "restart", "wireplumber.service", timeout=15)
     elif op == "audio-quantum":
         quantum = safe_int(a["value"], 0, 2048)
         if quantum not in (0, 64, 128, 256, 512, 1024, 2048):

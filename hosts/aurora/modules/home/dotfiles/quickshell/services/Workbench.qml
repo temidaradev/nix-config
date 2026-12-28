@@ -31,7 +31,8 @@ Singleton {
     signal actionFinished(var payload, bool success)
     readonly property bool busy: action.running
     readonly property bool open: Launcher.sidebarOpen && !Lock.locked && !Idle.screensOff
-    readonly property string section: ({ displays: "displays", power: "power", network: "network", system: "system", clipboard: "clipboard", capture: "capture", calendar: "calendar" })[Launcher.sidebarTab] || ""
+    readonly property bool audioWatched: (open && section === "audio") || (Launcher.menu === "volume" && !Lock.locked && !Idle.screensOff)
+    readonly property string section: ({ audio: "audio", displays: "displays", power: "power", network: "network", system: "system", clipboard: "clipboard", capture: "capture", calendar: "calendar" })[Launcher.sidebarTab] || ""
 
     function refresh(section) {
         if (!section || requests.indexOf(section) >= 0) return
@@ -104,6 +105,7 @@ Singleton {
             const op = root.current.payload?.op || ""
             if (op.startsWith("task-") || op.startsWith("pin-") || op === "clipboard-pin") root.refresh("local")
             if (op === "local" && root.staleLocal && !root.localPending) { root.staleLocal = false; root.refresh("local") }
+            if (op.startsWith("audio-")) root.refresh("audio")
             if (root.open && !root.current.quiet) root.refresh(root.section)
             Qt.callLater(root.runAction)
         }
@@ -116,15 +118,16 @@ Singleton {
         onTriggered: root.refresh(root.section)
     }
     Process {
-        running: root.open && root.section === "audio"
+        running: root.audioWatched
         command: ["shell-sidebar-backend", "watch-audio"]
         stdout: SplitParser {
             onRead: line => {
-                if (/on (card|server|sink-input|source-output)/.test(line) && !audioRefresh.running) audioRefresh.start()
+                if (/on (card|server|sink|sink-input|source-output)/.test(line) && !audioRefresh.running) audioRefresh.start()
             }
         }
     }
-    Timer { id: audioRefresh; interval: 750; onTriggered: if (root.open && root.section === "audio") root.refresh("audio") }
+    Timer { id: audioRefresh; interval: 450; onTriggered: if (root.audioWatched) root.refresh("audio") }
+    onAudioWatchedChanged: if (audioWatched) refresh("audio")
     readonly property real nextReminder: (local.tasks || []).filter(t => !t.done && t.due && !t.notified).reduce((soon, t) => Math.min(soon, t.due * 1000), Infinity)
     function scheduleReminder() {
         reminder.stop()
